@@ -19,6 +19,7 @@
 #include <cstring>
 #include <dcgm_agent.h>
 #include <optional>
+#include <tuple>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -12161,6 +12162,174 @@ SCENARIO("CacheManager: nanosecond violation fields convert to seconds")
                 REQUIRE(cacheManager.FreeSamples(&nanoSample, 1, field.legacyFieldId) == DCGM_ST_OK);
                 REQUIRE(cacheManager.FreeSamples(&secondsSample, 1, field.secondsFieldId) == DCGM_ST_OK);
             }
+        }
+    }
+}
+
+SCENARIO("CacheManager: GPU NVLink active/inactive/total link count fields")
+{
+    ScopedDcgmFields dcgmFields;
+
+    GIVEN("a cache manager with a fake GPU")
+    {
+        TestDcgmCacheManager cacheManager;
+        REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+        cacheManager.Start();
+
+        unsigned int const gpuId = cacheManager.AddFakeGpu();
+        DcgmWatcher watcher(DcgmWatcherTypeClient, 5586);
+
+        WatchField(cacheManager, gpuId, DCGM_FI_DEV_NVLINK_ACTIVE_COUNT, watcher);
+        WatchField(cacheManager, gpuId, DCGM_FI_DEV_NVLINK_INACTIVE_COUNT, watcher);
+        WatchField(cacheManager, gpuId, DCGM_FI_DEV_NVLINK_TOTAL_COUNT, watcher);
+
+        auto setAllLinks = [&](dcgmNvLinkLinkState_t state) {
+            for (unsigned int linkId = 0; linkId < DCGM_NVLINK_MAX_LINKS_PER_GPU; ++linkId)
+            {
+                REQUIRE(cacheManager.SetGpuNvLinkLinkState(gpuId, linkId, state) == DCGM_ST_OK);
+            }
+        };
+
+        auto sampleCounts = [&]() {
+            REQUIRE(cacheManager.UpdateAllFields(1) == DCGM_ST_OK);
+
+            dcgmcm_sample_t activeSample {};
+            dcgmcm_sample_t inactiveSample {};
+            dcgmcm_sample_t totalSample {};
+            REQUIRE(cacheManager.GetLatestSample(
+                        DCGM_FE_GPU, gpuId, DCGM_FI_DEV_NVLINK_ACTIVE_COUNT, &activeSample, nullptr)
+                    == DCGM_ST_OK);
+            REQUIRE(cacheManager.GetLatestSample(
+                        DCGM_FE_GPU, gpuId, DCGM_FI_DEV_NVLINK_INACTIVE_COUNT, &inactiveSample, nullptr)
+                    == DCGM_ST_OK);
+            REQUIRE(cacheManager.GetLatestSample(
+                        DCGM_FE_GPU, gpuId, DCGM_FI_DEV_NVLINK_TOTAL_COUNT, &totalSample, nullptr)
+                    == DCGM_ST_OK);
+
+            auto const result = std::tuple { activeSample.val.i64, inactiveSample.val.i64, totalSample.val.i64 };
+            REQUIRE(cacheManager.FreeSamples(&activeSample, 1, DCGM_FI_DEV_NVLINK_ACTIVE_COUNT) == DCGM_ST_OK);
+            REQUIRE(cacheManager.FreeSamples(&inactiveSample, 1, DCGM_FI_DEV_NVLINK_INACTIVE_COUNT) == DCGM_ST_OK);
+            REQUIRE(cacheManager.FreeSamples(&totalSample, 1, DCGM_FI_DEV_NVLINK_TOTAL_COUNT) == DCGM_ST_OK);
+            return result;
+        };
+
+        WHEN("GPU has no supported NVLink lanes (PCIe-only)")
+        {
+            setAllLinks(DcgmNvLinkLinkStateNotSupported);
+            auto const [active, inactive, total] = sampleCounts();
+
+            THEN("all count fields return DCGM_INT64_NOT_SUPPORTED")
+            {
+                CHECK(active == DCGM_INT64_NOT_SUPPORTED);
+                CHECK(inactive == DCGM_INT64_NOT_SUPPORTED);
+                CHECK(total == DCGM_INT64_NOT_SUPPORTED);
+            }
+        }
+
+        WHEN("all NVLink lanes are up")
+        {
+            setAllLinks(DcgmNvLinkLinkStateUp);
+            auto const [active, inactive, total] = sampleCounts();
+
+            THEN("active equals DCGM_NVLINK_MAX_LINKS_PER_GPU, inactive equals 0, total equals DCGM_NVLINK_MAX_LINKS_PER_GPU")
+            {
+                CHECK(active == DCGM_NVLINK_MAX_LINKS_PER_GPU);
+                CHECK(inactive == 0);
+                CHECK(total == DCGM_NVLINK_MAX_LINKS_PER_GPU);
+            }
+        }
+
+        WHEN("one lane is down and two lanes are disabled")
+        {
+            setAllLinks(DcgmNvLinkLinkStateNotSupported);
+            for (unsigned int linkId = 0; linkId < 12; ++linkId)
+            {
+                REQUIRE(cacheManager.SetGpuNvLinkLinkState(gpuId, linkId, DcgmNvLinkLinkStateUp) == DCGM_ST_OK);
+            }
+            REQUIRE(cacheManager.SetGpuNvLinkLinkState(gpuId, 3, DcgmNvLinkLinkStateDown) == DCGM_ST_OK);
+            REQUIRE(cacheManager.SetGpuNvLinkLinkState(gpuId, 7, DcgmNvLinkLinkStateDisabled) == DCGM_ST_OK);
+            REQUIRE(cacheManager.SetGpuNvLinkLinkState(gpuId, 11, DcgmNvLinkLinkStateDisabled) == DCGM_ST_OK);
+
+            auto const [active, inactive, total] = sampleCounts();
+
+            THEN("active equals 9, inactive equals 3, and total equals 12")
+            {
+                CHECK(active == 9);
+                CHECK(inactive == 3);
+                CHECK(total == 12);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager: GPU NVLink link speed converts MB/s to bytes per second")
+{
+    auto restoreEnv = WithNvmlInjectionSkuFile("H200.yaml");
+    if (!restoreEnv)
+    {
+        SKIP("Sku file not found: H200.yaml");
+    }
+
+    ScopedDcgmFields dcgmFields;
+
+    REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
+    DcgmNs::Defer deferNvml([] { nvmlShutdown(); });
+
+    constexpr long long mbToBytes = static_cast<long long>(1e6);
+    constexpr std::array speedCases {
+        0u,
+        25000u,
+        26562u,
+        50000u,
+    };
+
+    GIVEN("an initialized cache manager and injected GPU")
+    {
+        TestDcgmCacheManager cacheManager;
+        REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+        cacheManager.Start();
+
+        unsigned int constexpr gpuId = 0;
+        nvmlDevice_t nvmlDevice {};
+        REQUIRE(nvmlDeviceGetHandleByIndex(gpuId, &nvmlDevice) == NVML_SUCCESS);
+        DcgmWatcher watcher(DcgmWatcherTypeClient, 5587);
+
+        auto injectSpeed = [&](nvmlReturn_t nvmlRet, unsigned int mbps) {
+            nvmlFieldValue_t fv {};
+            fv.fieldId     = NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON;
+            fv.nvmlReturn  = nvmlRet;
+            fv.valueType   = NVML_VALUE_TYPE_UNSIGNED_INT;
+            fv.value.uiVal = mbps;
+            fv.timestamp   = timelib_usecSince1970();
+            REQUIRE(nvmlDeviceInjectFieldValue(nvmlDevice, &fv) == NVML_SUCCESS);
+        };
+
+        auto sampleSpeed = [&]() {
+            WatchField(cacheManager, gpuId, DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND, watcher);
+            REQUIRE(cacheManager.UpdateAllFields(1) == DCGM_ST_OK);
+
+            dcgmcm_sample_t sample {};
+            REQUIRE(cacheManager.GetLatestSample(
+                        DCGM_FE_GPU, gpuId, DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND, &sample, nullptr)
+                    == DCGM_ST_OK);
+            auto const value = sample.val.i64;
+            REQUIRE(cacheManager.FreeSamples(&sample, 1, DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND) == DCGM_ST_OK);
+            return value;
+        };
+
+        WHEN("NVML reports negotiated NVLink speeds in MB/s")
+        {
+            for (auto mbps : speedCases)
+            {
+                injectSpeed(NVML_SUCCESS, mbps);
+                CHECK(sampleSpeed() == static_cast<long long>(mbps) * mbToBytes);
+            }
+        }
+
+        WHEN("NVML reports NOT_SUPPORTED on a non-NVLink GPU")
+        {
+            injectSpeed(NVML_ERROR_NOT_SUPPORTED, 0);
+            CHECK(sampleSpeed() == DCGM_INT64_NOT_SUPPORTED);
         }
     }
 }

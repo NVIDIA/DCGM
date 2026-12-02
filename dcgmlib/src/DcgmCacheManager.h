@@ -684,6 +684,8 @@ typedef struct dcgmcm_update_thread_t
     dcgmcm_watch_info_p fieldValueWatchInfo[DCGM_MAX_NUM_DEVICES][NVML_FI_MAX]; /* Watch info for field values */
     dcgm_entity_key_t fieldValueOriginalEntity[DCGM_MAX_NUM_DEVICES]
                                               [NVML_FI_MAX]; /* Original entity for MIG remapping */
+    std::bitset<DCGM_MAX_NUM_DEVICES> nvLinkStateUpdatedGpus {}; /* GPUs whose NVLink link state was already refreshed
+                                                                    during the current update/live cycle */
 
     /*************************************************************************/
     /*
@@ -696,6 +698,7 @@ typedef struct dcgmcm_update_thread_t
     {
         /* Clear the field-values counts */
         memset(numFieldValues, 0, sizeof(numFieldValues));
+        nvLinkStateUpdatedGpus.reset();
         watchInfo = nullptr;
         if (fvBuffer)
         {

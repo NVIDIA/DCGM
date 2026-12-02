@@ -14,7 +14,9 @@
 import logger
 import pydcgm
 import dcgm_agent
+import dcgm_fields
 import dcgm_structs
+import dcgmvalue
 import test_utils
 import nvidia_smi_utils
 
@@ -175,3 +177,69 @@ def helper_nvlink_count_matches_nvidia_smi(handle, gpuIds):
 @test_utils.run_only_with_nvml()
 def test_nvlink_count_matches_nvidia_smi(handle, gpuIds):
     helper_nvlink_count_matches_nvidia_smi(handle, gpuIds)
+
+
+def helper_nvlink_gpu_link_counts_and_speed(handle, gpuIds):
+    """
+    Verify GPU-level NVLink active/inactive/total count fields match
+    dcgmGetNvLinkLinkStatus() and speed reports either a non-negative rate or
+    DCGM_INT64_NOT_SUPPORTED cleanly.
+    """
+    dcgmHandle = pydcgm.DcgmHandle(handle=handle)
+    dcgmSystem = dcgmHandle.GetSystem()
+    linkStatus = dcgmSystem.discovery.GetNvLinkLinkStatus()
+
+    expectedByGpu = {}
+    for i in range(linkStatus.numGpus):
+        gpu = linkStatus.gpus[i]
+        active = 0
+        inactive = 0
+        for j in range(dcgm_structs.DCGM_NVLINK_MAX_LINKS_PER_GPU):
+            state = gpu.linkState[j]
+            if state == dcgm_structs.DcgmNvLinkLinkStateUp:
+                active += 1
+            elif state in (dcgm_structs.DcgmNvLinkLinkStateDown, dcgm_structs.DcgmNvLinkLinkStateDisabled):
+                inactive += 1
+        expectedByGpu[gpu.entityId] = (active, inactive, active + inactive)
+
+    fieldIds = [
+        dcgm_fields.DCGM_FI_DEV_NVLINK_ACTIVE_COUNT,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_INACTIVE_COUNT,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_TOTAL_COUNT,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND,
+    ]
+    entities = []
+    for gpuId in gpuIds:
+        entity = dcgm_structs.c_dcgmGroupEntityPair_t()
+        entity.entityGroupId = dcgm_fields.DCGM_FE_GPU
+        entity.entityId = gpuId
+        entities.append(entity)
+
+    values = dcgm_agent.dcgmEntitiesGetLatestValues(
+        handle, entities, fieldIds, dcgm_structs.DCGM_FV_FLAG_LIVE_DATA)
+    byGpuField = {(v.entityId, v.fieldId): v for v in values}
+
+    for gpuId in gpuIds:
+        active, inactive, total = expectedByGpu[gpuId]
+        activeVal = byGpuField[(gpuId, dcgm_fields.DCGM_FI_DEV_NVLINK_ACTIVE_COUNT)].value.i64
+        inactiveVal = byGpuField[(gpuId, dcgm_fields.DCGM_FI_DEV_NVLINK_INACTIVE_COUNT)].value.i64
+        totalVal = byGpuField[(gpuId, dcgm_fields.DCGM_FI_DEV_NVLINK_TOTAL_COUNT)].value.i64
+        speedVal = byGpuField[(gpuId, dcgm_fields.DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND)].value.i64
+
+        if total == 0:
+            assert activeVal == dcgmvalue.DCGM_INT64_NOT_SUPPORTED
+            assert inactiveVal == dcgmvalue.DCGM_INT64_NOT_SUPPORTED
+            assert totalVal == dcgmvalue.DCGM_INT64_NOT_SUPPORTED
+            assert speedVal in (dcgmvalue.DCGM_INT64_NOT_SUPPORTED, 0)
+        else:
+            assert activeVal == active
+            assert inactiveVal == inactive
+            assert totalVal == total
+            assert speedVal == dcgmvalue.DCGM_INT64_NOT_SUPPORTED or speedVal >= 0
+
+
+@test_utils.run_with_standalone_host_engine(initializedClient=True)
+@test_utils.run_only_with_live_gpus()
+@test_utils.run_only_if_mig_is_disabled()
+def test_nvlink_gpu_link_counts_and_speed(handle, gpuIds):
+    helper_nvlink_gpu_link_counts_and_speed(handle, gpuIds)

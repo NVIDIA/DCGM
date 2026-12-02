@@ -289,3 +289,30 @@ bool DcgmFieldIsNvLinkCountField(unsigned short fieldId) noexcept
     return (fieldId >= DCGM_FI_DEV_NVLINK_TX_PACKET_TOTAL && fieldId <= DCGM_FI_DEV_NVLINK_EFFECTIVE_ERROR_TOTAL)
            || (fieldId >= DCGM_FI_DEV_NVLINK_FEC_HISTORY_0_TOTAL && fieldId <= DCGM_FI_DEV_NVLINK_FEC_HISTORY_15_TOTAL);
 }
+
+/*****************************************************************************/
+NvLinkLinkCounts ComputeNvLinkLinkCounts(
+    std::span<dcgmNvLinkLinkState_t const, DCGM_NVLINK_MAX_LINKS_PER_GPU> linkStates) noexcept
+{
+    NvLinkLinkCounts counts {};
+    for (auto const state : linkStates)
+    {
+        switch (state)
+        {
+            case DcgmNvLinkLinkStateUp:
+                counts.active++;
+                counts.supported = true;
+                break;
+            case DcgmNvLinkLinkStateDown:
+            case DcgmNvLinkLinkStateDisabled:
+                counts.inactive++;
+                counts.supported = true;
+                break;
+            case DcgmNvLinkLinkStateNotSupported:
+            default:
+                break;
+        }
+    }
+    counts.total = counts.active + counts.inactive;
+    return counts;
+}
