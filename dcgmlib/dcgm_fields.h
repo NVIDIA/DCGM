@@ -3812,11 +3812,43 @@ typedef unsigned int dcgm_field_eid_t;
  */
 #define DCGM_FI_DEV_NVLINK_PPCNT_RECOVERY_LAST_GAP_SECONDS 1650
 
+/*
+ * Judgement call: Allocate field IDs starting at 1717 rather than 1651 because
+ * DCGM 4.8 (as shipped in go-dcgm v1.4801.1) already occupies IDs 1651..1716.
+ * Leaving the gap keeps field IDs identical and non-colliding across DCGM,
+ * go-dcgm, and dcgm-exporter; dcgmFieldMeta[] already supports sparse IDs.
+ *
+ * Judgement call: Include DCGM_FI_DEV_NVLINK_TOTAL_COUNT alongside active and
+ * inactive counts so Prometheus alerts (active < total) need no derived math,
+ * and expose negotiated speed in _BYTES_PER_SECOND (SI) to match DCGM 4.x
+ * base-unit conventions (e.g., DCGM_FI_DEV_C2C_MAX_BANDWIDTH_BYTES_PER_SECOND).
+ */
+
+/**
+ * Number of NVLink lanes currently in the Up state on the GPU.
+ */
+#define DCGM_FI_DEV_NVLINK_ACTIVE_COUNT 1717
+
+/**
+ * Number of supported NVLink lanes in the Down or Disabled state on the GPU.
+ */
+#define DCGM_FI_DEV_NVLINK_INACTIVE_COUNT 1718
+
+/**
+ * Total number of supported NVLink lanes on the GPU (active + inactive).
+ */
+#define DCGM_FI_DEV_NVLINK_TOTAL_COUNT 1719
+
+/**
+ * Negotiated per-lane NVLink speed on the GPU in bytes per second.
+ */
+#define DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND 1720
+
 /**
  * 1 greater than maximum fields above. This is the 1 greater
  * than the maximum field id that could be allocated.
  */
-#define DCGM_FI_MAX_FIELDS (DCGM_FI_DEV_NVLINK_PPCNT_RECOVERY_LAST_GAP_SECONDS + 1)
+#define DCGM_FI_MAX_FIELDS (DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND + 1)
 
 /** @} */
 

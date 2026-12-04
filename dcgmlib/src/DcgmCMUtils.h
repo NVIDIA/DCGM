@@ -21,6 +21,8 @@
 
 #include "DcgmLogging.h"
 
+#include <span>
+
 /*************************************************************************/
 bool DcgmFieldIsMappedToNvmlField(dcgm_field_meta_p fieldMeta, bool driver520OrNewer);
 
@@ -48,3 +50,21 @@ double NvmlErrorToDoubleValue(nvmlReturn_t nvmlReturn);
  * These fields can be queried with DCGM_FE_LINK entity type for per-link values (NVLink5+ only).
  */
 [[nodiscard]] bool DcgmFieldIsNvLinkCountField(unsigned short fieldId) noexcept;
+
+/**
+ * Aggregated GPU-level NVLink lane counts derived from per-link states.
+ */
+struct NvLinkLinkCounts
+{
+    long long active   = 0;
+    long long inactive = 0;
+    long long total    = 0;
+    bool supported     = false;
+};
+
+/**
+ * Compute GPU-level NVLink active, inactive (Down or Disabled), and total
+ * supported lane counts from the GPU's per-link state array.
+ */
+[[nodiscard]] NvLinkLinkCounts ComputeNvLinkLinkCounts(
+    std::span<dcgmNvLinkLinkState_t const, DCGM_NVLINK_MAX_LINKS_PER_GPU> linkStates) noexcept;

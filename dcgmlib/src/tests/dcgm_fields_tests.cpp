@@ -42,6 +42,44 @@ TEST_CASE("dcgm_fields: CPU SDC result field metadata")
     CHECK(std::string_view(metadata->valueFormat->shortName) == "CPUSDCRES");
 }
 
+TEST_CASE("dcgm_fields: GPU NVLink link count and speed field metadata")
+{
+    ScopedDcgmFields fields;
+
+    struct ExpectedNvLinkField
+    {
+        unsigned short fieldId;
+        char const *tag;
+        char const *shortName;
+        unsigned short nvmlFieldId;
+    };
+
+    constexpr std::array expectedFields {
+        ExpectedNvLinkField { DCGM_FI_DEV_NVLINK_ACTIVE_COUNT, "nvlink_active_count", "NVACT", 0 },
+        ExpectedNvLinkField { DCGM_FI_DEV_NVLINK_INACTIVE_COUNT, "nvlink_inactive_count", "NVINA", 0 },
+        ExpectedNvLinkField { DCGM_FI_DEV_NVLINK_TOTAL_COUNT, "nvlink_total_count", "NVTOT", 0 },
+        ExpectedNvLinkField { DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND,
+                              "nvlink_link_speed_bytes_per_second",
+                              "NVSPD",
+                              NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON },
+    };
+
+    for (auto const &expected : expectedFields)
+    {
+        auto const *metadata = DcgmFieldGetById(expected.fieldId);
+        REQUIRE(metadata != nullptr);
+        CHECK(metadata->fieldId == expected.fieldId);
+        CHECK(metadata->fieldType == DCGM_FT_INT64);
+        CHECK(metadata->scope == DCGM_FS_DEVICE);
+        CHECK(metadata->entityLevel == DCGM_FE_GPU);
+        CHECK(metadata->nvmlFieldId == expected.nvmlFieldId);
+        CHECK(std::string_view(metadata->tag) == expected.tag);
+        REQUIRE(metadata->valueFormat != nullptr);
+        CHECK(std::string_view(metadata->valueFormat->shortName) == expected.shortName);
+        CHECK(DcgmFieldGetByTag(expected.tag) == metadata);
+    }
+}
+
 TEST_CASE("dcgm_fields: deprecated aliases resolve to canonical field IDs")
 {
     // REQUIRE(DEPRECATED == CANONICAL)

@@ -8078,6 +8078,12 @@ dcgmReturn_t DcgmCacheManager::ActuallyUpdateGpuFieldValues(dcgmcm_update_thread
                             value /= 1000;
                             break;
                         case DCGM_FI_DEV_C2C_MAX_BANDWIDTH_BYTES_PER_SECOND:
+                        /*
+                         * Judgement call: Scale NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON by SI 1e6
+                         * (MB/s -> bytes/s) to match DCGM_FI_DEV_C2C_MAX_BANDWIDTH_BYTES_PER_SECOND
+                         * and nominal NVLink 3/4/5 per-lane data rates (25 GB/s, 50 GB/s).
+                         */
+                        case DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND:
                             value *= static_cast<long long>(1e6); /* NVML reports MB/s */
                             break;
                         default:
@@ -12584,6 +12590,77 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
                 AppendEntityInt64(threadCtx, p2pBitmap, 0, now, expireTime);
             }
 
+            break;
+        }
+
+        case DCGM_FI_DEV_NVLINK_ACTIVE_COUNT:
+        case DCGM_FI_DEV_NVLINK_INACTIVE_COUNT:
+        case DCGM_FI_DEV_NVLINK_TOTAL_COUNT:
+        {
+            /*
+             * Judgement call: Refresh per-GPU NVLink states via UpdateNvLinkLinkState(gpuId)
+             * (coalesced once per GPU per update/live cycle via threadCtx.nvLinkStateUpdatedGpus)
+             * rather than NVML_FI_DEV_NVLINK_GET_STATE so counts maintain 1:1 parity with
+             * dcgmGetNvLinkLinkStatus() across NVLink 3/4/5, preserve the MIG Disabled WaR,
+             * avoid 3x redundant NVML polling, and keep active/inactive/total consistent.
+             */
+            if (gpuId >= DCGM_MAX_NUM_DEVICES || !threadCtx.nvLinkStateUpdatedGpus.test(gpuId))
+            {
+                dcgmReturn_t const ret = UpdateNvLinkLinkState(gpuId);
+                if (ret != DCGM_ST_OK)
+                {
+                    if (watchInfo)
+                    {
+                        watchInfo->lastStatus
+                            = (ret == DCGM_ST_GPU_IS_LOST) ? NVML_ERROR_GPU_IS_LOST : NVML_ERROR_UNKNOWN;
+                    }
+                    AppendEntityInt64(threadCtx, DCGM_INT64_BLANK, 0, now, expireTime);
+                    return ret;
+                }
+                if (gpuId < DCGM_MAX_NUM_DEVICES)
+                {
+                    threadCtx.nvLinkStateUpdatedGpus.set(gpuId);
+                }
+            }
+
+            std::array<dcgmNvLinkLinkState_t, DCGM_NVLINK_MAX_LINKS_PER_GPU> linkStates {};
+            {
+                DcgmLockGuard dlg(m_mutex);
+                std::copy_n(m_gpus[gpuId].nvLinkLinkState, DCGM_NVLINK_MAX_LINKS_PER_GPU, linkStates.begin());
+            }
+
+            auto const counts = ComputeNvLinkLinkCounts(linkStates);
+            if (!counts.supported)
+            {
+                if (watchInfo)
+                {
+                    watchInfo->lastStatus = NVML_ERROR_NOT_SUPPORTED;
+                }
+                AppendEntityInt64(threadCtx, DCGM_INT64_NOT_SUPPORTED, 0, now, expireTime);
+                break;
+            }
+
+            if (watchInfo)
+            {
+                watchInfo->lastStatus = NVML_SUCCESS;
+            }
+
+            long long value = DCGM_INT64_NOT_SUPPORTED;
+            switch (fieldMeta->fieldId)
+            {
+                case DCGM_FI_DEV_NVLINK_ACTIVE_COUNT:
+                    value = counts.active;
+                    break;
+                case DCGM_FI_DEV_NVLINK_INACTIVE_COUNT:
+                    value = counts.inactive;
+                    break;
+                case DCGM_FI_DEV_NVLINK_TOTAL_COUNT:
+                    value = counts.total;
+                    break;
+                default:
+                    break;
+            }
+            AppendEntityInt64(threadCtx, value, 0, now, expireTime);
             break;
         }
 

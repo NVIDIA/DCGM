@@ -6825,6 +6825,46 @@ static int DcgmFieldsPopulateFieldTableWithFormatting(void)
                                              "",
                                              DCGM_FE_LINK,
                                              getWidthForEnum(DCGM_FIELD_WIDTH_20));
+    DcgmFieldsPopulateOneFieldWithFormatting(DCGM_FI_DEV_NVLINK_ACTIVE_COUNT,
+                                             DCGM_FT_INT64,
+                                             8,
+                                             "nvlink_active_count",
+                                             DCGM_FS_DEVICE,
+                                             0,
+                                             "NVACT",
+                                             "",
+                                             DCGM_FE_GPU,
+                                             getWidthForEnum(DCGM_FIELD_WIDTH_5));
+    DcgmFieldsPopulateOneFieldWithFormatting(DCGM_FI_DEV_NVLINK_INACTIVE_COUNT,
+                                             DCGM_FT_INT64,
+                                             8,
+                                             "nvlink_inactive_count",
+                                             DCGM_FS_DEVICE,
+                                             0,
+                                             "NVINA",
+                                             "",
+                                             DCGM_FE_GPU,
+                                             getWidthForEnum(DCGM_FIELD_WIDTH_5));
+    DcgmFieldsPopulateOneFieldWithFormatting(DCGM_FI_DEV_NVLINK_TOTAL_COUNT,
+                                             DCGM_FT_INT64,
+                                             8,
+                                             "nvlink_total_count",
+                                             DCGM_FS_DEVICE,
+                                             0,
+                                             "NVTOT",
+                                             "",
+                                             DCGM_FE_GPU,
+                                             getWidthForEnum(DCGM_FIELD_WIDTH_5));
+    DcgmFieldsPopulateOneFieldWithFormatting(DCGM_FI_DEV_NVLINK_LINK_SPEED_BYTES_PER_SECOND,
+                                             DCGM_FT_INT64,
+                                             8,
+                                             "nvlink_link_speed_bytes_per_second",
+                                             DCGM_FS_DEVICE,
+                                             NVML_FI_DEV_NVLINK_SPEED_MBPS_COMMON,
+                                             "NVSPD",
+                                             "",
+                                             DCGM_FE_GPU,
+                                             getWidthForEnum(DCGM_FIELD_WIDTH_16));
 
     return 0;
 }
