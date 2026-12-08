@@ -541,6 +541,16 @@ int Software::checkForSramThreshold()
             continue;
         }
 
+        if (thresholdExceeded.status == DCGM_ST_NOT_SUPPORTED
+            || (thresholdExceeded.status == DCGM_ST_OK && thresholdExceeded.value.i64 == DCGM_INT64_NOT_SUPPORTED))
+        {
+            std::string info = fmt::format(
+                "SRAM Threshold Count is not supported for GPU {}. SRAM Threshold checking was skipped.", gpuId);
+            DCGM_LOG_DEBUG << info;
+            AddInfoVerbose(GetSoftwareTestName(), info);
+            continue;
+        }
+
         if (thresholdExceeded.status != DCGM_ST_OK || DCGM_INT64_IS_BLANK(thresholdExceeded.value.i64))
         {
             std::stringstream buf;
@@ -692,7 +702,7 @@ int Software::checkPageRetirement()
         {
             DCGM_LOG_WARNING << "gpuId " << gpuId << " returned status " << pendingRetirementsFieldValue.status
                              << ", value " << pendingRetirementsFieldValue.value.i64
-                             << "for DCGM_FI_DEV_PAGE_RETIRED_PENDING. Skipping this check.";
+                             << " for DCGM_FI_DEV_PAGE_RETIRED_PENDING. Skipping this check.";
         }
         else if (pendingRetirementsFieldValue.value.i64 > 0)
         {
@@ -733,7 +743,7 @@ int Software::checkPageRetirement()
         {
             DCGM_LOG_WARNING << "gpuId " << gpuId << " returned status " << dbeFieldValue.status << ", value "
                              << dbeFieldValue.value.i64
-                             << "for DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL. Skipping this check.";
+                             << " for DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL. Skipping this check.";
         }
         else
         {
@@ -755,7 +765,7 @@ int Software::checkPageRetirement()
         {
             DCGM_LOG_WARNING << "gpuId " << gpuId << " returned status " << sbeFieldValue.status << ", value "
                              << sbeFieldValue.value.i64
-                             << "for DCGM_FI_DEV_PAGE_RETIRED_SBE_TOTAL. Skipping this check.";
+                             << " for DCGM_FI_DEV_PAGE_RETIRED_SBE_TOTAL. Skipping this check.";
         }
         else
         {
@@ -814,7 +824,7 @@ int Software::checkRowRemapping()
         if (rowRemapFailure.status != DCGM_ST_OK || DCGM_INT64_IS_BLANK(rowRemapFailure.value.i64))
         {
             DCGM_LOG_INFO << "gpuId " << gpuId << " returned status " << rowRemapFailure.status << ", value "
-                          << rowRemapFailure.value.i64 << "for DCGM_FI_DEV_ROW_REMAP_FAILED. Skipping this check.";
+                          << rowRemapFailure.value.i64 << " for DCGM_FI_DEV_ROW_REMAP_FAILED. Skipping this check.";
         }
         else if (rowRemapFailure.value.i64 > 0)
         {
@@ -864,7 +874,7 @@ int Software::checkRowRemapping()
         else if (pendingRowRemap.status != DCGM_ST_OK || DCGM_INT64_IS_BLANK(pendingRowRemap.value.i64))
         {
             DCGM_LOG_INFO << "gpuId " << gpuId << " returned status " << pendingRowRemap.status << ", value "
-                          << pendingRowRemap.value.i64 << "for DCGM_FI_DEV_ROW_REMAP_PENDING. Skipping this check.";
+                          << pendingRowRemap.value.i64 << " for DCGM_FI_DEV_ROW_REMAP_PENDING. Skipping this check.";
         }
         else if (pendingRowRemap.value.i64 > 0)
         {

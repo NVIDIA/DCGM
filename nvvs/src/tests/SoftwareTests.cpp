@@ -1041,6 +1041,27 @@ SCENARIO_METHOD(SoftwareGoFixture, "Software SRAM-threshold subtest via Go cover
         mockDcgmOps->m_entitiesGetLatestValuesState.returnCode = DCGM_ST_OK;
     });
 
+    // True when the info output says the field is not supported and contains neither the
+    // "Error getting" wording nor the raw DCGM_INT64_NOT_SUPPORTED sentinel value.
+    auto sramInfoReportsNotSupported = [this]() {
+        std::string const sentinel = std::to_string(DCGM_INT64_NOT_SUPPORTED);
+        bool notSupportedSeen      = false;
+        for (unsigned int i = 0; i < pEntityResults->numInfo; ++i)
+        {
+            std::string const msg(pEntityResults->info[i].msg);
+            if (msg.find("SRAM Threshold") == std::string::npos)
+            {
+                continue;
+            }
+            if (msg.find("Error getting") != std::string::npos || msg.find(sentinel) != std::string::npos)
+            {
+                return false;
+            }
+            notSupportedSeen = notSupportedSeen || msg.find("not supported for GPU") != std::string::npos;
+        }
+        return notSupportedSeen;
+    };
+
     GIVEN("the SRAM-threshold subtest is invoked via Go")
     {
         WHEN("the SRAM-exceeded field query fails")
@@ -1070,6 +1091,21 @@ SCENARIO_METHOD(SoftwareGoFixture, "Software SRAM-threshold subtest via Go cover
                 REQUIRE(s.GetResults(SW_PLUGIN_NAME, pEntityResults.get()) == DCGM_ST_OK);
                 CHECK(pEntityResults->numErrors == 0);
                 CHECK(pEntityResults->numInfo >= 1);
+                CHECK(sramInfoReportsNotSupported());
+            }
+        }
+
+        WHEN("the SRAM-exceeded value is DCGM_INT64_NOT_SUPPORTED")
+        {
+            g_sramExceededVal = DCGM_INT64_NOT_SUPPORTED;
+            s.Go(SW_PLUGIN_NAME, pEntityList.get(), params.size(), params.data());
+
+            THEN("the check is reported as not supported, without an error or the raw sentinel value")
+            {
+                REQUIRE(s.GetResults(SW_PLUGIN_NAME, pEntityResults.get()) == DCGM_ST_OK);
+                CHECK(pEntityResults->numErrors == 0);
+                CHECK(pEntityResults->numInfo >= 1);
+                CHECK(sramInfoReportsNotSupported());
             }
         }
 
