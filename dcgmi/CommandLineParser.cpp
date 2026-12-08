@@ -2944,7 +2944,7 @@ dcgmReturn_t CommandLineParser::ProcessStatsCommandLine(int argc,
         "Max GPU Memory Used (*) - Maximum amount of GPU memory used in bytes\n"
         "SM Clock                - Statistics for SM clocks(s) in MHz\n"
         "Memory Clock            - Statistics for memory clock(s) in MHz\n"
-        "SM Utilization          - Utilization of the GPU's SMs in percent\n"
+        "GPU Utilization         - Percent of time one or more kernels was executing on the GPU\n"
         "Memory Utilization      - Utilization of the GPU's memory in percent\n"
         "PCIe Rx Bandwidth       - PCIe bytes read from the GPU\n"
         "PCIe Tx Bandwidth       - PCIe bytes written to the GPU\n"

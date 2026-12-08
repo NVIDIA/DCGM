@@ -432,7 +432,7 @@ void ProcessStats::HelperDisplayJobPerformanceStats(dcgmGpuUsageInfo_t *jobInfo,
         cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(jobInfo->memoryClock));
         cmdView.display();
 
-        cmdView.addDisplayParameter(DATA_NAME_TAG, "SM Utilization (%)");
+        cmdView.addDisplayParameter(DATA_NAME_TAG, "GPU Utilization (%)");
         cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(jobInfo->smUtilization));
         cmdView.display();
 
@@ -757,7 +757,7 @@ void ProcessStats::HelperDisplayPidPerformanceStats(dcgmPidSingleInfo_t *pidInfo
         cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(pidInfo->memoryClock));
         cmdView.display();
 
-        cmdView.addDisplayParameter(DATA_NAME_TAG, "SM Utilization (%)");
+        cmdView.addDisplayParameter(DATA_NAME_TAG, "GPU Utilization (%)");
         cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(pidInfo->smUtilization));
         cmdView.display();
 
