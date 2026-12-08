@@ -31,3 +31,7 @@ def test_dcgm_json_standalone(handle, gpuIds):
 @test_utils.run_with_nvml_injected_gpus()
 def test_dcgm_chip_architecture(handle, gpuIds):
     helper_dcgm_chip_architecture(handle, gpuIds)
+
+
+def test_dcgm_json_encoder_nested_arrays():
+    trampoline()
