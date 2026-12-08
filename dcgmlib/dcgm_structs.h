@@ -2765,7 +2765,7 @@ typedef struct
     long long startTime;                    //!< Process start time in microseconds since 1970
     long long endTime; //!< Process end time in microseconds since 1970 or reported as 0 if the process is not completed
     dcgmProcessUtilInfo_t processUtilization; //!< Process SM and Memory Utilization (in percent)
-    dcgmStatSummaryInt32_t smUtilization;     //!< GPU SM Utilization in percent
+    dcgmStatSummaryInt32_t smUtilization;     //!< GPU Utilization in percent (DCGM_FI_DEV_GPU_UTIL), not SM activity
     dcgmStatSummaryInt32_t memoryUtilization; //!< GPU Memory Utilization in percent
     unsigned int eccSingleBit;                //!< Deprecated - Count of ECC single bit errors that occurred
     unsigned int eccDoubleBit;                //!< Count of ECC double bit errors that occurred
@@ -2844,7 +2844,7 @@ typedef struct
     long long pcieReplays;                    //!< Count of PCI-E replays that occurred
     long long startTime;                      //!< User provided job start time in microseconds since 1970
     long long endTime;                        //!< User provided job end time in microseconds since 1970
-    dcgmStatSummaryInt32_t smUtilization;     //!< GPU SM Utilization in percent
+    dcgmStatSummaryInt32_t smUtilization;     //!< GPU Utilization in percent (DCGM_FI_DEV_GPU_UTIL), not SM activity
     dcgmStatSummaryInt32_t memoryUtilization; //!< GPU Memory Utilization in percent
     unsigned int eccSingleBit;                //!< Deprecated - Count of ECC single bit errors that occurred
     unsigned int eccDoubleBit;                //!< Count of ECC double bit errors that occurred

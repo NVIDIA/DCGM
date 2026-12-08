@@ -102,6 +102,19 @@ inline void FillJobUsageInfo(dcgmGpuUsageInfo_t &info, unsigned int gpuId)
     info.systems[0].system      = DCGM_HEALTH_WATCH_POWER;
     info.systems[0].health      = DCGM_HEALTH_RESULT_WARN;
 }
+
+/**
+ * Count non-overlapping occurrences of needle in haystack.
+ */
+inline size_t CountOccurrences(std::string const &haystack, std::string const &needle)
+{
+    size_t count = 0;
+    for (size_t pos = haystack.find(needle); pos != std::string::npos; pos = haystack.find(needle, pos + needle.size()))
+    {
+        count++;
+    }
+    return count;
+}
 } //namespace detail
 
 namespace
@@ -280,6 +293,11 @@ TEST_CASE_METHOD(ProcessStatsTestFixture, "ProcessStats::ViewProcessStats")
         auto output = capture.str();
         CHECK(output.find("GPU ID: 3") != std::string::npos);
         CHECK(output.find("Process Utilization") != std::string::npos);
+        // The GPU-level row reports DCGM_FI_DEV_GPU_UTIL, so it must not be labeled as SM utilization.
+        // Per-process rows keep NVML's "Avg SM Utilization" naming.
+        CHECK(output.find("GPU Utilization (%)") != std::string::npos);
+        CHECK(detail::CountOccurrences(output, "SM Utilization (%)")
+              == detail::CountOccurrences(output, "Avg SM Utilization (%)"));
     }
 
     SECTION("Not watched")
@@ -333,6 +351,11 @@ TEST_CASE_METHOD(ProcessStatsTestFixture, "ProcessStats::ViewJobStats")
         auto output = capture.str();
         CHECK(output.find("GPU ID: 4") != std::string::npos);
         CHECK(output.find("Process Utilization") != std::string::npos);
+        // The GPU-level row reports DCGM_FI_DEV_GPU_UTIL, so it must not be labeled as SM utilization.
+        // Per-process rows keep NVML's "Avg SM Utilization" naming.
+        CHECK(output.find("GPU Utilization (%)") != std::string::npos);
+        CHECK(detail::CountOccurrences(output, "SM Utilization (%)")
+              == detail::CountOccurrences(output, "Avg SM Utilization (%)"));
     }
 
     SECTION("DCGM error")
