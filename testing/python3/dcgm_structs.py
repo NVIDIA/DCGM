@@ -633,31 +633,22 @@ class _PrintableStructure(_DcgmStructure):
 class DcgmJSONEncoder(json.JSONEncoder):
     def default(self, o):   # pylint: disable=method-hidden
         if isinstance(o, _PrintableStructure):
-            retVal = {}
-            for fieldName, fieldType in o._fields_:
-                subObj = getattr(o, fieldName)
-                if isinstance(subObj, _PrintableStructure):
-                    subObj = self.default(subObj)
-
-                retVal[fieldName] = subObj
-
-            return retVal
+            return {fieldName: self._convert(getattr(o, fieldName))
+                    for fieldName, _ in o._fields_}
         elif isinstance(o, Array):
-            retVal = []
-            for i in range(len(o)):
-                subVal = {}
-                for fieldName, fieldType in o[i]._fields_:
-                    subObj = getattr(o[i], fieldName)
-                    if isinstance(subObj, _PrintableStructure):
-                        subObj = self.default(subObj)
-
-                    subVal[fieldName] = subObj
-
-                retVal.append(subVal)
-            return retVal
+            return [self._convert(element) for element in o]
 
         # Let the parent class handle this/fail
         return json.JSONEncoder.default(self, o)
+
+    def _convert(self, value):
+        # Recurse into nested structures and arrays of any element type.
+        if isinstance(value, (_PrintableStructure, Array)):
+            return self.default(value)
+        # ctypes returns c_char array fields as bytes.
+        if isinstance(value, bytes):
+            return value.decode('utf-8', errors='replace')
+        return value
 
 # Creates a unique version number for each struct
 
