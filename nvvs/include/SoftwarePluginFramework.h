@@ -52,10 +52,10 @@ public:
      */
     explicit SoftwarePluginFramework(std::vector<Gpu *> gpuList,
                                      EntitySet &entitySet,
-                                     DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                                     NvvsCommon *nvvsCommon,
-                                     DcgmHandle *dcgmHandle,
-                                     DcgmSystemBase *dcgmSystem);
+                                     DcgmNs::DcgmOpsAnyRef dcgmOps,
+                                     NvvsCommon &nvvsCommon,
+                                     DcgmHandle &dcgmHandle,
+                                     DcgmSystemBase &dcgmSystem);
 
     /*************************************************************************/
     /**
@@ -88,12 +88,12 @@ public:
 
 private:
     //! NVVS common state
-    NvvsCommon *m_nvvsCommon;
+    NvvsCommon &m_nvvsCommon;
     std::map<std::string, std::string> m_testNameMap;
     std::map<std::string, std::unique_ptr<TestParameters>> m_testParamMap;
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
-    DcgmHandle *m_dcgmHandle;        // DCGM connection handle.
-    DcgmSystemBase *m_dcgmSystem;    // DCGM system interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
+    DcgmHandle &m_dcgmHandle;        // DCGM connection handle.
+    DcgmSystemBase &m_dcgmSystem;    // DCGM system interface.
     std::unique_ptr<Software> m_softwareObj;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> m_entityList;
     std::vector<dcgmDiagError_v1> m_errors;

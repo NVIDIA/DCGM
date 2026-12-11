@@ -16,24 +16,50 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <latch>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
 #include <ChildProcess.hpp>
 #include <ChildProcessBuilder.hpp>
+#include <FileHandle.hpp>
 #include <IoContext.hpp>
 #include <MockChildProcess.hpp>
 
 using namespace DcgmNs::Common::Subprocess;
+
+TEST_CASE("ChildProcessBuilder command-line logging is disabled by default")
+{
+    MockChildProcess::Reset();
+    auto ioContext = IoContext {};
+    auto process   = MockChildProcess {};
+
+    ChildProcessBuilder {}.SetExecutable("child").Build(ioContext, process);
+
+    CHECK_FALSE(MockChildProcess::GetSpawnParams().commandLineLoggingEnabled);
+}
+
+TEST_CASE("ChildProcessBuilder enables command-line logging explicitly")
+{
+    MockChildProcess::Reset();
+    auto ioContext = IoContext {};
+    auto process   = MockChildProcess {};
+
+    ChildProcessBuilder {}.SetExecutable("child").EnableCommandLineLogging().Build(ioContext, process);
+
+    CHECK(MockChildProcess::GetSpawnParams().commandLineLoggingEnabled);
+}
 
 TEST_CASE("ChildProcess can read stdout from StdLines")
 {
@@ -156,18 +182,22 @@ TEST_CASE("ChildProcess builder passes close-all-except descriptors only when re
     auto ioContext = IoContext();
 
     MockChildProcess::Reset();
-    auto inheritProcess = MockChildProcess {};
-    ChildProcessBuilder {}.SetExecutable("child").AddFramedChannel(3).Build(ioContext, inheritProcess);
-    CHECK_FALSE(MockChildProcess::GetSpawnParams().allowedFds.has_value());
+    {
+        auto inheritProcess = MockChildProcess {};
+        ChildProcessBuilder {}.SetExecutable("child").AddFramedChannel(3).Build(ioContext, inheritProcess);
+        CHECK_FALSE(MockChildProcess::GetSpawnParams().allowedFds.has_value());
+    }
 
     MockChildProcess::Reset();
-    auto closeExceptProcess = MockChildProcess {};
-    ChildProcessBuilder {}.SetExecutable("child").CloseFdsExcept({ 0 }).AddFramedChannel(7).Build(ioContext,
-                                                                                                  closeExceptProcess);
+    {
+        auto closeExceptProcess = MockChildProcess {};
+        ChildProcessBuilder {}.SetExecutable("child").CloseFdsExcept({ 0 }).AddFramedChannel(7).Build(
+            ioContext, closeExceptProcess);
 
-    auto const spawnParams = MockChildProcess::GetSpawnParams();
-    REQUIRE(spawnParams.allowedFds.has_value());
-    CHECK(*spawnParams.allowedFds == std::set<int> { 0, 7 });
+        auto const spawnParams = MockChildProcess::GetSpawnParams();
+        REQUIRE(spawnParams.allowedFds.has_value());
+        CHECK(*spawnParams.allowedFds == std::set<int> { 0, 7 });
+    }
 }
 
 TEST_CASE("ChildProcess can read from the channel file descriptor, when process returns 0")
@@ -427,6 +457,74 @@ TEST_CASE("ChildProcess close-all-except preserves launch failure reporting")
 
     CHECK(proc.FailedToLaunch());
     CHECK_FALSE(proc.IsAlive());
+}
+
+class ChildProcessCloseFdsTestFixture
+{
+protected:
+    ChildProcessCloseFdsTestFixture()
+    {
+        // pipe() descriptors are not close-on-exec, so they are inherited unless the launch closes them.
+        std::array<int, 2> pipeFds {};
+        REQUIRE(::pipe(pipeFds.data()) == 0);
+        readEnd  = DcgmNs::Utils::FileHandle { pipeFds[0] };
+        writeEnd = DcgmNs::Utils::FileHandle { pipeFds[1] };
+    }
+
+    static bool IsOpenInChild(int fd, std::set<int> const &allowedFds)
+    {
+        auto ioContext = IoContext();
+        auto process   = ChildProcessBuilder {}
+                             .SetExecutable("./childprocesstesttool")
+                             .AddArg("fd-open")
+                             .AddArg(std::to_string(fd))
+                             .CloseFdsExcept(allowedFds)
+                             .Build(ioContext);
+        process.Run();
+
+        auto &stdOutLines     = process.StdOut();
+        std::string stdOutStr = fmt::to_string(fmt::join(stdOutLines.begin(), stdOutLines.end(), "\n"));
+        process.Wait();
+        REQUIRE(process.GetExitCode().has_value());
+        REQUIRE(*process.GetExitCode() == 0);
+        REQUIRE((stdOutStr == "open" || stdOutStr == "closed"));
+        return stdOutStr == "open";
+    }
+
+    DcgmNs::Utils::FileHandle readEnd;
+    DcgmNs::Utils::FileHandle writeEnd;
+};
+
+SCENARIO_METHOD(ChildProcessCloseFdsTestFixture,
+                "ChildProcess: close-all-except does not leak descriptors outside the allow-list into the child")
+{
+    GIVEN("a pipe whose descriptors are not close-on-exec")
+    {
+        REQUIRE((::fcntl(readEnd.Get(), F_GETFD) & FD_CLOEXEC) == 0);
+        REQUIRE((::fcntl(writeEnd.Get(), F_GETFD) & FD_CLOEXEC) == 0);
+
+        WHEN("only the standard streams are allowed")
+        {
+            std::set<int> const allowedFds { STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO };
+
+            THEN("neither pipe end is open in the child")
+            {
+                CHECK_FALSE(IsOpenInChild(readEnd.Get(), allowedFds));
+                CHECK_FALSE(IsOpenInChild(writeEnd.Get(), allowedFds));
+            }
+        }
+
+        WHEN("the standard streams and the read end are allowed")
+        {
+            std::set<int> const allowedFds { STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, readEnd.Get() };
+
+            THEN("only the allow-listed descriptor stays open when its neighbor is excluded")
+            {
+                CHECK(IsOpenInChild(readEnd.Get(), allowedFds));
+                CHECK_FALSE(IsOpenInChild(writeEnd.Get(), allowedFds));
+            }
+        }
+    }
 }
 
 TEST_CASE("ChildProcess GetStdErrBuffer blocks on stderr reads when indicated - process generates error")

@@ -16,13 +16,16 @@
 
 #include <DcgmHostEngineHandler.h>
 #include <DcgmModuleCore.h>
+#include <DcgmProtocol.h>
 #include <ScopedDcgmFields.hpp>
 
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <dcgm_fields.h>
+#include <timelib.h>
 
+#include <cstddef>
 #include <memory>
 #include <type_traits>
 
@@ -199,6 +202,55 @@ TEMPLATE_TEST_CASE("DcgmModuleCore latest values rejects invalid request paramet
     CHECK(LatestValuesMessageTraits<TestType>::Process(module, *msg) == DCGM_ST_OK);
     CHECK(msg->ev.cmdRet == static_cast<unsigned int>(DCGM_ST_BADPARAM));
     CHECK(msg->header.length == sizeof(TestType) - sizeof(msg->ev.buffer));
+}
+
+TEST_CASE("DcgmModuleCore latest values reports insufficient size at the v3 dispatch limit", "[core]")
+{
+    ScopedDcgmFields dcgmFields;
+
+    DcgmCacheManager cacheManager;
+    auto const gpuId = cacheManager.AddFakeGpu();
+
+    dcgmcm_sample_t sample {};
+    sample.timestamp = timelib_usecSince1970();
+    sample.val.i64   = 42;
+    REQUIRE(cacheManager.InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &sample, 1) == DCGM_ST_OK);
+
+    DcgmModuleCore module;
+    module.Initialize(&cacheManager);
+
+    auto msg = std::make_unique<dcgm_core_msg_entities_get_latest_values_v3>();
+    PopulateCoreHeader(
+        *msg, DCGM_CORE_SR_ENTITIES_GET_LATEST_VALUES_V3, dcgm_core_msg_entities_get_latest_values_version3);
+    msg->header.length = DCGM_PROTO_MAX_MESSAGE_SIZE;
+
+    auto constexpr responsePrefixLength = sizeof(dcgm_core_msg_entities_get_latest_values_v3) - SAMPLES_BUFFER_SIZE_V2;
+    auto constexpr responseBufferCapacity = DCGM_PROTO_MAX_MESSAGE_SIZE - responsePrefixLength;
+    auto constexpr int64BufferedFvSize    = sizeof(dcgmBufferedFv_t) - sizeof(((dcgmBufferedFv_t *)nullptr)->value)
+                                            + sizeof(((dcgmBufferedFv_t *)nullptr)->value.i64);
+    auto constexpr fieldIdCount           = DCGM_MAX_FIELD_IDS_PER_FIELD_GROUP;
+    auto constexpr entityCount            = SAMPLES_BUFFER_SIZE_V2 / (fieldIdCount * int64BufferedFvSize);
+
+    STATIC_REQUIRE(responseBufferCapacity < sizeof(msg->ev.buffer));
+    STATIC_REQUIRE(entityCount * fieldIdCount * int64BufferedFvSize == sizeof(msg->ev.buffer));
+
+    msg->ev.entitiesCount = entityCount;
+    for (unsigned int i = 0; i < msg->ev.entitiesCount; ++i)
+    {
+        msg->ev.entities[i].entityGroupId = DCGM_FE_GPU;
+        msg->ev.entities[i].entityId      = gpuId;
+    }
+
+    msg->ev.fieldIdCount = fieldIdCount;
+    for (unsigned int i = 0; i < msg->ev.fieldIdCount; ++i)
+    {
+        msg->ev.fieldIdList[i] = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
+    }
+
+    CHECK(module.ProcessMessage(&msg->header) == DCGM_ST_OK);
+    CHECK(msg->ev.cmdRet == static_cast<unsigned int>(DCGM_ST_INSUFFICIENT_SIZE));
+    CHECK(msg->ev.bufferSize == responseBufferCapacity);
+    CHECK(msg->header.length == responsePrefixLength);
 }
 
 

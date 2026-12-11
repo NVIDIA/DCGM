@@ -74,3 +74,35 @@ TEST_CASE("DcgmNvmlSystemEventThread: nvmlInitWithFlags logic")
     DcgmNvmlSystemEventThread sysevThread(handler); // Constructor calls Init() which calls nvmlInitWithFlags
     REQUIRE(GetNvmlFuncCallCount("nvmlInitWithFlags") == expectedCallCount);
 }
+
+TEST_CASE("DcgmNvmlSystemEventThread: queued attach and detach tasks")
+{
+    auto guard = WithNvmlInjectionSkuFile("Driver615.yaml");
+    if (!guard)
+    {
+        SKIP("YAML file Driver615.yaml not found");
+    }
+
+    TestDcgmHostEngineHandler handler;
+    DcgmNvmlSystemEventThread sysevThread(handler);
+
+    SECTION("AttachDriver returns OK without reattaching when host NVML is already loaded")
+    {
+        handler.SetNvmlLoaded(true);
+
+        auto task = sysevThread.AttachDriver();
+        REQUIRE(task.has_value());
+        REQUIRE(sysevThread.Run(true) == DcgmNs::TaskRunner::RunResult::Ok);
+        REQUIRE(task->get() == DCGM_ST_OK);
+    }
+
+    SECTION("DetachDriver shuts down the initialized event thread when host NVML is unloaded")
+    {
+        handler.SetNvmlLoaded(false);
+
+        auto task = sysevThread.DetachDriver();
+        REQUIRE(task.has_value());
+        REQUIRE(sysevThread.Run(true) == DcgmNs::TaskRunner::RunResult::Ok);
+        REQUIRE(task->get() == DCGM_ST_OK);
+    }
+}

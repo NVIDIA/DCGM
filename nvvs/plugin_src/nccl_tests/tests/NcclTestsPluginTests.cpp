@@ -57,7 +57,7 @@ namespace DcgmNs::Nvvs::Plugins::NcclTests
 class TestNcclTestsPlugin : public NcclTestsPlugin
 {
 public:
-    TestNcclTestsPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon *nvvsCommon)
+    TestNcclTestsPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon &nvvsCommon)
         : NcclTestsPlugin(handle, std::move(dcgmOps), nvvsCommon)
     {}
 
@@ -133,7 +133,7 @@ using namespace DcgmNs::Nvvs::Plugins::NcclTests;
 
 TEST_CASE_METHOD(NcclTestsPluginTestFixture, "NcclTestsPlugin: Constructor and Initialization")
 {
-    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     // Verify default parameters
     auto &params = plugin.m_testParameters;
@@ -151,13 +151,13 @@ TEST_CASE_METHOD(NcclTestsPluginTestFixture, "NcclTestsPlugin: Constructor and I
 
 TEST_CASE_METHOD(NcclTestsPluginTestFixture, "NcclTestsPlugin: GetNcclTestsTestName")
 {
-    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon);
     REQUIRE(NCCL_TESTS_PLUGIN_NAME == plugin.GetNcclTestsTestName());
 }
 
 TEST_CASE_METHOD(NcclTestsPluginTestFixture, "NcclTestsPlugin: Go() Execution")
 {
-    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon);
     auto entityList                      = createEntityList(1);
     static const unsigned int paramCount = 1;
     dcgmDiagPluginTestParameter_t param[paramCount];
@@ -389,7 +389,7 @@ TEST_CASE_METHOD(NcclTestsPluginTestFixture, "NcclTestsPlugin: Go() Execution")
 
 TEST_CASE_METHOD(NcclTestsPluginTestFixture, "NcclTestsPlugin: Shutdown()")
 {
-    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestNcclTestsPlugin plugin((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     // Verify recorder is initialized after construction
     REQUIRE(plugin.m_dcgmRecorderInitialized == true);

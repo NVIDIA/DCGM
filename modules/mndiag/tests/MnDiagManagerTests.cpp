@@ -20,26 +20,39 @@
 #include <DcgmMnDiagManager.h>
 #include <DcgmStringHelpers.h>
 #include <DcgmUtilities.h>
+#include <MnDiagNetworkUtils.h>
+#include <MnDiagProcessUtils.h>
+#include <MnDiagSkuConfig.h>
+#include <MnDiagStateMachine.h>
 #include <MockDcgmOps.h>
 #include <ScopedEnvVars.hpp>
 #include <TempDir.hpp>
 #include <TempFile.hpp>
+#include <atomic>
 #include <catch2/catch_all.hpp>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <dcgm_nvml.h>
 #include <dcgm_structs.h>
 #include <fmt/format.h>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <ranges>
+#include <thread>
 #include <vector>
 
+#include "MnDiagConnectionManager.h"
 #include "MockDcgmCoreProxy.h"
 #include "MockDcgmResourceHandle.h"
+#include "MockMnDiagConnectionManager.h"
 #include "MockMnDiagMpiRunner.h"
 #include "MockMnDiagStateMachine.h"
 #include "MockTcpSSHTunnelManager.h"
 #include "MockUdsSSHTunnelManager.h"
 #include "UniquePtrUtil.h"
+#include <MockMnDiagWorkloadFileOps.h>
 
 // Force a UID of 0, corresponding to the root user. This is so that there will
 // always be a username associated with the UID
@@ -63,6 +76,329 @@ static dcgmReturn_t dummyPostCallback(dcgm_module_command_header_t *, void *)
     return DCGM_ST_OK;
 }
 
+namespace
+{
+// Test-thread observations have deadlines so lifecycle regressions fail instead of hanging the test process.
+constexpr auto c_testSynchronizationTimeout = std::chrono::seconds(2);
+
+class BlockingRunnerState
+{
+public:
+    void NotifyWaitEntered()
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_waitEntered = true;
+        }
+        m_cv.notify_all();
+    }
+
+    bool WaitUntilEntered(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(m_mutex);
+        return m_cv.wait_for(lock, timeout, [this] { return m_waitEntered; });
+    }
+
+    void Release()
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_isReleased = true;
+        }
+        m_cv.notify_all();
+    }
+
+    bool WaitUntilReleased(std::chrono::milliseconds timeout = c_testSynchronizationTimeout)
+    {
+        std::unique_lock lock(m_mutex);
+        return m_cv.wait_for(lock, timeout, [this] { return m_isReleased; });
+    }
+
+    void NotifyStopRequested()
+    {
+        m_stopRequestCount.fetch_add(1, std::memory_order_relaxed);
+        Release();
+    }
+
+
+    int GetStopRequestCount() const
+    {
+        return m_stopRequestCount.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_waitEntered { false };
+    bool m_isReleased { false };
+    std::atomic<int> m_stopRequestCount { 0 };
+};
+
+class BlockingMockMnDiagMpiRunner : public MockMnDiagMpiRunner
+{
+public:
+    explicit BlockingMockMnDiagMpiRunner(BlockingRunnerState &state)
+        : m_state(state)
+    {}
+
+    dcgmReturn_t Wait(int /* timeoutSec */ = -1) override
+    {
+        m_state.get().NotifyWaitEntered();
+        return m_state.get().WaitUntilReleased() ? DCGM_ST_OK : DCGM_ST_TIMEOUT;
+    }
+
+    dcgmReturn_t RequestStopMpiProcess() override
+    {
+        m_state.get().NotifyStopRequested();
+        return MockMnDiagMpiRunner::RequestStopMpiProcess();
+    }
+
+private:
+    std::reference_wrapper<BlockingRunnerState> m_state;
+};
+
+class TerminalCleanupRunnerState
+{
+public:
+    TerminalCleanupRunnerState(dcgmReturn_t waitResult, dcgmReturn_t stopResult)
+        : m_waitResult(waitResult)
+        , m_stopResult(stopResult)
+    {}
+
+    dcgmReturn_t Wait() const
+    {
+        return m_waitResult;
+    }
+
+    dcgmReturn_t Stop()
+    {
+        ++m_stopCount;
+        return m_stopResult;
+    }
+
+    int GetStopCount() const
+    {
+        return m_stopCount;
+    }
+
+private:
+    dcgmReturn_t m_waitResult;
+    dcgmReturn_t m_stopResult;
+    int m_stopCount { 0 };
+};
+
+class TerminalCleanupMockMnDiagMpiRunner : public MockMnDiagMpiRunner
+{
+public:
+    explicit TerminalCleanupMockMnDiagMpiRunner(TerminalCleanupRunnerState &state)
+        : m_state(state)
+    {}
+
+    dcgmReturn_t StopMpiProcess() override
+    {
+        return m_state.Stop();
+    }
+
+    dcgmReturn_t Wait(int /* timeoutSec */ = -1) override
+    {
+        return m_state.Wait();
+    }
+
+private:
+    TerminalCleanupRunnerState &m_state;
+};
+
+class TerminalCleanupMpiRunnerFactory : public MnDiagMpiRunnerFactoryBase
+{
+public:
+    explicit TerminalCleanupMpiRunnerFactory(TerminalCleanupRunnerState &state)
+        : m_state(state)
+    {}
+
+    std::unique_ptr<MnDiagMpiRunnerBase> CreateMpiRunner(DcgmCoreProxyBase & /* coreProxy */,
+                                                         dcgmMultinodeTestType_t /* testType */,
+                                                         uid_t /* effectiveUid */,
+                                                         DcgmNs::MnDiag::MnDiagUbergemmBin /* ubergemmBin */) override
+    {
+        auto runner = std::make_unique<TerminalCleanupMockMnDiagMpiRunner>(m_state);
+        runner->SetMockTestBinaryPath("/bin/true");
+        return runner;
+    }
+
+private:
+    TerminalCleanupRunnerState &m_state;
+};
+
+class SuccessfulMnnvbandwidthRunner : public MockMnDiagMpiRunner
+{
+public:
+    std::expected<void, dcgmReturn_t> RunBatch(dcgmRunMnDiag_t const & /* params */,
+                                               nodeInfoMap_t const & /* nodeInfo */,
+                                               dcgmMnDiagResponse_t &response,
+                                               std::chrono::milliseconds /* timeout */) override
+    {
+        response.numTests        = 1;
+        response.tests[0].result = DCGM_DIAG_RESULT_PASS;
+        SafeCopyTo(response.tests[0].name, "MNNVBANDWIDTH");
+        return {};
+    }
+};
+
+class ConcurrentRunMpiRunnerFactory : public MnDiagMpiRunnerFactoryBase
+{
+public:
+    explicit ConcurrentRunMpiRunnerFactory(BlockingRunnerState &state)
+        : m_state(state)
+    {}
+
+    std::unique_ptr<MnDiagMpiRunnerBase> CreateMpiRunner(DcgmCoreProxyBase & /* coreProxy */,
+                                                         dcgmMultinodeTestType_t testType,
+                                                         uid_t /* effectiveUid */,
+                                                         DcgmNs::MnDiag::MnDiagUbergemmBin /* ubergemmBin */) override
+    {
+        int const createIndex = m_createCount.fetch_add(1, std::memory_order_relaxed);
+        std::unique_ptr<MockMnDiagMpiRunner> runner;
+        if (createIndex == 0)
+        {
+            runner = std::make_unique<BlockingMockMnDiagMpiRunner>(m_state.get());
+        }
+        else if (testType == dcgmMultinodeTestType_t::mnnvbandwidth)
+        {
+            runner = std::make_unique<SuccessfulMnnvbandwidthRunner>();
+        }
+        else
+        {
+            runner = std::make_unique<MockMnDiagMpiRunner>();
+        }
+        runner->SetMockTestBinaryPath("/bin/true");
+        return runner;
+    }
+
+    int GetCreateCount() const
+    {
+        return m_createCount.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::reference_wrapper<BlockingRunnerState> m_state;
+    std::atomic<int> m_createCount { 0 };
+};
+
+class RunnerPublicationState
+{
+public:
+    void NotifyFactoryEntered()
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_factoryEntered = true;
+        }
+        m_cv.notify_all();
+    }
+
+    bool WaitUntilFactoryEntered(std::chrono::milliseconds timeout = c_testSynchronizationTimeout)
+    {
+        std::unique_lock lock(m_mutex);
+        return m_cv.wait_for(lock, timeout, [this] { return m_factoryEntered; });
+    }
+
+    void ReleaseFactory()
+    {
+        {
+            std::lock_guard lock(m_mutex);
+            m_factoryReleased = true;
+        }
+        m_cv.notify_all();
+    }
+
+    bool WaitUntilFactoryReleased(std::chrono::milliseconds timeout = c_testSynchronizationTimeout)
+    {
+        std::unique_lock lock(m_mutex);
+        return m_cv.wait_for(lock, timeout, [this] { return m_factoryReleased; });
+    }
+
+    void NotifyStopRequested()
+    {
+        m_stopRequestCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    int GetStopRequestCount() const
+    {
+        return m_stopRequestCount.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_factoryEntered { false };
+    bool m_factoryReleased { false };
+    std::atomic<int> m_stopRequestCount { 0 };
+};
+
+class PublicationMockMnDiagMpiRunner : public MockMnDiagMpiRunner
+{
+public:
+    PublicationMockMnDiagMpiRunner(RunnerPublicationState &state, dcgmReturn_t stopResult)
+        : m_state(state)
+        , m_stopResult(stopResult)
+    {}
+
+    dcgmReturn_t RequestStopMpiProcess() override
+    {
+        m_state.get().NotifyStopRequested();
+        return m_stopResult;
+    }
+
+private:
+    std::reference_wrapper<RunnerPublicationState> m_state;
+    dcgmReturn_t m_stopResult;
+};
+
+class PublicationMpiRunnerFactory : public MnDiagMpiRunnerFactoryBase
+{
+public:
+    PublicationMpiRunnerFactory(RunnerPublicationState &state, dcgmReturn_t stopResult)
+        : m_state(state)
+        , m_stopResult(stopResult)
+    {}
+
+    std::unique_ptr<MnDiagMpiRunnerBase> CreateMpiRunner(DcgmCoreProxyBase & /* coreProxy */,
+                                                         dcgmMultinodeTestType_t /* testType */,
+                                                         uid_t /* effectiveUid */,
+                                                         DcgmNs::MnDiag::MnDiagUbergemmBin /* ubergemmBin */) override
+    {
+        int const createIndex = m_createCount.fetch_add(1, std::memory_order_relaxed);
+        std::unique_ptr<MockMnDiagMpiRunner> runner;
+        if (createIndex == 0)
+        {
+            m_state.get().NotifyFactoryEntered();
+            if (!m_state.get().WaitUntilFactoryReleased())
+            {
+                return nullptr;
+            }
+            runner = std::make_unique<PublicationMockMnDiagMpiRunner>(m_state.get(), m_stopResult);
+        }
+        else
+        {
+            runner = std::make_unique<MockMnDiagMpiRunner>();
+        }
+        runner->SetMockTestBinaryPath("/bin/true");
+        return runner;
+    }
+
+    int GetCreateCount() const
+    {
+        return m_createCount.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::reference_wrapper<RunnerPublicationState> m_state;
+    dcgmReturn_t m_stopResult;
+    std::atomic<int> m_createCount { 0 };
+};
+
+} // namespace
+
 TEST_CASE("DcgmMnDiagManager GetTestTypeFromName")
 {
     SECTION("Known tests map to stable multinode test types")
@@ -85,8 +421,10 @@ TEST_CASE("DcgmMnDiagManager GetTestTypeFromName")
 }
 
 /**
- * Fixture class for MnDiagManager tests
- * This provides direct access to the manager for testing
+ * Fixture class for MnDiagManager tests.
+ *
+ * All access goes through the manager's public API and dependency-injection
+ * setters. No friend declaration is needed.
  */
 class MnDiagManagerTests
 {
@@ -98,30 +436,16 @@ protected:
 public:
     MnDiagManagerTests()
         : m_callbacks(GetCallbacks())
-        , m_manager(m_callbacks, &m_mockDcgmOps)
+        , m_manager(m_callbacks, m_mockDcgmOps)
     {
         m_mockDcgmOps.UseGeneratedConnectHandles();
         m_mockDcgmOps.SetMultinodeRequestResult(DCGM_ST_OK);
+        auto workloadFileOps = std::make_unique<MockMnDiagWorkloadFileOps>();
+        m_workloadFileOps    = workloadFileOps.get();
+        m_manager.SetWorkloadFileOps(std::move(workloadFileOps));
     }
 
-    // Expose private methods for testing
-    dcgmReturn_t ExtractHostnameAndPort(std::string const &host,
-                                        std::string &hostname,
-                                        uint16_t &port,
-                                        std::string &socketPath)
-    {
-        return m_manager.ExtractHostnameAndPort(host, hostname, port, socketPath);
-    }
-
-    dcgmReturn_t ConnectRemoteNodes(std::vector<std::string> const &hostList, uid_t effectiveUid)
-    {
-        return m_manager.ConnectRemoteNodes(hostList, effectiveUid);
-    }
-
-    dcgmReturn_t DisconnectRemoteNodes()
-    {
-        return m_manager.DisconnectRemoteNodes();
-    }
+    // --- Public API forwarders (Handle* methods are already public) ---
 
     dcgmReturn_t HandleAuthorizeConnection(size_t connectionId)
     {
@@ -158,29 +482,9 @@ public:
         return m_manager.HandleBroadcastRunParameters(moduleCommand);
     }
 
-    dcgmReturn_t BroadcastRunParametersToRemoteNodes(dcgmRunMnDiag_t const &params)
-    {
-        return m_manager.BroadcastRunParametersToRemoteNodes(params);
-    }
-
     dcgmReturn_t HandleGetNodeInfo(dcgm_module_command_header_t *moduleCommand)
     {
         return m_manager.HandleGetNodeInfo(moduleCommand);
-    }
-
-    dcgmReturn_t AcquireResources()
-    {
-        return m_manager.AcquireResources();
-    }
-
-    dcgmReturn_t ReleaseResources()
-    {
-        return m_manager.ReleaseResources();
-    }
-
-    void SetStatus(MnDiagStatus status)
-    {
-        m_manager.SetStatus(status);
     }
 
     MnDiagStatus GetStatus()
@@ -188,184 +492,134 @@ public:
         return m_manager.GetStatus();
     }
 
-    dcgmReturn_t ReserveRemoteResources(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
+    std::optional<DcgmNs::MnDiag::MnDiagSkuSettings> GetLocalSkuSettings()
     {
-        return m_manager.ReserveRemoteResources(testType);
+        return m_manager.GetLocalSkuSettings();
     }
 
-    dcgmReturn_t ReleaseRemoteResources(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
-    {
-        return m_manager.ReleaseRemoteResources(testType);
-    }
-
-    dcgmReturn_t GetNodeInfo(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
-    {
-        return m_manager.GetNodeInfo(testType);
-    }
-
-    nodeInfoMap_t const &GetNodeInfoMap() const
-    {
-        return m_manager.m_nodeInfo;
-    }
-
-    dcgmReturn_t AuthorizeRemoteConnections(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
-    {
-        return m_manager.AuthorizeRemoteConnections(testType);
-    }
-
-    dcgmReturn_t RevokeRemoteAuthorizations()
-    {
-        return m_manager.RevokeRemoteAuthorizations();
-    }
-
-    dcgmReturn_t CleanupConnections()
-    {
-        return m_manager.CleanupConnections();
-    }
-
-    bool AreDevicesSupported()
-    {
-        return m_manager.AreDevicesSupported();
-    }
-
-    void LoadSupportedSkusFromEnv()
-    {
-        return m_manager.LoadSupportedSkusFromEnv();
-    }
-
-    void PopulateMpiFailureResponseStruct(MnDiagMpiRunnerBase *mpiRunner,
-                                          dcgmMnDiagResponse_v2 &response,
-                                          std::optional<pid_t> mpiPID,
-                                          DcgmNs::Utils::LogPaths const &logPaths)
-    {
-        return m_manager.PopulateMpiFailureResponseStruct(mpiRunner, response, mpiPID, logPaths);
-    }
-
-    std::unordered_set<std::string> GetSupportedSkus()
+    std::unordered_map<std::string, DcgmNs::MnDiag::MnDiagSkuSettings> GetSupportedSkus()
     {
         return m_manager.GetSupportedSkus();
     }
 
-    int GetCudaVersion()
+    static std::unordered_map<std::string, DcgmNs::MnDiag::MnDiagSkuSettings> DefaultSkusPlus(
+        std::initializer_list<std::string> extraSkus)
     {
-        return m_manager.GetCudaVersion();
+        auto expected = DcgmNs::MnDiag::LoadMnDiagAllowedSkus();
+        for (auto const &sku : extraSkus)
+        {
+            expected.try_emplace(sku);
+        }
+        return expected;
     }
 
-    /**
-     * @brief Set process detection parameters for testing
-     *
-     * @param timeout Timeout for process detection
-     * @param retryInterval Interval between retry attempts
-     */
-    void SetProcessDetectionParams(std::chrono::seconds timeout, std::chrono::milliseconds retryInterval)
+    nodeInfoMap_t const &GetNodeInfoMap() const
     {
-        m_manager.m_processDetectionTimeout       = timeout;
-        m_manager.m_processDetectionRetryInterval = retryInterval;
+        return m_manager.GetNodeInfoMap();
     }
 
-    std::vector<pid_t> FindSshZombieProcesses(std::filesystem::path const &procPath)
+    bool HasResourceHandle() const
     {
-        return m_manager.FindSshZombieProcesses(procPath);
+        return m_manager.HasResourceHandle();
     }
 
-    /**
-     * @brief Set a custom resource handle factory for testing
-     *
-     * @param factory The factory implementation to use
-     */
+    // --- Connection manager forwarders ---
+
+    dcgmReturn_t ConnectRemoteNodes(std::vector<std::string> const &hostList, uid_t effectiveUid)
+    {
+        return m_manager.GetConnectionManager()->ConnectRemoteNodes(hostList, effectiveUid);
+    }
+
+    dcgmReturn_t CleanupConnections()
+    {
+        return m_manager.GetConnectionManager()->CleanupConnections();
+    }
+
+    // --- Dependency injection (via public setters) ---
+
     void SetDcgmResourceHandleFactory(std::unique_ptr<DcgmResourceHandleFactoryBase> factory)
     {
-        m_manager.m_resourceHandleFactory = std::move(factory);
+        m_manager.SetResourceHandleFactory(std::move(factory));
     }
 
-    /**
-     * @brief Set a custom state machine for testing
-     *
-     * @param stateMachine The state machine implementation to use
-     */
     void SetStateMachine(std::unique_ptr<MnDiagStateMachineBase> stateMachine)
     {
-        m_manager.m_stateMachine = std::move(stateMachine);
+        m_mockStateMachine = dynamic_cast<MockMnDiagStateMachine *>(stateMachine.get());
+        m_manager.SetStateMachine(std::move(stateMachine));
+    }
+
+    MockMnDiagStateMachine *GetStateMachine()
+    {
+        return m_mockStateMachine;
     }
 
     void SetCoreProxy(std::unique_ptr<DcgmCoreProxyBase> coreProxy)
     {
-        m_manager.m_coreProxy = std::move(coreProxy);
+        m_manager.SetCoreProxy(std::move(coreProxy));
     }
 
-    /**
-     * @brief Set the Tcp SSH Tunnel Manager
-     *
-     * @param tunnelManager The tunnel manager implementation to use
-     */
-    void SetTcpSSHTunnelManager(std::unique_ptr<TcpSSHTunnelManagerBase> tunnelManager)
-    {
-        m_manager.m_tcpSSHTunnelManager = std::move(tunnelManager);
-    }
-
-    /**
-     * @brief Set the Uds SSH Tunnel Manager
-     *
-     * @param tunnelManager The tunnel manager implementation to use
-     */
-    void SetUdsSSHTunnelManager(std::unique_ptr<UdsSSHTunnelManagerBase> tunnelManager)
-    {
-        m_manager.m_udsSSHTunnelManager = std::move(tunnelManager);
-    }
-
-    /**
-     * @brief Set the MPI Runner Factory
-     *
-     * @param factory The MPI runner factory implementation to use
-     */
     void SetMpiRunnerFactory(std::unique_ptr<MnDiagMpiRunnerFactoryBase> factory)
     {
-        m_manager.m_mpiRunnerFactory = std::move(factory);
+        m_manager.SetMpiRunnerFactory(std::move(factory));
     }
 
-    void SetCurrentNodeId(unsigned int currentNodeId)
+    void SetConnectionManager(std::unique_ptr<MnDiagConnectionManagerBase> connectionManager)
     {
-        m_manager.m_currentNodeId = currentNodeId;
+        m_manager.SetConnectionManager(std::move(connectionManager));
     }
 
-    void SetCurrentTestInfo(TestInfo testInfo)
+    void SetProcessDetectionParams(std::chrono::seconds timeout, std::chrono::milliseconds retryInterval)
     {
-        m_manager.m_currentTestInfo = std::move(testInfo);
+        m_manager.SetProcessDetectionParams(timeout, retryInterval);
     }
 
-    /**
-     * @brief Get the Tcp SSH Tunnel Manager
-     *
-     * @return MockTcpSSHTunnelManager* The tunnel manager instance
-     */
+    void SetTcpSSHTunnelManager(std::unique_ptr<TcpSSHTunnelManagerBase> tunnelManager)
+    {
+        GetConcreteConnectionManager()->SetTcpSSHTunnelManager(std::move(tunnelManager));
+    }
+
+    void SetUdsSSHTunnelManager(std::unique_ptr<UdsSSHTunnelManagerBase> tunnelManager)
+    {
+        GetConcreteConnectionManager()->SetUdsSSHTunnelManager(std::move(tunnelManager));
+    }
+
+    // --- Test inspection helpers ---
+
     MockTcpSSHTunnelManager *GetTcpSSHTunnelManager()
     {
-        return static_cast<MockTcpSSHTunnelManager *>(m_manager.m_tcpSSHTunnelManager.get());
+        return static_cast<MockTcpSSHTunnelManager *>(GetConcreteConnectionManager()->GetTcpSSHTunnelManager());
     }
 
-    /**
-     * @brief Get the Uds SSH Tunnel Manager
-     *
-     * @return MockUdsSSHTunnelManager* The tunnel manager instance
-     */
     MockUdsSSHTunnelManager *GetUdsSSHTunnelManager()
     {
-        return static_cast<MockUdsSSHTunnelManager *>(m_manager.m_udsSSHTunnelManager.get());
+        return static_cast<MockUdsSSHTunnelManager *>(GetConcreteConnectionManager()->GetUdsSSHTunnelManager());
+    }
+
+    MnDiagConnectionManager *GetConcreteConnectionManager()
+    {
+        auto *ptr = dynamic_cast<MnDiagConnectionManager *>(m_manager.GetConnectionManager());
+        REQUIRE(ptr != nullptr);
+        return ptr;
     }
 
     MockDcgmCoreProxy *GetDcgmCoreProxy()
     {
-        return static_cast<MockDcgmCoreProxy *>(m_manager.m_coreProxy.get());
+        return static_cast<MockDcgmCoreProxy *>(m_manager.GetCoreProxy());
     }
 
-    /**
-     * @brief Get access to the state machine
-     *
-     * @return MockMnDiagStateMachine* The state machine instance
-     */
-    MockMnDiagStateMachine *GetStateMachine()
+    void SetStatus(MnDiagStatus status)
     {
-        return static_cast<MockMnDiagStateMachine *>(m_manager.m_stateMachine.get());
+        m_manager.MakeStatusCallback()(status);
+    }
+
+    std::function<void(MnDiagStatus)> MakeStatusCallback()
+    {
+        return m_manager.MakeStatusCallback();
+    }
+
+    MockMnDiagMpiRunnerFactory *GetMpiRunnerFactory()
+    {
+        return static_cast<MockMnDiagMpiRunnerFactory *>(m_manager.GetMpiRunnerFactory());
     }
 
     void ResetMockOps()
@@ -399,39 +653,13 @@ public:
         SetResourceResponse(dcgmMultinodeRequestType_t::DetectProcess, response);
     }
 
-    /**
-     * @brief Get the MPI Runner Factory
-     *
-     * @return MockMnDiagMpiRunnerFactory* The MPI runner factory instance
-     */
-    MockMnDiagMpiRunnerFactory *GetMpiRunnerFactory()
-    {
-        return static_cast<MockMnDiagMpiRunnerFactory *>(m_manager.m_mpiRunnerFactory.get());
-    }
-
-    /**
-     * @brief Check if a resource handle exists
-     *
-     * @return true If a resource handle exists
-     * @return false If no resource handle exists
-     */
-    bool HasResourceHandle() const
-    {
-        return m_manager.m_resourceHandle != nullptr;
-    }
-
-    /**
-     * @brief Set up mock connections for testing remote nodes
-     *
-     * @param numConnections Number of connections to set up
-     */
     void SetupMockConnections(int numConnections = 2)
     {
-        // Create mock connections for testing
+        auto *connMgr = GetConcreteConnectionManager();
         for (int i = 0; i < numConnections; i++)
         {
             std::string hostname = "test-node-" + std::to_string(i);
-            dcgmHandle_t handle  = i + 10; // Arbitrary handle values
+            dcgmHandle_t handle  = i + 10;
 
             ConnectionInfo connInfo;
             connInfo.handle           = handle;
@@ -440,13 +668,10 @@ public:
             connInfo.uid              = MNDIAG_MANAGER_EFFECTIVE_UID;
             connInfo.remoteSocketPath = "";
 
-            m_manager.m_connections[hostname] = std::move(connInfo);
+            connMgr->AddConnection(std::move(hostname), std::move(connInfo));
         }
     }
 
-    /**
-     * @brief Set up a loopback connection for testing
-     */
     void SetupLoopbackConnection()
     {
         ConnectionInfo connInfo;
@@ -456,20 +681,104 @@ public:
         connInfo.uid              = MNDIAG_MANAGER_EFFECTIVE_UID;
         connInfo.remoteSocketPath = "";
 
-        m_manager.m_connections["localhost"] = std::move(connInfo);
+        GetConcreteConnectionManager()->AddConnection("localhost", std::move(connInfo));
     }
 
-    /**
-     * @brief Run the multi-node diagnostic on the head node
-     *
-     * @param params Parameters for the diagnostic
-     * @param effectiveUid Effective UID of the caller
-     * @param response Reference to a response structure to populate
-     * @return dcgmReturn_t DCGM_ST_OK if successful
-     */
-    dcgmReturn_t RunHeadNode(dcgmRunMnDiag_t const &params, uid_t effectiveUid, dcgmMnDiagResponse_t &response)
+    dcgmReturn_t HandleRunHeadNode(dcgmRunMnDiag_t const &params,
+                                   uid_t effectiveUid,
+                                   dcgmMnDiagResponse_t &response,
+                                   dcgm_connection_id_t connectionId = 42)
     {
-        return m_manager.RunHeadNode(params, effectiveUid, response);
+        return m_manager.HandleRunHeadNode(params, effectiveUid, response, connectionId);
+    }
+
+    dcgmReturn_t HandleClientDisconnect(dcgm_connection_id_t connectionId)
+    {
+        return m_manager.HandleClientDisconnect(connectionId);
+    }
+
+    dcgmReturn_t StopHeadNode()
+    {
+        return m_manager.StopHeadNode();
+    }
+
+    // --- Internal-operation forwarders (now public on manager) ---
+
+    dcgmReturn_t AcquireResources()
+    {
+        return m_manager.AcquireResources();
+    }
+
+    dcgmReturn_t ReleaseResources()
+    {
+        return m_manager.ReleaseResources();
+    }
+
+    dcgmReturn_t ReserveRemoteResources(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
+    {
+        return m_manager.ReserveRemoteResources(testType);
+    }
+
+    dcgmReturn_t ReleaseRemoteResources(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
+    {
+        return m_manager.ReleaseRemoteResources(testType);
+    }
+
+    dcgmReturn_t DisconnectRemoteNodes()
+    {
+        return m_manager.DisconnectRemoteNodes();
+    }
+
+    dcgmReturn_t GetNodeInfo(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
+    {
+        return m_manager.GetNodeInfo(testType);
+    }
+
+    dcgmReturn_t AuthorizeRemoteConnections(dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm)
+    {
+        return m_manager.AuthorizeRemoteConnections(testType);
+    }
+
+    dcgmReturn_t RevokeRemoteAuthorizations()
+    {
+        return m_manager.RevokeRemoteAuthorizations();
+    }
+
+    dcgmReturn_t BroadcastRunParametersToRemoteNodes(dcgmRunMnDiag_t const &params,
+                                                     unsigned int timeToRunSeconds                 = 0,
+                                                     std::optional<MnDiagWorkload> const &workload = std::nullopt,
+                                                     std::optional<uid_t> sessionUid               = std::nullopt)
+    {
+        return m_manager.BroadcastRunParametersToRemoteNodes(params, timeToRunSeconds, workload, sessionUid);
+    }
+
+    /** @return The in-memory filesystem the manager writes workload files to. */
+    MockMnDiagWorkloadFileOps &GetWorkloadFileOps()
+    {
+        return *m_workloadFileOps;
+    }
+
+    int GetCudaVersion()
+    {
+        return m_manager.GetCudaVersion();
+    }
+
+    void LoadSupportedSkusFromEnv()
+    {
+        m_manager.LoadSupportedSkusFromEnv();
+    }
+
+    void PopulateMpiFailureResponseStruct(MnDiagMpiRunnerBase *mpiRunner,
+                                          dcgmMnDiagResponse_v2 &response,
+                                          std::optional<pid_t> mpiPID,
+                                          DcgmNs::Utils::LogPaths const &logPaths)
+    {
+        m_manager.PopulateMpiFailureResponseStruct(mpiRunner, response, mpiPID, logPaths);
+    }
+
+    void SetCurrentTestInfo(TestInfo testInfo)
+    {
+        m_manager.SetCurrentTestInfo(std::move(testInfo));
     }
 
     void SetMockCudaVersion(int mockCudaVersion = 12000)
@@ -496,12 +805,37 @@ public:
         m_mockPath = path;
     }
 
+    void ConfigureSingleSupportedGpu(MockDcgmCoreProxy &coreProxy)
+    {
+        dcgmcm_gpu_info_cached_t gpuInfo {};
+        gpuInfo.gpuId                  = 0;
+        gpuInfo.pciInfo.pciDeviceId    = 0x29410000;
+        gpuInfo.pciInfo.pciSubSystemId = 0x10de0000;
+        coreProxy.SetMockGpuIds({ 0 });
+        coreProxy.SetMockGpuInfo({ gpuInfo });
+        coreProxy.SetMockGpuIdsSameSku(true);
+    }
+
+    std::unique_ptr<MockMnDiagStateMachine> MakeSuccessfulStateMachine()
+    {
+        auto stateMachine = std::make_unique<MockMnDiagStateMachine>(MakeStatusCallback());
+        MockMnDiagStateMachine::Config config;
+        config.detectedProcessInfo = { { 1234, "mock-diagnostic" } };
+        stateMachine->SetConfig(config);
+        return stateMachine;
+    }
+
+    dcgmRunMnDiag_t MakeLocalRunParams(std::string_view testName = "mnubergemm")
+    {
+        dcgmRunMnDiag_t params {};
+        params.version = dcgmRunMnDiag_version;
+        std::string const testNameString(testName);
+        SafeCopyTo(params.testName, testNameString.c_str());
+        SafeCopyTo(params.hostList[0], "localhost");
+        return params;
+    }
+
 private:
-    /**
-     * @brief Get the callback structure for initializing the manager
-     *
-     * @return dcgmCoreCallbacks_t Callback structure
-     */
     dcgmCoreCallbacks_t GetCallbacks()
     {
         dcgmCoreCallbacks_t callbacks = {};
@@ -512,8 +846,10 @@ private:
         return callbacks;
     }
 
-    int m_mockCudaVersion   = 0;
-    int m_systemCudaVersion = 0;
+    MockMnDiagStateMachine *m_mockStateMachine   = nullptr;
+    MockMnDiagWorkloadFileOps *m_workloadFileOps = nullptr;
+    int m_mockCudaVersion                        = 0;
+    int m_systemCudaVersion                      = 0;
     std::string m_mockPath {};
 };
 
@@ -571,7 +907,7 @@ private:
  * Tests for the ExtractHostnameAndPort method
  * Verifies parsing of host strings with various formats
  */
-TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
+TEST_CASE("ExtractHostnameAndPort [mndiag]")
 {
     // Common variables for all tests
     std::string host;
@@ -591,7 +927,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_OK);
             REQUIRE(extractedHostname == "hostname");
@@ -602,7 +939,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:8888";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_OK);
             REQUIRE(extractedHostname == "hostname");
@@ -613,7 +951,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:7777=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_OK);
             REQUIRE(extractedHostname == "hostname");
@@ -625,7 +964,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
             host = "hostname:unix:///tmp/socket=0,1,2";
             std::string extractedSocketPath;
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_OK);
             REQUIRE(extractedHostname == "hostname");
@@ -637,7 +977,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname=123";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_OK);
             REQUIRE(extractedHostname == "hostname");
@@ -648,7 +989,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:1=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_OK);
             REQUIRE(extractedHostname == "hostname");
@@ -659,7 +1001,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:65535=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_OK);
             REQUIRE(extractedHostname == "hostname");
@@ -678,7 +1021,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -687,7 +1031,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -696,7 +1041,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:invalid=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -705,7 +1051,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:-1=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -714,7 +1061,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:65536=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -723,7 +1071,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -732,7 +1081,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = ":hostname=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -741,7 +1091,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:unix//path=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -750,7 +1101,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = ":unix:///tmp/socket=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -759,7 +1111,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = ":::=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -768,7 +1121,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:unix:/path=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -777,7 +1131,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname=a,b,c";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             // Note: We're only testing the hostname/port extraction, not the GPU ID validation
             REQUIRE(result == DCGM_ST_OK);
@@ -788,7 +1143,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:unix://=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             // This should be valid for the ExtractHostnameAndPort function
             // since it doesn't validate the path part of the Unix socket
@@ -801,7 +1157,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "hostname:99999=0,1,2";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -811,7 +1168,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "host1:unix=0,1";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -820,7 +1178,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "host1:12345garbage=0,1";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -829,7 +1188,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "host1:1a2b3c45=0,1";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -838,7 +1198,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "ExtractHostnameAndPort [mndiag]")
         {
             host = "host1:1.2345=0,1";
 
-            result = ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
+            result
+                = DcgmNs::MnDiag::ExtractHostnameAndPort(host, extractedHostname, extractedPort, extractedSocketPath);
 
             REQUIRE(result == DCGM_ST_BADPARAM);
         }
@@ -1784,22 +2145,32 @@ TEST_CASE_METHOD(MnDiagManagerTests, "Remote Resources Management Tests with non
         GetDcgmCoreProxy()->SetMockGpuInfo({ gpuInfo });
 
         dcgm_mndiag_msg_node_info_t message {};
-        message.header.version = dcgm_mndiag_msg_node_info_version2;
+        message.header.version = dcgm_mndiag_msg_node_info_version3;
 
         REQUIRE(HandleGetNodeInfo(&message.header) == DCGM_ST_OK);
         REQUIRE(message.nodeInfo.numGpus == 1);
         CHECK(message.nodeInfo.gpus[0].gpuId == 7);
         CHECK(std::string(message.nodeInfo.gpus[0].uuid) == "GPU-uuid-7");
 
-        message.header.version = dcgm_mndiag_msg_node_info_version1;
-        CHECK(HandleGetNodeInfo(&message.header) == DCGM_ST_VER_MISMATCH);
-
         dcgm_mndiag_msg_node_info_t incompleteMessage {};
-        incompleteMessage.header.version = dcgm_mndiag_msg_node_info_version2;
+        incompleteMessage.header.version = dcgm_mndiag_msg_node_info_version3;
         GetDcgmCoreProxy()->SetMockGpuIds({ 8 });
         GetDcgmCoreProxy()->SetMockGpuInfo({});
         CHECK(HandleGetNodeInfo(&incompleteMessage.header) == DCGM_ST_NO_DATA);
         CHECK(incompleteMessage.nodeInfo.numGpus == 0);
+    }
+
+    SECTION("HandleGetNodeInfo rejects every superseded message version")
+    {
+        InitMockCuda();
+
+        for (unsigned int version : { dcgm_mndiag_msg_node_info_version1, dcgm_mndiag_msg_node_info_version2 })
+        {
+            dcgm_mndiag_msg_node_info_t message {};
+            message.header.version = version;
+            CAPTURE(version);
+            CHECK(HandleGetNodeInfo(&message.header) == DCGM_ST_VER_MISMATCH);
+        }
     }
 
     SECTION("HandleGetNodeInfo propagates active GPU ID collection failures")
@@ -1807,7 +2178,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "Remote Resources Management Tests with non
         InitMockCuda();
         GetDcgmCoreProxy()->SetMockGpuIdsResult(DCGM_ST_GENERIC_ERROR);
         dcgm_mndiag_msg_node_info_t message {};
-        message.header.version = dcgm_mndiag_msg_node_info_version2;
+        message.header.version = dcgm_mndiag_msg_node_info_version3;
 
         CHECK(HandleGetNodeInfo(&message.header) == DCGM_ST_GENERIC_ERROR);
         CHECK(message.nodeInfo.numGpus == 0);
@@ -1819,7 +2190,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "Remote Resources Management Tests with non
         GetDcgmCoreProxy()->SetMockGpuIds({ 0 });
         GetDcgmCoreProxy()->SetMockGpuInfoResult(DCGM_ST_GENERIC_ERROR);
         dcgm_mndiag_msg_node_info_t message {};
-        message.header.version = dcgm_mndiag_msg_node_info_version2;
+        message.header.version = dcgm_mndiag_msg_node_info_version3;
 
         CHECK(HandleGetNodeInfo(&message.header) == DCGM_ST_GENERIC_ERROR);
         CHECK(message.nodeInfo.numGpus == 0);
@@ -1829,7 +2200,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "Remote Resources Management Tests with non
     {
         InitMockCuda();
         dcgm_mndiag_msg_node_info_t message {};
-        message.header.version = dcgm_mndiag_msg_node_info_version2;
+        message.header.version = dcgm_mndiag_msg_node_info_version3;
         std::vector<unsigned int> gpuIds;
         for (size_t gpuIndex = 0; gpuIndex <= std::size(message.nodeInfo.gpus); ++gpuIndex)
         {
@@ -1886,6 +2257,36 @@ TEST_CASE_METHOD(MnDiagManagerTests, "Remote Resources Management Tests with non
 
         CHECK(GetNodeInfo() == DCGM_ST_BADPARAM);
         CHECK_FALSE(GetNodeInfoMap().contains("test-node-0"));
+    }
+
+    SECTION("GetNodeInfo records the hostname each host reports for itself")
+    {
+        InitMockCuda();
+        SetupLoopbackConnection();
+        SetupMockConnections(1);
+        m_mockDcgmOps.SetMultinodeRequestHandler(dcgmMultinodeRequestType_t::GetNodeInfo,
+                                                 [](dcgmHandle_t, dcgmMultinodeRequest_t *request) {
+                                                     auto &nodeInfo = request->requestData.nodeInfo;
+                                                     SafeCopyTo(nodeInfo.dcgmVersion, "test-dcgm");
+                                                     SafeCopyTo(nodeInfo.driverVersion, "test-driver");
+                                                     SafeCopyTo(nodeInfo.hostname, "remote-reported-name");
+                                                     return DCGM_ST_OK;
+                                                 });
+
+        REQUIRE(GetNodeInfo() == DCGM_ST_OK);
+        auto const &nodeInfo = GetNodeInfoMap();
+        REQUIRE(nodeInfo.size() == 2);
+
+        CHECK(nodeInfo.at("test-node-0").reportedHostname == "remote-reported-name");
+        CHECK(nodeInfo.at("test-node-0").mpiNodeName == "test-node-0");
+        CHECK(nodeInfo.at("test-node-0").dcgmVersion == "test-dcgm");
+        CHECK(nodeInfo.at("test-node-0").driverVersion == "test-driver");
+
+        // The head node's stored name must match what HandleGetNodeInfo reports for this host.
+        dcgm_mndiag_msg_node_info_t localMessage {};
+        localMessage.header.version = dcgm_mndiag_msg_node_info_version;
+        REQUIRE(HandleGetNodeInfo(&localMessage.header) == DCGM_ST_OK);
+        CHECK(nodeInfo.at("localhost").reportedHostname == std::string(localMessage.nodeInfo.hostname));
     }
 }
 
@@ -2469,6 +2870,500 @@ TEST_CASE_METHOD(MnDiagManagerTests, "DisconnectRemoteNodes Tests [mndiag]")
     }
 }
 
+SCENARIO_METHOD(MnDiagManagerTests, "Owner disconnect recovers after a rejected overlapping run", "[DCGM-8160]")
+{
+    GIVEN("an active NVLoom run with remote resources reserved")
+    {
+        BlockingRunnerState blockingState;
+        auto runnerFactory = std::make_unique<ConcurrentRunMpiRunnerFactory>(blockingState);
+        auto *factory      = runnerFactory.get();
+        auto coreProxy     = std::make_unique<MockDcgmCoreProxy>();
+        auto *core         = coreProxy.get();
+        auto stateMachine  = MakeSuccessfulStateMachine();
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        ConfigureSingleSupportedGpu(*core);
+
+        std::atomic_bool workerAuthorized { false };
+        std::atomic_bool workerReserved { false };
+        std::vector<dcgmMultinodeTestType_t> authorizedTestTypes;
+        std::mutex authorizedTestTypesMutex;
+        m_mockDcgmOps.SetMultinodeRequestHandler(dcgmMultinodeRequestType_t::AuthorizeConnection,
+                                                 [&](dcgmHandle_t /* handle */, dcgmMultinodeRequest_t *request) {
+                                                     bool expected = false;
+                                                     if (!workerAuthorized.compare_exchange_strong(expected, true))
+                                                     {
+                                                         return DCGM_ST_MNDIAG_CONNECTION_UNAUTHORIZED;
+                                                     }
+                                                     std::lock_guard lock(authorizedTestTypesMutex);
+                                                     authorizedTestTypes.push_back(request->testType);
+                                                     return DCGM_ST_OK;
+                                                 });
+        m_mockDcgmOps.SetMultinodeRequestHandler(
+            dcgmMultinodeRequestType_t::ReserveResources,
+            [&](dcgmHandle_t /* handle */, dcgmMultinodeRequest_t *request) {
+                bool expected       = false;
+                bool const reserved = workerAuthorized.load() && workerReserved.compare_exchange_strong(expected, true);
+                request->requestData.resource.response = reserved ? MnDiagStatus::RESERVED : MnDiagStatus::FAILED;
+                return DCGM_ST_OK;
+            });
+        m_mockDcgmOps.SetMultinodeRequestHandler(dcgmMultinodeRequestType_t::DetectProcess,
+                                                 [](dcgmHandle_t /* handle */, dcgmMultinodeRequest_t *request) {
+                                                     request->requestData.resource.response = MnDiagStatus::RUNNING;
+                                                     return DCGM_ST_OK;
+                                                 });
+        m_mockDcgmOps.SetMultinodeRequestHandler(dcgmMultinodeRequestType_t::ReleaseResources,
+                                                 [&](dcgmHandle_t /* handle */, dcgmMultinodeRequest_t *request) {
+                                                     bool expected = true;
+                                                     bool const released
+                                                         = workerReserved.compare_exchange_strong(expected, false);
+                                                     request->requestData.resource.response
+                                                         = released ? MnDiagStatus::READY : MnDiagStatus::FAILED;
+                                                     return DCGM_ST_OK;
+                                                 });
+        m_mockDcgmOps.SetMultinodeRequestHandler(
+            dcgmMultinodeRequestType_t::RevokeAuthorization,
+            [&](dcgmHandle_t /* handle */, dcgmMultinodeRequest_t * /* request */) {
+                bool expected = true;
+                if (workerReserved.load() || !workerAuthorized.compare_exchange_strong(expected, false))
+                {
+                    return DCGM_ST_MNDIAG_CONNECTION_UNAUTHORIZED;
+                }
+                return DCGM_ST_OK;
+            });
+
+        auto installActiveTunnelManagers = [this] {
+            auto tcpTunnelManager = std::make_unique<MockTcpSSHTunnelManager>();
+            tcpTunnelManager->SetDefaultRemotePort(12345);
+            tcpTunnelManager->SetStartSessionResult(DcgmNs::Common::RemoteConn::detail::TunnelState::Active);
+            SetTcpSSHTunnelManager(std::move(tcpTunnelManager));
+            SetUdsSSHTunnelManager(std::make_unique<MockUdsSSHTunnelManager>());
+        };
+        installActiveTunnelManagers();
+
+        auto nvloomParams = MakeLocalRunParams("nvloom");
+        SafeCopyTo(nvloomParams.hostList[1], "test-node-1:5555");
+        auto mnnvbandwidthParams = MakeLocalRunParams("mnnvbandwidth");
+        SafeCopyTo(mnnvbandwidthParams.hostList[1], "test-node-1:5555");
+        SafeCopyTo(mnnvbandwidthParams.testParms[0], "mnnvbandwidth.gpuPairs=all");
+
+        auto firstResponsePtr = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        auto &firstResponse   = *firstResponsePtr;
+        firstResponse.version = dcgmMnDiagResponse_version;
+        dcgmReturn_t firstResult { DCGM_ST_PENDING };
+        constexpr dcgm_connection_id_t ownerConnection = 101;
+        std::jthread firstRun([&] {
+            firstResult = HandleRunHeadNode(nvloomParams, MNDIAG_MANAGER_EFFECTIVE_UID, firstResponse, ownerConnection);
+        });
+        DcgmNs::Defer releaseBlockingRunner([&blockingState] { blockingState.Release(); });
+
+        bool const firstRunIsWaiting = blockingState.WaitUntilEntered(c_testSynchronizationTimeout);
+        if (!firstRunIsWaiting)
+        {
+            blockingState.Release();
+        }
+        REQUIRE(firstRunIsWaiting);
+        REQUIRE(factory->GetCreateCount() == 1);
+        REQUIRE(core->GetChildProcessManagerResetCount() == 0);
+        REQUIRE(workerAuthorized.load());
+        REQUIRE(workerReserved.load());
+
+        auto const activeRunRequestCount = m_mockDcgmOps.GetMultinodeRequestCallCount();
+
+        WHEN("MNVBandwidth is rejected, then the initiating client disconnects")
+        {
+            auto overlapResponsePtr     = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            overlapResponsePtr->version = dcgmMnDiagResponse_version;
+            auto const overlapResult    = HandleRunHeadNode(
+                mnnvbandwidthParams, MNDIAG_MANAGER_EFFECTIVE_UID, *overlapResponsePtr, ownerConnection + 1);
+            auto const requestCountAfterOverlap = m_mockDcgmOps.GetMultinodeRequestCallCount();
+            auto const nonOwnerDisconnectResult = HandleClientDisconnect(ownerConnection + 1);
+            auto const stopsAfterNonOwner       = blockingState.GetStopRequestCount();
+            auto const ownerDisconnectResult    = HandleClientDisconnect(ownerConnection);
+            firstRun.join();
+
+            auto const releaseCountAfterCancellation
+                = m_mockDcgmOps.GetMultinodeRequestTypeCount(dcgmMultinodeRequestType_t::ReleaseResources);
+            auto const revokeCountAfterCancellation
+                = m_mockDcgmOps.GetMultinodeRequestTypeCount(dcgmMultinodeRequestType_t::RevokeAuthorization);
+            auto const disconnectCountAfterCancellation  = m_mockDcgmOps.GetDisconnectCallCount();
+            auto const resetCountAfterCancellation       = core->GetChildProcessManagerResetCount();
+            auto const workerAuthorizedAfterCancellation = workerAuthorized.load();
+            auto const workerReservedAfterCancellation   = workerReserved.load();
+
+            installActiveTunnelManagers();
+            auto followOnResponsePtr     = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            followOnResponsePtr->version = dcgmMnDiagResponse_version;
+            auto const followOnResult    = HandleRunHeadNode(
+                mnnvbandwidthParams, MNDIAG_MANAGER_EFFECTIVE_UID, *followOnResponsePtr, ownerConnection + 1);
+
+            THEN("the owner is cleaned up and a later MNVBandwidth run returns a valid response")
+            {
+                CHECK(overlapResult == DCGM_ST_IN_USE);
+                CHECK(requestCountAfterOverlap == activeRunRequestCount);
+                CHECK(nonOwnerDisconnectResult == DCGM_ST_OK);
+                CHECK(stopsAfterNonOwner == 0);
+                CHECK(ownerDisconnectResult == DCGM_ST_OK);
+                CHECK(blockingState.GetStopRequestCount() == 1);
+                CHECK(firstResult == DCGM_ST_OK);
+                CHECK(releaseCountAfterCancellation == 1);
+                CHECK(revokeCountAfterCancellation == 1);
+                CHECK(disconnectCountAfterCancellation == 1);
+                CHECK(resetCountAfterCancellation == 0);
+                CHECK_FALSE(workerAuthorizedAfterCancellation);
+                CHECK_FALSE(workerReservedAfterCancellation);
+                CHECK(followOnResult == DCGM_ST_OK);
+                REQUIRE(followOnResponsePtr->numTests == 1);
+                CHECK(std::string_view(followOnResponsePtr->tests[0].name) == "MNNVBANDWIDTH");
+                CHECK(followOnResponsePtr->tests[0].result == DCGM_DIAG_RESULT_PASS);
+                CHECK(factory->GetCreateCount() == 2);
+                CHECK(core->GetChildProcessManagerResetCount() == 0);
+                CHECK_FALSE(workerAuthorized.load());
+                CHECK_FALSE(workerReserved.load());
+                std::lock_guard lock(authorizedTestTypesMutex);
+                REQUIRE(authorizedTestTypes.size() == 2);
+                CHECK(authorizedTestTypes[0] == dcgmMultinodeTestType_t::nvloom);
+                CHECK(authorizedTestTypes[1] == dcgmMultinodeTestType_t::mnnvbandwidth);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests,
+                "Pending cancellation is forwarded when the head-node runner is published",
+                "[DCGM-8160]")
+{
+    auto const stopResult = GENERATE(DCGM_ST_OK, DCGM_ST_CHILD_NOT_KILLED);
+    CAPTURE(stopResult);
+
+    GIVEN("an admitted run blocked immediately before runner publication")
+    {
+        RunnerPublicationState publicationState;
+        auto runnerFactory = std::make_unique<PublicationMpiRunnerFactory>(publicationState, stopResult);
+        auto *factory      = runnerFactory.get();
+        auto coreProxy     = std::make_unique<MockDcgmCoreProxy>();
+        auto *core         = coreProxy.get();
+        auto stateMachine  = MakeSuccessfulStateMachine();
+
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        ConfigureSingleSupportedGpu(*core);
+
+        dcgmRunMnDiag_t params = MakeLocalRunParams();
+        auto responsePtr       = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        auto &response         = *responsePtr;
+        response.version       = dcgmMnDiagResponse_version;
+        dcgmReturn_t runResult { DCGM_ST_PENDING };
+        constexpr dcgm_connection_id_t ownerConnection = 101;
+        std::jthread runThread(
+            [&] { runResult = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response, ownerConnection); });
+        DcgmNs::Defer releaseFactory([&publicationState] { publicationState.ReleaseFactory(); });
+
+        bool const factoryIsWaiting = publicationState.WaitUntilFactoryEntered();
+        if (!factoryIsWaiting)
+        {
+            publicationState.ReleaseFactory();
+        }
+        REQUIRE(factoryIsWaiting);
+
+        WHEN("the owner disconnects before the runner is returned by the factory")
+        {
+            auto const disconnectResult = HandleClientDisconnect(ownerConnection);
+            publicationState.ReleaseFactory();
+            runThread.join();
+            auto const firstResetCount = core->GetChildProcessManagerResetCount();
+
+            auto secondResponsePtr = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            auto &secondResponse   = *secondResponsePtr;
+            secondResponse.version = dcgmMnDiagResponse_version;
+            auto const secondRunResult
+                = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, secondResponse, ownerConnection + 1);
+
+            THEN("the pending cancellation result is propagated and admission remains reusable")
+            {
+                CHECK(disconnectResult == DCGM_ST_OK);
+                CHECK(publicationState.GetStopRequestCount() == 1);
+                CHECK(runResult == (stopResult == DCGM_ST_OK ? DCGM_ST_CHILD_SIGNAL_RECEIVED : stopResult));
+                CHECK(firstResetCount == 0);
+                CHECK(core->GetChildProcessManagerResetCount() == 0);
+                CHECK(secondRunResult == DCGM_ST_OK);
+                CHECK(factory->GetCreateCount() == 2);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests, "Terminal child destruction failure is returned by the run owner", "[DCGM-8160]")
+{
+    GIVEN("a successfully executing runner whose terminal child destruction fails")
+    {
+        TerminalCleanupRunnerState terminalCleanupState { DCGM_ST_OK, DCGM_ST_CHILD_NOT_KILLED };
+        auto runnerFactory = std::make_unique<TerminalCleanupMpiRunnerFactory>(terminalCleanupState);
+        auto coreProxy     = std::make_unique<MockDcgmCoreProxy>();
+        auto stateMachine  = MakeSuccessfulStateMachine();
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        ConfigureSingleSupportedGpu(*GetDcgmCoreProxy());
+
+        auto params          = MakeLocalRunParams();
+        auto responsePtr     = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        responsePtr->version = dcgmMnDiagResponse_version;
+
+        WHEN("the run completes")
+        {
+            auto const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, *responsePtr);
+
+            THEN("the terminal cleanup failure is returned after exactly one destruction attempt")
+            {
+                CHECK(result == DCGM_ST_CHILD_NOT_KILLED);
+                CHECK(terminalCleanupState.GetStopCount() == 1);
+                CHECK(GetStatus() == MnDiagStatus::READY);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests,
+                "Execution failure takes precedence over terminal child destruction failure",
+                "[DCGM-8160]")
+{
+    GIVEN("a runner whose execution and terminal child destruction both fail")
+    {
+        TerminalCleanupRunnerState terminalCleanupState { DCGM_ST_TIMEOUT, DCGM_ST_CHILD_NOT_KILLED };
+        auto runnerFactory = std::make_unique<TerminalCleanupMpiRunnerFactory>(terminalCleanupState);
+        auto coreProxy     = std::make_unique<MockDcgmCoreProxy>();
+        auto stateMachine  = MakeSuccessfulStateMachine();
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        ConfigureSingleSupportedGpu(*GetDcgmCoreProxy());
+
+        auto params          = MakeLocalRunParams();
+        auto responsePtr     = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        responsePtr->version = dcgmMnDiagResponse_version;
+
+        WHEN("the run completes")
+        {
+            auto const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, *responsePtr);
+
+            THEN("the execution failure is returned after exactly one destruction attempt")
+            {
+                CHECK(result == DCGM_ST_TIMEOUT);
+                CHECK(terminalCleanupState.GetStopCount() == 1);
+                CHECK(GetStatus() == MnDiagStatus::READY);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests, "Cleanup errors do not retain head-node admission", "[DCGM-8160]")
+{
+    GIVEN("an admitted run whose resource release fails during terminal cleanup")
+    {
+        auto runnerFactory = std::make_unique<MockMnDiagMpiRunnerFactory>();
+        runnerFactory->SetMockTestBinaryPath("/bin/true");
+        auto *factory     = runnerFactory.get();
+        auto coreProxy    = std::make_unique<MockDcgmCoreProxy>();
+        auto *core        = coreProxy.get();
+        auto stateMachine = MakeSuccessfulStateMachine();
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        SetTcpSSHTunnelManager(std::make_unique<MockTcpSSHTunnelManager>());
+        SetUdsSSHTunnelManager(std::make_unique<MockUdsSSHTunnelManager>());
+        ConfigureSingleSupportedGpu(*core);
+
+        m_mockDcgmOps.SetConnectV3Result(DCGM_ST_OK);
+        SetReserveResourcesResponse(MnDiagStatus::RESERVED);
+        SetReleaseResourcesResponse(MnDiagStatus::FAILED);
+        SetDetectProcessResponse(MnDiagStatus::RUNNING);
+
+        dcgmRunMnDiag_t params = MakeLocalRunParams();
+        SafeCopyTo(params.hostList[1], "test-node-1:5555");
+
+        WHEN("the failing run is cleaned up and a follow-on run is submitted")
+        {
+            auto responsePtr                = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            auto &response                  = *responsePtr;
+            response.version                = dcgmMnDiagResponse_version;
+            auto const firstResult          = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+            auto const firstCreateCount     = factory->m_createMpiRunnerCount;
+            auto const firstResetCount      = core->GetChildProcessManagerResetCount();
+            auto const firstDisconnectCount = m_mockDcgmOps.GetDisconnectCallCount();
+
+            SetReleaseResourcesResponse(MnDiagStatus::READY);
+            SetTcpSSHTunnelManager(std::make_unique<MockTcpSSHTunnelManager>());
+            SetUdsSSHTunnelManager(std::make_unique<MockUdsSSHTunnelManager>());
+            auto secondResponsePtr  = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            auto &secondResponse    = *secondResponsePtr;
+            secondResponse.version  = dcgmMnDiagResponse_version;
+            auto const secondResult = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, secondResponse);
+
+            THEN("the cleanup error is reported without global child cleanup and a later run succeeds")
+            {
+                CHECK(firstResult == DCGM_ST_GENERIC_ERROR);
+                CHECK(firstCreateCount == 1);
+                CHECK(firstResetCount == 0);
+                CHECK(firstDisconnectCount == 1);
+                CHECK(secondResult == DCGM_ST_OK);
+                CHECK(factory->m_createMpiRunnerCount == 2);
+                CHECK(core->GetChildProcessManagerResetCount() == 0);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests, "Invalid tests are rejected before remote head-node setup", "[DCGM-8160]")
+{
+    GIVEN("an admitted run with tunnels initialized and an invalid test name")
+    {
+        auto runnerFactory = std::make_unique<MockMnDiagMpiRunnerFactory>();
+        runnerFactory->SetMockTestBinaryPath("/bin/true");
+        auto *factory     = runnerFactory.get();
+        auto coreProxy    = std::make_unique<MockDcgmCoreProxy>();
+        auto *core        = coreProxy.get();
+        auto stateMachine = MakeSuccessfulStateMachine();
+        auto *state       = stateMachine.get();
+
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        SetTcpSSHTunnelManager(std::make_unique<MockTcpSSHTunnelManager>());
+        SetUdsSSHTunnelManager(std::make_unique<MockUdsSSHTunnelManager>());
+        ConfigureSingleSupportedGpu(*core);
+
+        dcgmRunMnDiag_t params = MakeLocalRunParams("unknown-test");
+
+        WHEN("the run is rejected before connections, reservation, or runner creation")
+        {
+            auto responsePtr  = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            auto &response    = *responsePtr;
+            response.version  = dcgmMnDiagResponse_version;
+            auto const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+
+            THEN("no remote or runner work occurs or resets the global child manager")
+            {
+                CHECK(result == DCGM_ST_BADPARAM);
+                CHECK(factory->m_createMpiRunnerCount == 0);
+                CHECK_FALSE(state->GetStats().notifyToReserveCalled);
+                CHECK(m_mockDcgmOps.GetConnectV3CallCount() == 0);
+                CHECK(m_mockDcgmOps.GetDisconnectCallCount() == 0);
+                CHECK(core->GetChildProcessManagerResetCount() == 0);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests,
+                "Unsupported GPUs are rejected without resetting the global child manager",
+                "[DCGM-8160]")
+{
+    GIVEN("an admitted run with tunnels initialized and an unsupported GPU")
+    {
+        auto runnerFactory = std::make_unique<MockMnDiagMpiRunnerFactory>();
+        auto *factory      = runnerFactory.get();
+        auto coreProxy     = std::make_unique<MockDcgmCoreProxy>();
+        auto *core         = coreProxy.get();
+        auto stateMachine  = MakeSuccessfulStateMachine();
+        auto *state        = stateMachine.get();
+
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        SetTcpSSHTunnelManager(std::make_unique<MockTcpSSHTunnelManager>());
+        SetUdsSSHTunnelManager(std::make_unique<MockUdsSSHTunnelManager>());
+
+        dcgmcm_gpu_info_cached_t gpuInfo {};
+        gpuInfo.gpuId                  = 0;
+        gpuInfo.pciInfo.pciDeviceId    = 0x12340000;
+        gpuInfo.pciInfo.pciSubSystemId = 0x10de0000;
+        core->SetMockGpuIds({ 0 });
+        core->SetMockGpuInfo({ gpuInfo });
+        core->SetMockGpuIdsSameSku(true);
+
+        dcgmRunMnDiag_t params = MakeLocalRunParams();
+
+        WHEN("the run is rejected before test selection, connections, or runner creation")
+        {
+            auto responsePtr  = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            auto &response    = *responsePtr;
+            response.version  = dcgmMnDiagResponse_version;
+            auto const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+
+            THEN("the rejection does not reset hostengine child processes")
+            {
+                CHECK(result == DCGM_ST_NOT_SUPPORTED);
+                CHECK(factory->m_createMpiRunnerCount == 0);
+                CHECK_FALSE(state->GetStats().notifyToReserveCalled);
+                CHECK(m_mockDcgmOps.GetConnectV3CallCount() == 0);
+                CHECK(m_mockDcgmOps.GetDisconnectCallCount() == 0);
+                CHECK(core->GetChildProcessManagerResetCount() == 0);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests, "Explicit stop waits for owner-driven cleanup", "[DCGM-8160][stop]")
+{
+    GIVEN("an active head-node run blocked in its MPI runner")
+    {
+        BlockingRunnerState blockingState;
+        auto runnerFactory = std::make_unique<ConcurrentRunMpiRunnerFactory>(blockingState);
+        auto coreProxy     = std::make_unique<MockDcgmCoreProxy>();
+        auto *core         = coreProxy.get();
+        auto stateMachine  = MakeSuccessfulStateMachine();
+
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(std::move(stateMachine));
+        SetCoreProxy(std::move(coreProxy));
+        ConfigureSingleSupportedGpu(*core);
+
+        dcgmRunMnDiag_t params = MakeLocalRunParams();
+        auto responsePtr       = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        auto &response         = *responsePtr;
+        response.version       = dcgmMnDiagResponse_version;
+        dcgmReturn_t runResult { DCGM_ST_PENDING };
+        std::jthread runThread(
+            [&] { runResult = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response, 101); });
+
+        bool const runIsWaiting = blockingState.WaitUntilEntered(c_testSynchronizationTimeout);
+        if (!runIsWaiting)
+        {
+            blockingState.Release();
+        }
+        REQUIRE(runIsWaiting);
+
+        WHEN("an explicit stop is followed by an idle stop and another run")
+        {
+            auto const activeStopResult = StopHeadNode();
+            runThread.join();
+            auto const resetCountAfterActiveStop = core->GetChildProcessManagerResetCount();
+            auto const idleStopResult            = StopHeadNode();
+            auto const resetCountAfterIdleStop   = core->GetChildProcessManagerResetCount();
+
+            auto secondResponsePtr     = MakeUniqueZero<dcgmMnDiagResponse_t>();
+            auto &secondResponse       = *secondResponsePtr;
+            secondResponse.version     = dcgmMnDiagResponse_version;
+            auto const secondRunResult = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, secondResponse, 102);
+
+            THEN("the owner cleans once, idle stop is idempotent, and admission is reusable")
+            {
+                CHECK(activeStopResult == DCGM_ST_OK);
+                CHECK(blockingState.GetStopRequestCount() == 1);
+                CHECK(runResult == DCGM_ST_OK);
+                CHECK(resetCountAfterActiveStop == 0);
+                CHECK(idleStopResult == DCGM_ST_OK);
+                CHECK(resetCountAfterIdleStop == 0);
+                CHECK(secondRunResult == DCGM_ST_OK);
+                CHECK(core->GetChildProcessManagerResetCount() == 0);
+            }
+        }
+    }
+}
+
 /**
  * Tests for the RunHeadNode method
  * Tests the main multi-node diagnostic execution function on the head node
@@ -2480,12 +3375,12 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
     auto skus = GetSupportedSkus();
     SetMockCudaVersion(12000);
 
-    for (auto const &[idx, sku] : std::ranges::views::enumerate(skus))
+    for (auto const &[idx, skuEntry] : std::ranges::views::enumerate(skus))
     {
         unsigned int deviceId = 0;
         try
         {
-            deviceId = std::stoul(sku, nullptr, 16); // Handles hex or decimal
+            deviceId = std::stoul(skuEntry.first, nullptr, 16); // Handles hex or decimal
         }
         catch (...)
         {
@@ -2577,7 +3472,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         GetDcgmCoreProxy()->SetMockCudaVersion(12000);
 
         // Call method under test
-        dcgmReturn_t result = m_manager.RunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+        dcgmReturn_t result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
 
         // Verify results
         dcgmReturn_t const expectedResult = executionBehavior == 2 ? DCGM_ST_TIMEOUT : DCGM_ST_OK;
@@ -2677,7 +3572,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         GetDcgmCoreProxy()->SetMockCudaVersion(12000);
 
         // Call method under test
-        dcgmReturn_t result = m_manager.RunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+        dcgmReturn_t result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
 
         // Verify results
         REQUIRE(result == DCGM_ST_OK);
@@ -2734,7 +3629,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
         // Call method under test
-        dcgmReturn_t result = m_manager.RunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+        dcgmReturn_t result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
 
         // Verify results
         REQUIRE(result == DCGM_ST_REMOTE_SSH_CONNECTION_FAILED);
@@ -2790,7 +3685,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
         // Call method under test
-        dcgmReturn_t result = m_manager.RunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+        dcgmReturn_t result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
 
         // Verify results
         REQUIRE(result == DCGM_ST_IN_USE);
@@ -2828,9 +3723,11 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         class CustomMockMpiRunnerFactory : public MockMnDiagMpiRunnerFactory
         {
         public:
-            std::unique_ptr<MnDiagMpiRunnerBase> CreateMpiRunner(DcgmCoreProxyBase & /* coreProxy */,
-                                                                 dcgmMultinodeTestType_t /* testType */,
-                                                                 uid_t /* effectiveUid */) override
+            std::unique_ptr<MnDiagMpiRunnerBase> CreateMpiRunner(
+                DcgmCoreProxyBase & /* coreProxy */,
+                dcgmMultinodeTestType_t /* testType */,
+                uid_t /* effectiveUid */,
+                DcgmNs::MnDiag::MnDiagUbergemmBin /* ubergemmBin */) override
             {
                 m_createMpiRunnerCount++;
                 auto runner                = std::make_unique<MockMnDiagMpiRunner>();
@@ -2868,7 +3765,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
         // Call method under test
-        dcgmReturn_t result = m_manager.RunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+        dcgmReturn_t result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
 
         // Verify results
         REQUIRE(result == DCGM_ST_GENERIC_ERROR);
@@ -2936,7 +3833,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         dcgmReturn_t driverVersionResult = DCGM_ST_NVML_ERROR;
         GetDcgmCoreProxy()->SetMockDriverVersionResult(driverVersionResult);
         // Call method under test
-        dcgmReturn_t result = m_manager.RunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+        dcgmReturn_t result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
 
         // Verify results. This should be the same as the mock driver version result since that is a
         // fatal error and will halt execution
@@ -2993,7 +3890,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
         // Call method under test
-        dcgmReturn_t result = m_manager.RunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+        dcgmReturn_t result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
 
         // Verify results - should fail because factory returned null
         REQUIRE(result == DCGM_ST_BADPARAM);
@@ -3001,9 +3898,49 @@ TEST_CASE_METHOD(MnDiagManagerTests, "RunHeadNode Tests [mndiag]")
         // Verify factory was called once
         REQUIRE(GetMpiRunnerFactory()->m_createMpiRunnerCount == 1);
     }
+
+    SECTION("RunHeadNode passes the SKU's ubergemm_bin to the factory")
+    {
+        auto [pciDeviceId, expectedBin] = GENERATE(table<unsigned int, DcgmNs::MnDiag::MnDiagUbergemmBin>({
+            { 0x29410000, DcgmNs::MnDiag::MnDiagUbergemmBin::Mnubergemm },
+            { 0x30410000, DcgmNs::MnDiag::MnDiagUbergemmBin::Ubergemm2 },
+        }));
+        CAPTURE(pciDeviceId);
+
+        auto mockMpiRunnerFactory = std::make_unique<MockMnDiagMpiRunnerFactory>();
+        mockMpiRunnerFactory->SetReturnNullNext();
+
+        SetTcpSSHTunnelManager(std::make_unique<MockTcpSSHTunnelManager>());
+        SetMpiRunnerFactory(std::move(mockMpiRunnerFactory));
+        SetStateMachine(std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); }));
+        SetCoreProxy(std::make_unique<MockDcgmCoreProxy>());
+
+        dcgmRunMnDiag_t params {};
+        params.version = dcgmRunMnDiag_version;
+        SafeCopyTo(params.hostList[0], "localhost");
+        SafeCopyTo(params.testName, "mnubergemm");
+
+        auto responsePtr = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        auto &response   = *responsePtr;
+        response.version = dcgmMnDiagResponse_version;
+
+        dcgmcm_gpu_info_cached_t gpuInfo {};
+        gpuInfo.gpuId                  = 0;
+        gpuInfo.pciInfo.pciDeviceId    = pciDeviceId;
+        gpuInfo.pciInfo.pciSubSystemId = 0x10de0000;
+        GetDcgmCoreProxy()->SetMockGpuIds({ 0 });
+        GetDcgmCoreProxy()->SetMockGpuInfo({ gpuInfo });
+        GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
+
+        dcgmReturn_t const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, response);
+
+        CHECK(result == DCGM_ST_BADPARAM);
+        REQUIRE(GetMpiRunnerFactory()->m_createMpiRunnerCount == 1);
+        CHECK(GetMpiRunnerFactory()->m_lastUbergemmBin == expectedBin);
+    }
 }
 
-TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
+TEST_CASE_METHOD(MnDiagManagerTests, "GetLocalSkuSettings [mndiag]")
 {
     // Helper: create a gpu_info struct
     auto make_gpu_info = [](unsigned int gpuId, unsigned int device, unsigned int ssid = 0x0000) {
@@ -3030,7 +3967,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
-        REQUIRE(AreDevicesSupported() == true);
+        REQUIRE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("Devices not supported (no match)")
@@ -3049,7 +3986,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
-        REQUIRE(AreDevicesSupported() == false);
+        REQUIRE_FALSE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("One device supported")
@@ -3068,7 +4005,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(false);
 
-        REQUIRE(AreDevicesSupported() == false);
+        REQUIRE_FALSE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("No GPUs present")
@@ -3085,7 +4022,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
-        REQUIRE(AreDevicesSupported() == false);
+        REQUIRE_FALSE(GetLocalSkuSettings().has_value());
     }
 
 
@@ -3103,7 +4040,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(false);
 
-        REQUIRE(AreDevicesSupported() == false);
+        REQUIRE_FALSE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("GPU info present but no GPU IDs")
@@ -3122,7 +4059,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
-        REQUIRE(AreDevicesSupported() == false);
+        REQUIRE_FALSE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("GPU info and GPU Ids present")
@@ -3141,7 +4078,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
-        REQUIRE(AreDevicesSupported() == true);
+        REQUIRE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("Devices supported (different device IDs) - fail")
@@ -3150,10 +4087,8 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "1240");
         LoadSupportedSkusFromEnv();
         auto skus = GetSupportedSkus();
-        REQUIRE(skus.size() == 3);
+        REQUIRE(skus == DefaultSkusPlus({ "1240" }));
         REQUIRE(skus.contains("2941"));
-        REQUIRE(skus.contains("31c2"));
-        REQUIRE(skus.contains("1240"));
 
         auto mockCoreProxy = std::make_unique<MockDcgmCoreProxy>();
         SetCoreProxy(std::move(mockCoreProxy));
@@ -3169,7 +4104,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(false);
 
-        REQUIRE(AreDevicesSupported() == false);
+        REQUIRE_FALSE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("Devices supported from env and default")
@@ -3177,10 +4112,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "1240");
         LoadSupportedSkusFromEnv();
         auto skus = GetSupportedSkus();
-        REQUIRE(skus.size() == 3);
-        REQUIRE(skus.contains("2941"));
-        REQUIRE(skus.contains("31c2"));
-        REQUIRE(skus.contains("1240"));
+        REQUIRE(skus == DefaultSkusPlus({ "1240" }));
 
         // Setup mock for both SKUs
         auto mockCoreProxy = std::make_unique<MockDcgmCoreProxy>();
@@ -3195,7 +4127,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
-        REQUIRE(AreDevicesSupported() == true);
+        REQUIRE(GetLocalSkuSettings().has_value());
     }
 
     SECTION("Device not present in SKU (env + default)")
@@ -3203,10 +4135,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "1240");
         LoadSupportedSkusFromEnv();
         auto skus = GetSupportedSkus();
-        REQUIRE(skus.size() == 3);
-        REQUIRE(skus.contains("2941"));
-        REQUIRE(skus.contains("31c2"));
-        REQUIRE(skus.contains("1240"));
+        REQUIRE(skus == DefaultSkusPlus({ "1240" }));
 
         // Setup mock for both SKUs
         auto mockCoreProxy = std::make_unique<MockDcgmCoreProxy>();
@@ -3221,7 +4150,49 @@ TEST_CASE_METHOD(MnDiagManagerTests, "AreDevicesSupported [mndiag]")
         GetDcgmCoreProxy()->SetMockGpuInfo(gpuInfos);
         GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
 
-        REQUIRE(AreDevicesSupported() == false);
+        REQUIRE_FALSE(GetLocalSkuSettings().has_value());
+    }
+
+    SECTION("deviceId + ssid entry takes precedence over the deviceId entry")
+    {
+        // The YAML 3041 entry selects ubergemm2; the env adds 3041abcd with the default mnubergemm.
+        ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "3041abcd");
+        LoadSupportedSkusFromEnv();
+        auto skus = GetSupportedSkus();
+        REQUIRE(skus.contains("3041"));
+        REQUIRE(skus.at("3041").ubergemmBin == DcgmNs::MnDiag::MnDiagUbergemmBin::Ubergemm2);
+
+        auto [ssid, expectedBin] = GENERATE(table<unsigned int, DcgmNs::MnDiag::MnDiagUbergemmBin>({
+            { 0xabcd0000, DcgmNs::MnDiag::MnDiagUbergemmBin::Mnubergemm },
+            { 0x221a0000, DcgmNs::MnDiag::MnDiagUbergemmBin::Ubergemm2 },
+        }));
+        CAPTURE(ssid);
+
+        auto mockCoreProxy = std::make_unique<MockDcgmCoreProxy>();
+        SetCoreProxy(std::move(mockCoreProxy));
+        GetDcgmCoreProxy()->SetMockGpuIds({ 0 });
+        GetDcgmCoreProxy()->SetMockGpuInfo({ make_gpu_info(0, 0x30410000, ssid) });
+        GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
+
+        auto const settings = GetLocalSkuSettings();
+        REQUIRE(settings.has_value());
+        CHECK(settings->ubergemmBin == expectedBin);
+    }
+
+    SECTION("Env-override-only SKU selects mnubergemm")
+    {
+        ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "1240");
+        LoadSupportedSkusFromEnv();
+
+        auto mockCoreProxy = std::make_unique<MockDcgmCoreProxy>();
+        SetCoreProxy(std::move(mockCoreProxy));
+        GetDcgmCoreProxy()->SetMockGpuIds({ 0 });
+        GetDcgmCoreProxy()->SetMockGpuInfo({ make_gpu_info(0, 0x12400000) });
+        GetDcgmCoreProxy()->SetMockGpuIdsSameSku(true);
+
+        auto const settings = GetLocalSkuSettings();
+        REQUIRE(settings.has_value());
+        CHECK(settings->ubergemmBin == DcgmNs::MnDiag::MnDiagUbergemmBin::Mnubergemm);
     }
 }
 
@@ -3232,9 +4203,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "LoadSupportedSkusFromEnv [mndiag]")
         ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", std::nullopt);
         LoadSupportedSkusFromEnv();
         auto skus = GetSupportedSkus();
-        REQUIRE(skus.size() == 2);
-        REQUIRE(skus.contains("2941"));
-        REQUIRE(skus.contains("31c2"));
+        REQUIRE(skus == DefaultSkusPlus({}));
     }
 
     SECTION("Multiple SKUs in env")
@@ -3242,12 +4211,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "LoadSupportedSkusFromEnv [mndiag]")
         ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "abcd, 1234, 5678 ");
         LoadSupportedSkusFromEnv();
         auto skus = GetSupportedSkus();
-        REQUIRE(skus.size() == 5);
-        REQUIRE(skus.contains("2941"));
-        REQUIRE(skus.contains("31c2"));
-        REQUIRE(skus.contains("abcd"));
-        REQUIRE(skus.contains("1234"));
-        REQUIRE(skus.contains("5678"));
+        REQUIRE(skus == DefaultSkusPlus({ "abcd", "1234", "5678" }));
     }
 
     SECTION("Mixedcase SKUs in env are stored as lowercase")
@@ -3255,12 +4219,18 @@ TEST_CASE_METHOD(MnDiagManagerTests, "LoadSupportedSkusFromEnv [mndiag]")
         ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "24B9,1h34,xY5Z");
         LoadSupportedSkusFromEnv();
         auto skus = GetSupportedSkus();
-        REQUIRE(skus.size() == 5);
-        REQUIRE(skus.contains("2941"));
-        REQUIRE(skus.contains("31c2"));
-        REQUIRE(skus.contains("24b9"));
-        REQUIRE(skus.contains("1h34"));
-        REQUIRE(skus.contains("xy5z"));
+        REQUIRE(skus == DefaultSkusPlus({ "24b9", "1h34", "xy5z" }));
+    }
+
+    SECTION("Env override does not replace YAML-provided settings")
+    {
+        REQUIRE(GetSupportedSkus().at("3041").ubergemmBin == DcgmNs::MnDiag::MnDiagUbergemmBin::Ubergemm2);
+
+        ScopedEnvVars envVars("DCGM_MNDIAG_SUPPORTED_SKUS", "3041");
+        LoadSupportedSkusFromEnv();
+        auto skus = GetSupportedSkus();
+        REQUIRE(skus == DefaultSkusPlus({}));
+        CHECK(skus.at("3041").ubergemmBin == DcgmNs::MnDiag::MnDiagUbergemmBin::Ubergemm2);
     }
 }
 
@@ -3277,7 +4247,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
             = std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); });
 
         mockStateMachine->SetProcessExecutionTimeoutCallback(
-            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout) {
+            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout, std::chrono::seconds) {
                 timeoutWasSet   = true;
                 capturedTimeout = timeout;
             });
@@ -3290,7 +4260,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3327,7 +4297,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
             = std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); });
 
         mockStateMachine->SetProcessExecutionTimeoutCallback(
-            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout) {
+            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout, std::chrono::seconds) {
                 timeoutWasSet   = true;
                 capturedTimeout = timeout;
             });
@@ -3340,7 +4310,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3375,7 +4345,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
 
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3404,7 +4374,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3437,7 +4407,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
             = std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); });
 
         mockStateMachine->SetProcessExecutionTimeoutCallback(
-            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout) {
+            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout, std::chrono::seconds) {
                 timeoutWasSet   = true;
                 capturedTimeout = timeout;
             });
@@ -3450,7 +4420,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3487,7 +4457,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3519,7 +4489,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3551,7 +4521,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3583,7 +4553,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
             = std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); });
 
         mockStateMachine->SetProcessExecutionTimeoutCallback(
-            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout) {
+            [&timeoutWasSet, &capturedTimeout](std::chrono::seconds timeout, std::chrono::seconds) {
                 timeoutWasSet   = true;
                 capturedTimeout = timeout;
             });
@@ -3596,7 +4566,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         // Create a parameter broadcast message
         dcgm_mndiag_msg_run_params_t paramMsg {};
         paramMsg.header.length     = sizeof(paramMsg);
-        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version2;
+        paramMsg.header.version    = dcgm_mndiag_msg_run_params_version3;
         paramMsg.header.moduleId   = DcgmModuleIdMnDiag;
         paramMsg.header.subCommand = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
 
@@ -3618,6 +4588,83 @@ TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters [mndiag]")
         REQUIRE(timeoutWasSet == true);
         REQUIRE(capturedTimeout == std::chrono::seconds(500));
         REQUIRE(capturedPath == testPath);
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests,
+                "DcgmMnDiagManager: broadcast run parameters set the startup allowance on the state machine",
+                "[mndiag]")
+{
+    SetStateMachine(std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); }));
+
+    dcgm_mndiag_msg_run_params_t paramMsg {};
+    paramMsg.header.length              = sizeof(paramMsg);
+    paramMsg.header.version             = dcgm_mndiag_msg_run_params_version3;
+    paramMsg.header.moduleId            = DcgmModuleIdMnDiag;
+    paramMsg.header.subCommand          = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
+    paramMsg.runParams.headNodeId       = 12345;
+    paramMsg.runParams.timeToRunSeconds = 300;
+    SafeCopyTo(paramMsg.runParams.testBinaryPath, "/test/path/mnubergemm");
+    SafeCopyTo(paramMsg.runParams.testPrefix, "mnubergemm.");
+    SafeCopyTo(paramMsg.runParams.runMnDiag.testName, "mnubergemm");
+
+    GIVEN("a broadcast carrying a non-default startup allowance")
+    {
+        paramMsg.runParams.startupAllowanceSeconds = 180;
+
+        WHEN("the node handles the broadcast")
+        {
+            auto const result = HandleBroadcastRunParameters(&paramMsg.header);
+
+            THEN("the state machine receives time_to_run and the broadcast allowance")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                auto const &stats = GetStateMachine()->GetStats();
+                CHECK(stats.setProcessExecutionTimeoutCalled);
+                CHECK(stats.lastTimeoutInSeconds == std::chrono::seconds(300));
+                CHECK(stats.lastStartupAllowance == std::chrono::seconds(180));
+                CHECK_FALSE(stats.lastKeepReserved);
+            }
+        }
+    }
+
+    GIVEN("a broadcast with a zero startup allowance")
+    {
+        paramMsg.runParams.startupAllowanceSeconds = 0;
+
+        WHEN("the node handles the broadcast")
+        {
+            auto const result = HandleBroadcastRunParameters(&paramMsg.header);
+
+            THEN("the state machine receives the default startup allowance")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                auto const &stats = GetStateMachine()->GetStats();
+                CHECK(stats.lastTimeoutInSeconds == std::chrono::seconds(300));
+                CHECK(stats.lastStartupAllowance == MnDiagStateMachine::TimeoutValues::DEFAULT_STARTUP_ALLOWANCE_SEC);
+            }
+        }
+    }
+
+    GIVEN("a GPU pair-mode broadcast carrying a non-default startup allowance")
+    {
+        paramMsg.runParams.startupAllowanceSeconds = 180;
+        SafeCopyTo(paramMsg.runParams.runMnDiag.testName, "mnnvbandwidth");
+        SafeCopyTo(paramMsg.runParams.runMnDiag.testParms[0], "mnnvbandwidth.gpuPairs=all");
+        SafeCopyTo(paramMsg.runParams.testPrefix, "mnnvbandwidth.");
+
+        WHEN("the node handles the broadcast")
+        {
+            auto const result = HandleBroadcastRunParameters(&paramMsg.header);
+
+            THEN("the allowance is applied and resources stay reserved for the run")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                auto const &stats = GetStateMachine()->GetStats();
+                CHECK(stats.lastStartupAllowance == std::chrono::seconds(180));
+                CHECK(stats.lastKeepReserved);
+            }
+        }
     }
 }
 
@@ -3925,7 +4972,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "BroadcastRunParametersToRemoteNodes [mndia
     }
 }
 
-TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
+TEST_CASE("FindSshZombieProcesses Tests [mndiag]")
 {
     pid_t ourPid = getpid();
 
@@ -3939,7 +4986,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
                                    { 1237, "(bash)", 'Z', ourPid },
                                    { 1238, "(ssh)", 'S', ourPid } });
 
-        auto result = FindSshZombieProcesses(mockProc.GetPath());
+        auto result = DcgmNs::Common::ProcessUtils::FindSshZombieProcesses(mockProc.GetPath());
 
         REQUIRE(result.size() == 3);
         CHECK(std::find(result.begin(), result.end(), 1234) != result.end());
@@ -3956,7 +5003,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
         mockProc.CreateProcesses(
             { { 1234, "(ssh)", 'Z', wrongPpid }, { 1235, "(ssh)", 'Z', 1 }, { 1236, "(ssh)", 'Z', ourPid } });
 
-        auto result = FindSshZombieProcesses(mockProc.GetPath());
+        auto result = DcgmNs::Common::ProcessUtils::FindSshZombieProcesses(mockProc.GetPath());
 
         REQUIRE(result.size() == 1);
         CHECK(result[0] == 1236);
@@ -3966,7 +5013,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
     {
         MockProcDirectory mockProc("test-proc-empty");
 
-        auto result = FindSshZombieProcesses(mockProc.GetPath());
+        auto result = DcgmNs::Common::ProcessUtils::FindSshZombieProcesses(mockProc.GetPath());
 
         CHECK(result.empty());
     }
@@ -3991,7 +5038,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
         // Create valid SSH zombie processes
         mockProc.CreateProcesses({ { 1235, "(ssh)", 'Z', ourPid }, { 8888, "(sshd)", 'Z', ourPid } });
 
-        auto result = FindSshZombieProcesses(mockProc.GetPath());
+        auto result = DcgmNs::Common::ProcessUtils::FindSshZombieProcesses(mockProc.GetPath());
 
         // Should skip malformed, missing, and empty stat files, return only valid ones
         REQUIRE(result.size() == 2);
@@ -4017,7 +5064,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
         mockProc.CreateTestDirectory(mockProc.GetPath() / "sys");
         mockProc.CreateTestDirectory(mockProc.GetPath() / "abc123"); // Partial digits
 
-        auto result = FindSshZombieProcesses(mockProc.GetPath());
+        auto result = DcgmNs::Common::ProcessUtils::FindSshZombieProcesses(mockProc.GetPath());
 
         // Should only find the valid SSH zombie, skip all directories
         REQUIRE(result.size() == 1);
@@ -4032,7 +5079,7 @@ TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
         mockProc.CreateProcesses(
             { { 0, "(ssh)", 'Z', ourPid }, { 1, "(ssh)", 'Z', ourPid }, { 2, "(ssh)", 'Z', ourPid } });
 
-        auto result = FindSshZombieProcesses(mockProc.GetPath());
+        auto result = DcgmNs::Common::ProcessUtils::FindSshZombieProcesses(mockProc.GetPath());
 
         // Should skip PID 0 and 1, but find PID 2
         REQUIRE(result.size() == 1);
@@ -4048,8 +5095,609 @@ TEST_CASE_METHOD(MnDiagManagerTests, "FindSshZombieProcesses Tests [mndiag]")
         std::error_code ec;
         std::filesystem::remove_all(nonExistentPath, ec);
 
-        auto result = FindSshZombieProcesses(nonExistentPath);
+        auto result = DcgmNs::Common::ProcessUtils::FindSshZombieProcesses(nonExistentPath);
 
         CHECK(result.empty());
+    }
+}
+
+/****************************************************************************/
+/* MnDiagMpiRunnerFactory ubergemm_bin dispatch tests                       */
+/****************************************************************************/
+
+#include "MnDiagMpiRunnerFactory.h"
+
+SCENARIO("MnDiagMpiRunnerFactory: dispatches mnubergemm runner by ubergemm_bin")
+{
+    MockDcgmCoreProxy coreProxy;
+    MnDiagMpiRunnerFactory factory;
+    uid_t const effectiveUid = 0;
+
+    GIVEN("the mnubergemm binary")
+    {
+        WHEN("the factory creates an mnubergemm runner")
+        {
+            auto runner = factory.CreateMpiRunner(coreProxy,
+                                                  dcgmMultinodeTestType_t::mnubergemm,
+                                                  effectiveUid,
+                                                  DcgmNs::MnDiag::MnDiagUbergemmBin::Mnubergemm);
+
+            THEN("the runner is the mnubergemm variant")
+            {
+                REQUIRE(runner != nullptr);
+                CHECK(runner->GetLogFilePrefix() == "mndiag_mnubergemm");
+                CHECK(runner->GetTestPrefix() == "mnubergemm.");
+            }
+        }
+    }
+
+    GIVEN("the ubergemm2 binary")
+    {
+        WHEN("the factory creates an mnubergemm runner")
+        {
+            auto runner = factory.CreateMpiRunner(coreProxy,
+                                                  dcgmMultinodeTestType_t::mnubergemm,
+                                                  effectiveUid,
+                                                  DcgmNs::MnDiag::MnDiagUbergemmBin::Ubergemm2);
+
+            THEN("the runner is the ubergemm2 variant with the mnubergemm test prefix")
+            {
+                REQUIRE(runner != nullptr);
+                CHECK(runner->GetLogFilePrefix() == "mndiag_ubergemm2");
+                CHECK(runner->GetTestPrefix() == "mnubergemm.");
+            }
+        }
+    }
+}
+
+SCENARIO("MnDiagMpiRunnerFactory: non-mnubergemm test types ignore ubergemm_bin")
+{
+    MockDcgmCoreProxy coreProxy;
+    MnDiagMpiRunnerFactory factory;
+    uid_t const effectiveUid = 0;
+
+    GIVEN("the ubergemm2 binary")
+    {
+        auto const ubergemmBin = DcgmNs::MnDiag::MnDiagUbergemmBin::Ubergemm2;
+
+        WHEN("the factory creates an nvloom runner")
+        {
+            auto runner
+                = factory.CreateMpiRunner(coreProxy, dcgmMultinodeTestType_t::nvloom, effectiveUid, ubergemmBin);
+
+            THEN("the runner is nvloom")
+            {
+                REQUIRE(runner != nullptr);
+                CHECK(runner->GetLogFilePrefix() == "mndiag_nvloom");
+            }
+        }
+
+        WHEN("the factory creates an mnnvbandwidth runner")
+        {
+            auto runner
+                = factory.CreateMpiRunner(coreProxy, dcgmMultinodeTestType_t::mnnvbandwidth, effectiveUid, ubergemmBin);
+
+            THEN("the runner is mnnvbandwidth")
+            {
+                REQUIRE(runner != nullptr);
+                CHECK(runner->GetLogFilePrefix() == "mndiag_mnnvbandwidth");
+            }
+        }
+    }
+}
+
+namespace
+{
+constexpr std::string_view c_workloadName      = "dcgm_mndiag_ubergemm2_Ab12Cd.json";
+constexpr std::string_view c_otherWorkloadName = "dcgm_mndiag_ubergemm2_Zz98Yy.json";
+constexpr std::string_view c_workloadContent   = R"({"workload":"GC"})";
+
+constexpr std::string_view c_sessionUserName = "alice";
+constexpr uid_t c_headSessionUid             = 1000; //!< UID of c_sessionUserName on the head node.
+constexpr uid_t c_localSessionUid            = 1001; //!< UID of c_sessionUserName on the node under test.
+
+void FillWorkloadMessage(dcgm_mndiag_msg_run_params_t &paramMsg,
+                         std::string_view fileName,
+                         std::string_view content,
+                         std::string_view sessionUserName = c_sessionUserName)
+{
+    paramMsg.header.length              = sizeof(paramMsg);
+    paramMsg.header.version             = dcgm_mndiag_msg_run_params_version3;
+    paramMsg.header.moduleId            = DcgmModuleIdMnDiag;
+    paramMsg.header.subCommand          = DCGM_MNDIAG_SR_BROADCAST_RUN_PARAMETERS;
+    paramMsg.runParams.headNodeId       = 12345;
+    paramMsg.runParams.timeToRunSeconds = 60;
+    SafeCopyTo(paramMsg.runParams.testBinaryPath, "/test/path/ubergemm2");
+    SafeCopyTo(paramMsg.runParams.testPrefix, "mnubergemm.");
+    SafeCopyTo(paramMsg.runParams.sessionUserName, std::string(sessionUserName).c_str());
+    SafeCopyTo(paramMsg.runParams.workloadFileName, std::string(fileName).c_str());
+    paramMsg.runParams.workloadSize = static_cast<unsigned int>(content.size());
+    std::memcpy(paramMsg.runParams.workloadContent, content.data(), content.size());
+}
+
+dcgm_mndiag_msg_resource_t MakeReleaseMessage()
+{
+    dcgm_mndiag_msg_resource_t resourceMsg {};
+    resourceMsg.header.version    = dcgm_mndiag_msg_resource_version1;
+    resourceMsg.header.moduleId   = DcgmModuleIdMnDiag;
+    resourceMsg.header.subCommand = DCGM_MNDIAG_SR_RELEASE_RESOURCES;
+    return resourceMsg;
+}
+} // namespace
+
+TEST_CASE_METHOD(MnDiagManagerTests, "HandleBroadcastRunParameters workload file [mndiag]")
+{
+    SetStateMachine(std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); }));
+    auto &fs                                   = GetWorkloadFileOps();
+    fs.userIds[std::string(c_sessionUserName)] = c_localSessionUid;
+    std::filesystem::path const workloadPath   = std::filesystem::path("/tmp") / c_workloadName;
+    auto paramMsg                              = MakeUniqueZero<dcgm_mndiag_msg_run_params_t>();
+
+    SECTION("A workload is written to /tmp and assigned to the local UID of the session user name")
+    {
+        fs.processEuid = 0;
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        REQUIRE(result == DCGM_ST_OK);
+        REQUIRE(fs.files.contains(workloadPath));
+        CHECK(fs.files.at(workloadPath).content == c_workloadContent);
+        CHECK(fs.files.at(workloadPath).owner == c_localSessionUid);
+    }
+
+    SECTION("A message without a workload writes nothing")
+    {
+        FillWorkloadMessage(*paramMsg, "", "");
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_OK);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("A version 2 message is rejected without writing the workload")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        paramMsg->header.version = dcgm_mndiag_msg_run_params_version2;
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_VER_MISMATCH);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("An unterminated workload file name is rejected")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        std::memset(paramMsg->runParams.workloadFileName, 'a', sizeof(paramMsg->runParams.workloadFileName));
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_BADPARAM);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("An unterminated session user name is rejected")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        std::memset(paramMsg->runParams.sessionUserName, 'a', sizeof(paramMsg->runParams.sessionUserName));
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_BADPARAM);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("A session user name without a local account is refused without writing the workload")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent, "unknownuser");
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_NO_PERMISSION);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("A workload size beyond the message capacity is rejected")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        paramMsg->runParams.workloadSize = DCGM_MNDIAG_MAX_WORKLOAD_SIZE + 1;
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_BADPARAM);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("An invalid workload file name is rejected")
+    {
+        FillWorkloadMessage(*paramMsg, "../dcgm_mndiag_ubergemm2_Ab12Cd.json", c_workloadContent);
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_BADPARAM);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("A write failure is returned and leaves no file")
+    {
+        fs.writeFails = true;
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_FILE_IO_ERROR);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("A new broadcast replaces the previously written workload")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+        auto secondMsg = MakeUniqueZero<dcgm_mndiag_msg_run_params_t>();
+        FillWorkloadMessage(*secondMsg, c_otherWorkloadName, R"({"workload":"GN"})");
+
+        auto const result = HandleBroadcastRunParameters(&secondMsg->header);
+
+        REQUIRE(result == DCGM_ST_OK);
+        CHECK_FALSE(fs.files.contains(workloadPath));
+        auto const secondPath = std::filesystem::path("/tmp") / c_otherWorkloadName;
+        REQUIRE(fs.files.contains(secondPath));
+        CHECK(fs.files.at(secondPath).content == R"({"workload":"GN"})");
+    }
+
+    SECTION("Rebroadcasting the same workload name succeeds")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+
+        auto const result = HandleBroadcastRunParameters(&paramMsg->header);
+
+        CHECK(result == DCGM_ST_OK);
+        CHECK(fs.files.contains(workloadPath));
+    }
+
+    SECTION("A broadcast without a workload removes the previously written workload")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+        auto secondMsg = MakeUniqueZero<dcgm_mndiag_msg_run_params_t>();
+        FillWorkloadMessage(*secondMsg, "", "");
+
+        auto const result = HandleBroadcastRunParameters(&secondMsg->header);
+
+        CHECK(result == DCGM_ST_OK);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("HandleReleaseResources removes the workload")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+        auto releaseMsg = MakeReleaseMessage();
+
+        auto const result = HandleReleaseResources(&releaseMsg.header);
+
+        CHECK(result == DCGM_ST_OK);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("The state machine release callback removes the workload")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+
+        auto const result = ReleaseResources();
+
+        CHECK(result == DCGM_ST_OK);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("A workload whose removal failed is removed by a later cleanup")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+        auto releaseMsg = MakeReleaseMessage();
+        fs.removeFails  = true;
+        REQUIRE(HandleReleaseResources(&releaseMsg.header) == DCGM_ST_OK);
+        REQUIRE(fs.files.contains(workloadPath));
+        fs.removeFails = false;
+
+        auto const result = ReleaseResources();
+
+        CHECK(result == DCGM_ST_OK);
+        CHECK(fs.files.empty());
+    }
+
+    SECTION("A workload whose removal failed is removed when a new broadcast replaces it")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+        auto releaseMsg = MakeReleaseMessage();
+        fs.removeFails  = true;
+        REQUIRE(HandleReleaseResources(&releaseMsg.header) == DCGM_ST_OK);
+        fs.removeFails = false;
+        auto secondMsg = MakeUniqueZero<dcgm_mndiag_msg_run_params_t>();
+        FillWorkloadMessage(*secondMsg, c_otherWorkloadName, R"({"workload":"GN"})");
+
+        auto const result = HandleBroadcastRunParameters(&secondMsg->header);
+
+        REQUIRE(result == DCGM_ST_OK);
+        CHECK_FALSE(fs.files.contains(workloadPath));
+        CHECK(fs.files.contains(std::filesystem::path("/tmp") / c_otherWorkloadName));
+    }
+
+    SECTION("Every workload whose removal failed is removed by a later cleanup")
+    {
+        FillWorkloadMessage(*paramMsg, c_workloadName, c_workloadContent);
+        REQUIRE(HandleBroadcastRunParameters(&paramMsg->header) == DCGM_ST_OK);
+        fs.removeFails = true;
+        auto secondMsg = MakeUniqueZero<dcgm_mndiag_msg_run_params_t>();
+        FillWorkloadMessage(*secondMsg, c_otherWorkloadName, R"({"workload":"GN"})");
+        REQUIRE(HandleBroadcastRunParameters(&secondMsg->header) == DCGM_ST_OK);
+        auto releaseMsg = MakeReleaseMessage();
+        REQUIRE(HandleReleaseResources(&releaseMsg.header) == DCGM_ST_OK);
+        REQUIRE(fs.files.size() == 2);
+        fs.removeFails = false;
+
+        auto const result = ReleaseResources();
+
+        CHECK(result == DCGM_ST_OK);
+        CHECK(fs.files.empty());
+    }
+}
+
+TEST_CASE_METHOD(MnDiagManagerTests, "BroadcastRunParametersToRemoteNodes workload [mndiag]")
+{
+    SetStateMachine(std::make_unique<MockMnDiagStateMachine>([this](MnDiagStatus status) { SetStatus(status); }));
+    auto &fs = GetWorkloadFileOps();
+    SetupMockConnections(2);
+    fs.userNames[c_headSessionUid]             = std::string(c_sessionUserName);
+    fs.userIds[std::string(c_sessionUserName)] = c_localSessionUid;
+
+    std::mutex capturedMutex;
+    std::vector<std::unique_ptr<dcgmMultinodeRequest_t>> captured;
+    for (dcgmHandle_t handle : { 10, 11 })
+    {
+        m_mockDcgmOps.SetMultinodeRequestHandler(
+            handle, BroadcastRunParameters, [&](dcgmHandle_t, dcgmMultinodeRequest_t *request) -> dcgmReturn_t {
+                std::lock_guard lock(capturedMutex);
+                captured.push_back(std::make_unique<dcgmMultinodeRequest_t>(*request));
+                return DCGM_ST_OK;
+            });
+    }
+
+    dcgmRunMnDiag_t params {};
+    params.version = dcgmRunMnDiag_version;
+    SafeCopyTo(params.testName, "mnubergemm");
+    SafeCopyTo(params.hostList[0], "localhost");
+
+    SECTION("The workload is written on the head node and sent with the session user name to every remote node")
+    {
+        fs.processEuid = 0;
+        MnDiagWorkload const workload { std::string(c_workloadName), std::string(c_workloadContent) };
+
+        auto const result = BroadcastRunParametersToRemoteNodes(params, 60, workload, c_headSessionUid);
+
+        REQUIRE(result == DCGM_ST_OK);
+        auto const headPath = std::filesystem::path("/tmp") / c_workloadName;
+        REQUIRE(fs.files.contains(headPath));
+        CHECK(fs.files.at(headPath).content == c_workloadContent);
+        CHECK(fs.files.at(headPath).owner == c_localSessionUid);
+        REQUIRE(captured.size() == 2);
+        for (auto const &request : captured)
+        {
+            auto const &runParams = request->requestData.runParams;
+            CHECK(std::string_view(runParams.sessionUserName) == c_sessionUserName);
+            CHECK(std::string_view(runParams.workloadFileName) == c_workloadName);
+            REQUIRE(runParams.workloadSize == c_workloadContent.size());
+            CHECK(std::string_view(runParams.workloadContent, runParams.workloadSize) == c_workloadContent);
+        }
+    }
+
+    SECTION("No workload writes nothing and sends an empty workload")
+    {
+        auto const result = BroadcastRunParametersToRemoteNodes(params, 60);
+
+        REQUIRE(result == DCGM_ST_OK);
+        CHECK(fs.files.empty());
+        REQUIRE(captured.size() == 2);
+        for (auto const &request : captured)
+        {
+            CHECK(request->requestData.runParams.workloadFileName[0] == '\0');
+            CHECK(request->requestData.runParams.workloadSize == 0);
+        }
+    }
+
+    SECTION("An unspecified session UID sends the user name of the process effective UID")
+    {
+        fs.processEuid = c_headSessionUid;
+        MnDiagWorkload const workload { std::string(c_workloadName), std::string(c_workloadContent) };
+
+        auto const result = BroadcastRunParametersToRemoteNodes(params, 60, workload);
+
+        REQUIRE(result == DCGM_ST_OK);
+        CHECK(fs.files.contains(std::filesystem::path("/tmp") / c_workloadName));
+        REQUIRE(captured.size() == 2);
+        CHECK(std::string_view(captured[0]->requestData.runParams.sessionUserName) == c_sessionUserName);
+    }
+
+    SECTION("A workload larger than the message capacity is rejected before anything is sent")
+    {
+        MnDiagWorkload const workload { std::string(c_workloadName),
+                                        std::string(DCGM_MNDIAG_MAX_WORKLOAD_SIZE + 1, ' ') };
+
+        auto const result = BroadcastRunParametersToRemoteNodes(params, 60, workload, c_headSessionUid);
+
+        CHECK(result == DCGM_ST_BADPARAM);
+        CHECK(fs.files.empty());
+        CHECK(captured.empty());
+    }
+
+    SECTION("A session UID without a head-node user name is refused before anything is sent")
+    {
+        fs.userNames.clear();
+        MnDiagWorkload const workload { std::string(c_workloadName), std::string(c_workloadContent) };
+
+        auto const result = BroadcastRunParametersToRemoteNodes(params, 60, workload, c_headSessionUid);
+
+        CHECK(result == DCGM_ST_NO_PERMISSION);
+        CHECK(fs.files.empty());
+        CHECK(captured.empty());
+    }
+
+    SECTION("A head-node user name larger than the message capacity is rejected before anything is sent")
+    {
+        fs.userNames[c_headSessionUid] = std::string(DCGM_MAX_STR_LENGTH, 'a');
+        MnDiagWorkload const workload { std::string(c_workloadName), std::string(c_workloadContent) };
+
+        auto const result = BroadcastRunParametersToRemoteNodes(params, 60, workload, c_headSessionUid);
+
+        CHECK(result == DCGM_ST_BADPARAM);
+        CHECK(fs.files.empty());
+        CHECK(captured.empty());
+    }
+
+    SECTION("A head-node write failure stops the broadcast")
+    {
+        fs.writeFails = true;
+        MnDiagWorkload const workload { std::string(c_workloadName), std::string(c_workloadContent) };
+
+        auto const result = BroadcastRunParametersToRemoteNodes(params, 60, workload, c_headSessionUid);
+
+        CHECK(result == DCGM_ST_FILE_IO_ERROR);
+        CHECK(captured.empty());
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests, "Head-node runs distribute the prepared workload", "[mndiag]")
+{
+    GIVEN("a run with one remote node whose runner prepares a workload")
+    {
+        auto runnerFactory = std::make_unique<MockMnDiagMpiRunnerFactory>();
+        runnerFactory->SetMockTestBinaryPath("/bin/true");
+        auto *factory  = runnerFactory.get();
+        auto coreProxy = std::make_unique<MockDcgmCoreProxy>();
+        auto *core     = coreProxy.get();
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(MakeSuccessfulStateMachine());
+        SetCoreProxy(std::move(coreProxy));
+        SetTcpSSHTunnelManager(std::make_unique<MockTcpSSHTunnelManager>());
+        SetUdsSSHTunnelManager(std::make_unique<MockUdsSSHTunnelManager>());
+        ConfigureSingleSupportedGpu(*core);
+        GetWorkloadFileOps().userNames[MNDIAG_MANAGER_EFFECTIVE_UID] = std::string(c_sessionUserName);
+        GetWorkloadFileOps().userIds[std::string(c_sessionUserName)] = c_localSessionUid;
+
+        m_mockDcgmOps.SetConnectV3Result(DCGM_ST_OK);
+        SetReserveResourcesResponse(MnDiagStatus::RESERVED);
+        SetReleaseResourcesResponse(MnDiagStatus::READY);
+        SetDetectProcessResponse(MnDiagStatus::RUNNING);
+
+        auto const headPath = std::filesystem::path("/tmp") / c_workloadName;
+        std::unique_ptr<dcgmMultinodeRequest_t> broadcastRequest;
+        bool headFileExistedAtBroadcast       = false;
+        std::size_t constructCountAtBroadcast = 1;
+        m_mockDcgmOps.SetMultinodeRequestHandler(
+            BroadcastRunParameters, [&](dcgmHandle_t, dcgmMultinodeRequest_t *request) -> dcgmReturn_t {
+                broadcastRequest           = std::make_unique<dcgmMultinodeRequest_t>(*request);
+                headFileExistedAtBroadcast = GetWorkloadFileOps().files.contains(headPath);
+                constructCountAtBroadcast  = factory->GetLastRunnerStats().constructMpiCommandCount;
+                return DCGM_ST_OK;
+            });
+
+        dcgmRunMnDiag_t params = MakeLocalRunParams();
+        SafeCopyTo(params.hostList[1], "test-node-1:5555");
+        auto responsePtr     = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        responsePtr->version = dcgmMnDiagResponse_version;
+
+        WHEN("the run completes")
+        {
+            factory->SetMockWorkload(MnDiagWorkload { std::string(c_workloadName), std::string(c_workloadContent) });
+
+            auto const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, *responsePtr);
+
+            THEN("the workload reaches every node before the command is built and is removed on release")
+            {
+                CHECK(result == DCGM_ST_OK);
+                REQUIRE(broadcastRequest != nullptr);
+                auto const &runParams = broadcastRequest->requestData.runParams;
+                CHECK(std::string_view(runParams.sessionUserName) == c_sessionUserName);
+                CHECK(std::string_view(runParams.workloadFileName) == c_workloadName);
+                CHECK(std::string_view(runParams.workloadContent, runParams.workloadSize) == c_workloadContent);
+                CHECK(headFileExistedAtBroadcast);
+                CHECK(constructCountAtBroadcast == 0);
+                CHECK(GetWorkloadFileOps().files.empty());
+            }
+        }
+
+        WHEN("the runner fails to prepare the workload")
+        {
+            factory->SetMockWorkload(std::unexpected(DCGM_ST_BADPARAM));
+
+            auto const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, *responsePtr);
+
+            THEN("the run fails before any parameters are broadcast")
+            {
+                CHECK(result == DCGM_ST_BADPARAM);
+                CHECK(broadcastRequest == nullptr);
+                CHECK(GetWorkloadFileOps().files.empty());
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(MnDiagManagerTests, "Head-node runs broadcast the runner's startup allowance", "[mndiag]")
+{
+    GIVEN("a run with two remote nodes whose runner declares a non-default startup allowance")
+    {
+        constexpr auto runnerAllowance = std::chrono::seconds(180);
+        auto runnerFactory             = std::make_unique<MockMnDiagMpiRunnerFactory>();
+        runnerFactory->SetMockTestBinaryPath("/bin/true");
+        runnerFactory->SetMockStartupAllowance(runnerAllowance);
+        auto coreProxy = std::make_unique<MockDcgmCoreProxy>();
+        auto *core     = coreProxy.get();
+        SetMpiRunnerFactory(std::move(runnerFactory));
+        SetStateMachine(MakeSuccessfulStateMachine());
+        SetCoreProxy(std::move(coreProxy));
+        SetTcpSSHTunnelManager(std::make_unique<MockTcpSSHTunnelManager>());
+        SetUdsSSHTunnelManager(std::make_unique<MockUdsSSHTunnelManager>());
+        ConfigureSingleSupportedGpu(*core);
+
+        m_mockDcgmOps.SetConnectV3Result(DCGM_ST_OK);
+        SetReserveResourcesResponse(MnDiagStatus::RESERVED);
+        SetReleaseResourcesResponse(MnDiagStatus::READY);
+        SetDetectProcessResponse(MnDiagStatus::RUNNING);
+
+        std::mutex capturedMutex;
+        std::vector<unsigned int> remoteAllowances;
+        m_mockDcgmOps.SetMultinodeRequestHandler(
+            BroadcastRunParameters, [&](dcgmHandle_t, dcgmMultinodeRequest_t *request) -> dcgmReturn_t {
+                std::lock_guard lock(capturedMutex);
+                remoteAllowances.push_back(request->requestData.runParams.startupAllowanceSeconds);
+                return DCGM_ST_OK;
+            });
+
+        dcgmRunMnDiag_t params = MakeLocalRunParams();
+        SafeCopyTo(params.hostList[1], "test-node-1:5555");
+        SafeCopyTo(params.hostList[2], "test-node-2:5555");
+        auto responsePtr     = MakeUniqueZero<dcgmMnDiagResponse_t>();
+        responsePtr->version = dcgmMnDiagResponse_version;
+
+        WHEN("the run completes")
+        {
+            auto const result = HandleRunHeadNode(params, MNDIAG_MANAGER_EFFECTIVE_UID, *responsePtr);
+
+            THEN("the head node and every remote node receive the runner's allowance")
+            {
+                CHECK(result == DCGM_ST_OK);
+                CHECK(GetStateMachine()->GetStats().lastStartupAllowance == runnerAllowance);
+                REQUIRE(remoteAllowances.size() == 2);
+                for (auto const allowance : remoteAllowances)
+                {
+                    CHECK(allowance == runnerAllowance.count());
+                }
+            }
+        }
     }
 }

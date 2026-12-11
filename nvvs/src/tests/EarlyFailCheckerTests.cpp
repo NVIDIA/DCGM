@@ -29,11 +29,11 @@ namespace
 struct EarlyFailCheckerTestFixture
 {
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
     NvvsCommon nvvsCommon;
 
     EarlyFailCheckerTestFixture()
-        : dcgmOps(&mockDcgmOps)
+        : dcgmOps(mockDcgmOps)
     {}
 };
 } // namespace
@@ -100,7 +100,7 @@ TEST_CASE_METHOD(EarlyFailCheckerTestFixture,
     TestParameters tp;
     auto entityList = MakeEntityList({ 5 });
     TestEarlyFailChecker checker(&tp, false, 1, entityList);
-    DcgmRecorder recorder(mockDcgmOps.m_handleId, dcgmOps, &nvvsCommon);
+    DcgmRecorder recorder(mockDcgmOps.m_handleId, dcgmOps, nvvsCommon);
 
     auto result = checker.CheckCommonErrors(100, 50, recorder);
 
@@ -115,7 +115,7 @@ TEST_CASE_METHOD(EarlyFailCheckerTestFixture,
     TestParameters tp;
     auto entityList = MakeEntityList({ 1, 2 });
     TestEarlyFailChecker checker(&tp, true, 10, entityList);
-    DcgmRecorder recorder(mockDcgmOps.m_handleId, dcgmOps, &nvvsCommon);
+    DcgmRecorder recorder(mockDcgmOps.m_handleId, dcgmOps, nvvsCommon);
 
     auto result = checker.CheckCommonErrors(0, 0, recorder);
 

@@ -385,9 +385,9 @@ void DcgmLoggingInit(char const *logFile,
                      DcgmLoggingSeverity_t const consoleSeverity,
                      dcgmReturn_t &result);
 /**
- * Return the absolute pathname passed to the file appender at initialization.
+ * Return the configured logging destination retained at initialization.
  *
- * @return Configured log pathname, or an empty string when logging to the console.
+ * @return Absolute log pathname, "-" for console logging, or empty before initialization.
  */
 std::string GetConfiguredLogFilePath();
 std::string LoggerToString(int logger, const std::string &defaultLogger);

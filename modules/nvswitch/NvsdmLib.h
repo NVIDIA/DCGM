@@ -268,6 +268,11 @@ public:
     void SetFieldValue(nvsdmConnectXTelemCounter_t const field, nvsdmTelem_v1_t const value);
     nvsdmTelem_v1_t GetFieldValue(nvsdmConnectXTelemCounter_t const field) const;
 
+    /**
+     * Removes all ports from this mock device.
+     */
+    void ClearPorts();
+
 private:
     nvsdmDevType m_type;
     uint16_t m_devID;
@@ -294,6 +299,7 @@ public:
     virtual nvsdmRet_t nvsdmPortGetTelemetryValues(nvsdmPort_t const port, nvsdmTelemParam_t *param) override;
     virtual nvsdmRet_t nvsdmDeviceGetTelemetryValues(nvsdmDevice_t const device, nvsdmTelemParam_t *param) override;
     virtual nvsdmRet_t nvsdmDeviceToString(nvsdmDevice_t const device, char str[], unsigned int strSize) override;
+    virtual nvsdmRet_t nvsdmDeviceGetName(nvsdmDevice_t const device, char str[], unsigned int strSize) override;
     virtual nvsdmRet_t nvsdmDeviceGetType(nvsdmDevice_t const device, unsigned int *type) override;
     virtual nvsdmRet_t nvsdmDeviceGetDevID(nvsdmDevice_t const device, uint16_t *devID) override;
     virtual nvsdmRet_t nvsdmDeviceGetVendorID(nvsdmDevice_t const device, uint32_t *vendorID) override;
@@ -325,6 +331,15 @@ public:
      */
     void SetDeviceTelemetryReturn(uint16_t devID, nvsdmRet_t ret);
     bool LoadYaml(std::string const &path);
+
+    /**
+     * Returns the injected device with the given index.
+     * Note: Mock-only function.
+     *
+     * @param[in] devIdx  Index of the device in injection order.
+     * @return NvsdmMockDevice* device when available, or nullptr if the index is out of bounds.
+     */
+    NvsdmMockDevice *GetDevice(unsigned int devIdx);
 
 private:
     bool m_init = false;

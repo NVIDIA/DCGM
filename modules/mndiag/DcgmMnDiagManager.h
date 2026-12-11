@@ -17,84 +17,55 @@
 #ifndef DCGM_MNDIAG_MANAGER_H
 #define DCGM_MNDIAG_MANAGER_H
 
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <fmt/format.h>
+#include <functional>
 #include <json/json.h>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "DcgmMutex.h"
 #include "DcgmUtilities.h"
+#include "MnDiagCommon.h"
+#include "MnDiagConnectionTypes.h"
 #include "MnDiagMpiRunner.h"
+#include "MnDiagSkuConfig.h"
 #include "dcgm_agent.h"
 #include "dcgm_mndiag_structs.hpp"
 #include "dcgm_structs.h"
 #include <DcgmCoreProxy.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmResourceHandle.h>
-#include <SSHTunnelManager.hpp>
-
-#include "MnDiagCommon.h"
-#include "MnDiagProcessUtils.h"
 
 #include "DcgmCoreProxyBase.h"
 #include "DcgmResourceHandleBase.h"
 #include "DcgmResourceHandleFactoryBase.h"
+#include "MnDiagConnectionManagerBase.h"
 #include "MnDiagMpiRunnerFactoryBase.h"
 #include "MnDiagStateMachineBase.h"
-#include "TcpSSHTunnelManagerBase.h"
-#include "UdsSSHTunnelManagerBase.h"
-
-// Define StringHash for heterogeneous lookups with string_view
-struct StringHash : std::hash<std::string_view>
-{
-    using is_transparent = void;
-};
-
-struct ConnectionInfo
-{
-    dcgmHandle_t handle;
-    uint16_t remotePort;
-    bool isLoopback;
-    uid_t uid;
-    std::string remoteSocketPath;
-};
-
-using ConnectionMap = std::unordered_map<std::string, ConnectionInfo, StringHash, std::equal_to<>>;
-
-struct HostInfo
-{
-    std::string hostname;
-    std::unordered_set<std::string> ipv4Addresses; //!< All local IPv4 addresses (excluding loopback)
-    std::string shortHostname;
-};
-
-/**
- * Connection parameters for establishing connections (before they're established)
- */
-struct ConnectionParams
-{
-    std::string hostname;                              //!< Remote hostname
-    std::variant<uint16_t, std::string> remoteAddress; //!< Remote port or socket path
-    std::variant<uint16_t, std::string> localAddress;  //!< Local port or socket path (populated during tunnel creation)
-    bool isUnixSocket;                                 //!< True for Unix socket, false for TCP
-    uid_t effectiveUid;                                //!< Effective user ID
-};
+#include "MnDiagWorkloadFile.h"
 
 /**
  * Information about the current test
  */
 struct TestInfo
 {
-    dcgmMultinodeTestType_t testType; //!< Type of the test
-    std::string testName;             //!< Name of the test
-    std::string testBinaryPath;       //!< Path to the test binary
-    std::string testPrefix;           //!< Test parameter prefix (e.g. "mnubergemm.")
+    dcgmMultinodeTestType_t testType { dcgmMultinodeTestType_t::mnubergemm }; //!< Type of the test
+    std::string testName;                                                     //!< Name of the test
+    std::string testBinaryPath;                                               //!< Path to the test binary
+    std::string testPrefix;                   //!< Test parameter prefix (e.g. "mnubergemm.")
+    std::chrono::seconds startupAllowance {}; //!< Startup allowance added to time_to_run; zero means the default
 };
 
 class DcgmMnDiagManager
@@ -107,41 +78,48 @@ public:
      * @param[in] dcgmOps Borrowed DCGM operations implementation. The caller must keep it alive for the manager
      * lifetime.
      */
-    DcgmMnDiagManager(dcgmCoreCallbacks_t &dcc, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    DcgmMnDiagManager(dcgmCoreCallbacks_t &dcc, DcgmNs::DcgmOpsAnyRef const &dcgmOps);
 
     ~DcgmMnDiagManager();
 
     /**
-     * @brief Handles the run head node command
-     * @param[in] params Parameters including host list and diagnostic settings
-     * @param[in] effectiveUid Effective UID of the caller
-     * @param[out] response Reference to a response structure to be populated with the results
-     * @return dcgmReturn_t DCGM_ST_OK if successful
+     * Run a head-node diagnostic while holding exclusive run admission through cleanup.
+     *
+     * @param[in] params Host list and diagnostic settings.
+     * @param[in] effectiveUid Effective UID of the caller.
+     * @param[out] response Diagnostic response populated when execution reaches the runner.
+     * @param[in] connectionId Connection that owns disconnect-driven cancellation for this run.
+     * @return `DCGM_ST_OK` when execution and cleanup succeed.
+     * @return `DCGM_ST_IN_USE` when another head-node run owns admission.
+     * @return A validation, setup, execution, or cleanup error from the corresponding diagnostic phase.
+     * @note Thread-safe. Concurrent calls are serialized by head-node run admission.
      */
-    dcgmReturn_t HandleRunHeadNode(dcgmRunMnDiag_t const &params, uid_t effectiveUid, dcgmMnDiagResponse_t &response);
+    dcgmReturn_t HandleRunHeadNode(dcgmRunMnDiag_t const &params,
+                                   uid_t effectiveUid,
+                                   dcgmMnDiagResponse_t &response,
+                                   dcgm_connection_id_t connectionId);
 
     /**
-     * @brief Run multi-node diagnostic
+     * Request cancellation when the initiating client disconnects.
      *
-     * This method:
-     * 1. Parses host list from parameters
-     * 2. Reserves resources if available
-     * 3. Launches the diagnostic
-     * 4. Populates the response structure with the results
-
-     * @param[in] params Parameters including host list and diagnostic settings
-     * @param[in] effectiveUid Effective UID of the caller
-     * @param[out] response Reference to a response structure to be populated with the results
-     * @return dcgmReturn_t DCGM_ST_OK if successful
+     * Disconnects from other clients and repeated disconnects are successful no-ops. This callback requests
+     * cancellation only; the run-owning thread performs teardown.
+     *
+     * @param[in] connectionId Connection reported by the core disconnect notification.
+     * @return `DCGM_ST_OK` when no matching run is active, cancellation was already requested, or the stop signal was
+     * sent.
+     * @return A child-process error when the stop signal could not be sent.
+     * @note Thread-safe.
      */
-    dcgmReturn_t RunHeadNode(dcgmRunMnDiag_t const &params, uid_t effectiveUid, dcgmMnDiagResponse_t &response);
+    dcgmReturn_t HandleClientDisconnect(dcgm_connection_id_t connectionId);
 
-    /*
-     * Stops a running multi-node diagnostic if any. Does not stop multi-node diagnostics that are not launched by
-     * nv-hostengine .
+    /**
+     * Request cancellation of the active head-node diagnostic and wait for owner-driven cleanup.
      *
-     * Returns: DCGM_ST_OK on success or if no multi-node diagnostic is currently running.
-     *          DCGM_ST_* on failure. Currently there are no failure conditions.
+     * @return `DCGM_ST_OK` when idle or cleanup completed after cancellation.
+     * @return `DCGM_ST_TIMEOUT` when cleanup did not complete within the lifecycle timeout.
+     * @return A child-process error when the cancellation signal could not be sent.
+     * @note Thread-safe. Simultaneous callers wait for the same owner-driven cleanup.
      */
     dcgmReturn_t StopHeadNode();
 
@@ -158,192 +136,399 @@ public:
     dcgmReturn_t HandleRevokeAuthorization(size_t connectionId);
     dcgmReturn_t HandleIsConnectionAuthorized(size_t connectionId);
 
-    std::unordered_set<std::string> GetSupportedSkus();
+    std::unordered_map<std::string, DcgmNs::MnDiag::MnDiagSkuSettings> GetSupportedSkus();
 
-private:
-    // Methods for head node to communicate with remote nodes
-    dcgmReturn_t ConnectRemoteNodes(std::vector<std::string> const &hostList, uid_t effectiveUid);
-    dcgmReturn_t ReserveRemoteResources(dcgmMultinodeTestType_t testType);
-    dcgmReturn_t ReleaseRemoteResources(dcgmMultinodeTestType_t testType);
-    dcgmReturn_t DisconnectRemoteNodes();
-    dcgmReturn_t BroadcastRunParametersToRemoteNodes(dcgmRunMnDiag_t const &params, unsigned int timeToRunSeconds = 0);
-    dcgmReturn_t BroadcastEnvVariablesToRemoteNodes();
-
-    /**
-     * Collects DCGM and driver version info from all nodes in the cluster.
+    /** @name Dependency-injection setters
      *
-     * @param[in] testType The type of test to get node info for
-     * @return DCGM_ST_OK if successful, DCGM_ST_* on failure
-     * @note Thread-safe: All accesses to m_nodeInfo are protected by a local mutex
+     * Replace the default collaborator created by the constructor. Intended
+     * for production composition variants and test-mock injection.
      */
-    dcgmReturn_t GetNodeInfo(dcgmMultinodeTestType_t testType);
-    // Generate a unique ID for the current node
-    size_t GenerateCurrentNodeId() const;
+    ///@{
 
-    /**
-     * @brief Attempts to acquire resources for diagnostic execution
-     *        Callback used by the MnDiagStateMachine
-     * @returns DCGM_ST_OK if resources were successfully acquired
-     *          DCGM_ST_IN_USE if resources are already in use or state is invalid
+    /** Replace the connection and tunnel lifecycle manager.
+     *
+     * @param[in] connectionManager Owning pointer to the new manager.
      */
-    dcgmReturn_t AcquireResources();
+    void SetConnectionManager(std::unique_ptr<MnDiagConnectionManagerBase> connectionManager);
 
-    /**
-     * @brief Releases resources for diagnostic execution
-     *        Callback used by the MnDiagStateMachine
-     * @returns DCGM_ST_OK if resources were successfully released
+    /** Replace the diagnostic lifecycle state machine.
+     *
+     * @param[in] stateMachine Owning pointer to the new state machine.
      */
-    dcgmReturn_t ReleaseResources();
+    void SetStateMachine(std::unique_ptr<MnDiagStateMachineBase> stateMachine);
 
-    /**
-     * @brief Sets the status of the diagnostic
-     *        Callback used by the MnDiagStateMachine
-     * @param[in] status The new status of the diagnostic
+    /** Replace the DCGM core proxy.
+     *
+     * The default @c MnDiagConnectionManager holds a reference to the active
+     * core proxy.  Call @c SetConnectionManager after this method when the
+     * connection manager must observe the new proxy.
+     *
+     * @param[in] coreProxy Owning pointer to the new core proxy.
      */
-    void SetStatus(MnDiagStatus status);
+    void SetCoreProxy(std::unique_ptr<DcgmCoreProxyBase> coreProxy);
 
-    /**
-     * @brief Gets the status of the diagnostic
-     * @returns The current status of the diagnostic
+    /** Replace the resource handle factory.
+     *
+     * @param[in] factory Owning pointer to the new factory.
+     */
+    void SetResourceHandleFactory(std::unique_ptr<DcgmResourceHandleFactoryBase> factory);
+
+    /** Replace the MPI runner factory.
+     *
+     * @param[in] factory Owning pointer to the new factory.
+     */
+    void SetMpiRunnerFactory(std::unique_ptr<MnDiagMpiRunnerFactoryBase> factory);
+
+    /** Replace the filesystem operations used to write and remove workload files.
+     *
+     * @param[in] ops Owning pointer to the new operations.
+     */
+    void SetWorkloadFileOps(std::unique_ptr<MnDiagDetail::MnDiagWorkloadFileOpsBase> ops);
+    ///@}
+
+    /** Configure process-detection timing.
+     *
+     * @param[in] timeout        Maximum time to wait for process detection.
+     * @param[in] retryInterval  Interval between detection attempts.
+     */
+    void SetProcessDetectionParams(std::chrono::seconds timeout, std::chrono::milliseconds retryInterval);
+
+    /** Get the current diagnostic status.
+     *
+     * @return The current status of the diagnostic.
      */
     MnDiagStatus GetStatus();
 
-    /**
-     * @brief Extracts the hostname and port from a host string
-     * @param[in] host The host string to extract from
-     * @param[out] hostname The extracted hostname
-     * @param[out] port The extracted port
-     * @param[out] socketPath The extracted socket path (for Unix socket connections)
-     * @return DCGM_ST_OK if successful, DCGM_ST_BADPARAM if the host string is invalid
+    /** Look up the mndiag settings of the local GPUs' SKU.
+     *
+     * The `deviceId + ssid` entry takes precedence over the `deviceId` entry.
+     *
+     * @return The matched SKU settings when all local GPUs are the same supported SKU,
+     *         or `std::nullopt` when the local GPU devices are not supported for
+     *         multi-node diagnostics.
      */
-    dcgmReturn_t ExtractHostnameAndPort(std::string const &host,
-                                        std::string &hostname,
-                                        uint16_t &port,
-                                        std::string &socketPath);
+    std::optional<DcgmNs::MnDiag::MnDiagSkuSettings> GetLocalSkuSettings();
 
-    /**
-     * @brief Checks if the devices are supported
-     * @return true if the devices are supported, false otherwise
+    /** Get the per-host metadata map for the current cluster.
+     *
+     * @return Const reference to the hostname-to-nodeInfo map.
      */
-    bool AreDevicesSupported();
+    nodeInfoMap_t const &GetNodeInfoMap() const;
 
-    /**
-     * @brief Loads supported SKUs from environment variable
+    /** Get the MPI runner factory.
+     *
+     * @return Raw pointer to the current factory. The caller must not delete it.
      */
+    MnDiagMpiRunnerFactoryBase *GetMpiRunnerFactory();
+
+    /** Get the DCGM core proxy.
+     *
+     * @return Raw pointer to the current core proxy. The caller must not delete it.
+     */
+    DcgmCoreProxyBase *GetCoreProxy();
+
+    /** Get the connection manager.
+     *
+     * @return Raw pointer to the current connection manager. The caller must not delete it.
+     */
+    MnDiagConnectionManagerBase *GetConnectionManager();
+
+    /** Check whether a resource handle is currently held.
+     *
+     * @return `true` when a resource handle exists.
+     */
+    bool HasResourceHandle() const;
+
+    /** Create a status-update callback bound to this manager.
+     *
+     * Useful for wiring a mock state machine to the same status path that the
+     * production state machine adapter uses.
+     *
+     * @return A callable that sets the diagnostic status.
+     */
+    std::function<void(MnDiagStatus)> MakeStatusCallback();
+
+    /** @name Internal operations
+     *
+     * Exposed as public so that tests and module-layer code can exercise
+     * individual phases. These are sub-steps of `HandleRunHeadNode` and the
+     * `Handle*` request handlers.
+     */
+    ///@{
+
+    /** Acquire local diagnostic resources via the resource handle factory.
+     *
+     * @return @c DCGM_ST_OK on success, or an error code if the resource is
+     *         already in use.
+     */
+    dcgmReturn_t AcquireResources();
+
+    /** Release previously acquired local diagnostic resources.
+     *
+     * @return @c DCGM_ST_OK.
+     */
+    dcgmReturn_t ReleaseResources();
+
+    /** Reserve diagnostic resources on all remote nodes.
+     *
+     * @param[in] testType The multinode test type being run.
+     * @return @c DCGM_ST_OK on success, or @c DCGM_ST_IN_USE if a remote
+     *         node cannot reserve resources.
+     */
+    dcgmReturn_t ReserveRemoteResources(dcgmMultinodeTestType_t testType);
+
+    /** Release diagnostic resources on all remote nodes.
+     *
+     * @param[in] testType The multinode test type being run.
+     * @return @c DCGM_ST_OK on success, or the first remote error encountered.
+     */
+    dcgmReturn_t ReleaseRemoteResources(dcgmMultinodeTestType_t testType);
+
+    /** Revoke authorizations and clean up all remote-node connections.
+     *
+     * @return @c DCGM_ST_OK on success, or the first error encountered during
+     *         revocation or cleanup.
+     */
+    dcgmReturn_t DisconnectRemoteNodes();
+
+    /** Collect GPU and node information from all participating nodes.
+     *
+     * @param[in] testType The multinode test type being run.
+     * @return @c DCGM_ST_OK on success, or an error code on failure.
+     */
+    dcgmReturn_t GetNodeInfo(dcgmMultinodeTestType_t testType);
+
+    /** Authorize the head node and all remote nodes for the diagnostic run.
+     *
+     * @param[in] testType The multinode test type being run.
+     * @return @c DCGM_ST_OK on success, or the first authorization error.
+     */
+    dcgmReturn_t AuthorizeRemoteConnections(dcgmMultinodeTestType_t testType);
+
+    /** Revoke authorization on the head node and all remote nodes.
+     *
+     * @return @c DCGM_ST_OK on success, or the first revocation error.
+     */
+    dcgmReturn_t RevokeRemoteAuthorizations();
+
+    /** Send run parameters to the head node and all remote nodes.
+     *
+     * Every node, including the head node, writes @p workload to
+     * `/tmp/<workload->fileName>` while handling the message. The head node sends the
+     * user name of @p sessionUid, and each node resolves the file owner from that name.
+     *
+     * @param[in] params      The diagnostic run parameters.
+     * @param[in] timeToRunSeconds  Maximum run duration in seconds; 0 means
+     *                              use the default.
+     * @param[in] workload    Workload file to distribute; std::nullopt sends none.
+     * @param[in] sessionUid  Head-node session UID whose user name owns the workload
+     *                        file; std::nullopt means the effective UID of this process.
+     * @return @c DCGM_ST_OK on success, or the first remote error encountered.
+     * @return @c DCGM_ST_BADPARAM when @p workload or the session user name does not fit in
+     *         the message.
+     * @return @c DCGM_ST_NO_PERMISSION when the session UID has no local user name on the
+     *         head node, or the user name has no local account on some node. Nothing is sent
+     *         in the former case.
+     */
+    dcgmReturn_t BroadcastRunParametersToRemoteNodes(dcgmRunMnDiag_t const &params,
+                                                     unsigned int timeToRunSeconds                 = 0,
+                                                     std::optional<MnDiagWorkload> const &workload = std::nullopt,
+                                                     std::optional<uid_t> sessionUid               = std::nullopt);
+
+    /** Query the CUDA version from the core proxy.
+     *
+     * @return The CUDA version as an integer, or 0 on failure.
+     */
+    int GetCudaVersion();
+
+    /** Merge additional supported SKUs from the environment variable. */
     void LoadSupportedSkusFromEnv();
 
-    /**
-     * @brief Checks if a host is a loopback address
-     * @param[in] host The host string to check
-     * @return true if the host is a loopback address, false otherwise
-     */
-    bool IsLoopback(std::string_view host);
-
-    /**
-     * @brief Reaps orphaned SSH processes that were left behind by mpirun
+    /** Populate a response struct with MPI runner failure details.
      *
-     * Since nv-hostengine is a subreaper, when mpirun exits, its SSH child processes
-     * become orphaned and get reparented to nv-hostengine. This function actively
-     * reaps these orphaned processes to prevent zombie accumulation.
-     */
-    void ReapOrphanedSshProcesses();
-
-    /**
-     * @brief Finds SSH zombie processes that are children of nv-hostengine
-     *
-     * Scans /proc to identify zombie processes with "ssh" in their command name
-     * that are direct children of the current nv-hostengine process.
-     *
-     * @param[in] procPath Path to the proc filesystem (defaults to "/proc")
-     *
-     * @return Vector of PIDs of SSH zombie processes
-     */
-    std::vector<pid_t> FindSshZombieProcesses(std::filesystem::path const &procPath = "/proc");
-
-    /**
-     * @brief Initializes the SSH tunnel managers
-     */
-    void InitializeSSHTunnelManagers();
-
-    /**
-     * @brief Populates the response structure for a failed MPI process
-     * @param[in] mpiRunner The MPI runner instance
-     * @param[out] response The response structure to populate
-     * @param[in] mpiPID The PID of the MPI process
-     * @param[in] logPaths The log paths for the MPI process
+     * @param[in]     mpiRunner  The MPI runner that completed.
+     * @param[in,out] response   The response struct to populate.
+     * @param[in]     mpiPID     PID of the MPI process, if available.
+     * @param[in]     logPaths   Paths to diagnostic log files.
      */
     void PopulateMpiFailureResponseStruct(MnDiagMpiRunnerBase *mpiRunner,
                                           dcgmMnDiagResponse_v2 &response,
                                           std::optional<pid_t> mpiPID,
                                           DcgmNs::Utils::LogPaths const &logPaths);
 
-    /**
-     * @brief Gets the installed CUDA version
-     * @return The installed CUDA version
+    /** Set the current test binary and prefix information for the active run.
+     *
+     * @param[in] testInfo Test identity and binary path information.
      */
-    int GetCudaVersion();
+    void SetCurrentTestInfo(TestInfo testInfo);
+
+    ///@}
+
+private:
+    using HeadNodeRunId = std::uint64_t; //!< Monotonic identifier that distinguishes successive admitted runs.
+
+    enum class RunnerPublication
+    {
+        Published,
+        CancellationRequested,
+        RunNoLongerActive,
+    };
+
+    /** Records which setup phases the run-owning thread must undo. */
+    struct AcquisitionPhases
+    {
+        // The run-owning thread records side effects as they occur so terminal cleanup
+        // neither skips partial setup nor tears down state it never acquired.
+        bool tunnelsInitialized { false };     //!< Whether SSH tunnel managers were initialized.
+        bool connectionsEstablished { false }; //!< Whether connection setup produced state requiring cleanup.
+        bool resourcesReserved { false };      //!< Whether remote resources were successfully reserved.
+    };
+
+    /** Run-owner-local data used to perform phase-aware terminal cleanup. */
+    struct HeadNodeRunContext
+    {
+        AcquisitionPhases phases;                        //!< Setup phases acquired by this run.
+        std::optional<dcgmMultinodeTestType_t> testType; //!< Test type needed to release reserved resources.
+    };
+
+    /** Manager-owned cancellation state for the currently admitted run. */
+    struct ActiveHeadNodeRun
+    {
+        ActiveHeadNodeRun(HeadNodeRunId runId, dcgm_connection_id_t initiatingConnectionId)
+            : id(runId)
+            , connectionId(initiatingConnectionId)
+        {}
+
+        HeadNodeRunId id;                           //!< Identity of this admitted run.
+        dcgm_connection_id_t connectionId;          //!< Initiating connection that owns disconnect cancellation.
+        bool isCancellationRequested { false };     //!< Sticky cancellation state for this run.
+        bool isRunnerStopRequestInFlight { false }; //!< Whether the borrowed runner is in use outside the lock.
+        MnDiagMpiRunnerBase *runner { nullptr };    /*!< Borrowed from the run-owning thread. The owner waits for an
+                                                         in-flight stop request before clearing and destroying it. */
+    };
+
+    /** Shared admission and cancellation control protected by a single lifecycle mutex. */
+    struct HeadNodeRunControl
+    {
+        std::mutex mutex; //!< Protects every field below and serializes cancellation with runner publication/removal.
+        std::condition_variable completionCv;    //!< Signals that the owning run released admission after cleanup.
+        std::condition_variable runnerStopCv;    //!< Signals that the borrowed runner stop request has completed.
+        std::optional<ActiveHeadNodeRun> active; //!< State for the admitted run, or empty while idle.
+        HeadNodeRunId lastId { 0 };              //!< Last allocated run identifier.
+    };
 
     /**
-     * @brief Authorizes remote connections
-     * @return DCGM_ST_OK if successful, DCGM_ST_* on failure
+     * Execute a diagnostic using manager-owned lifecycle control.
+     *
+     * @param[in] params Host list and diagnostic settings.
+     * @param[in] effectiveUid Effective UID of the caller.
+     * @param[out] response Diagnostic response populated by the runner.
+     * @param[in] runId Admitted run identity.
+     * @param[in,out] runContext Setup phases acquired while executing the run.
+     * @return `DCGM_ST_OK` on successful execution.
+     * @return A validation, setup, or child-process error from the phase that failed.
      */
-    dcgmReturn_t AuthorizeRemoteConnections(dcgmMultinodeTestType_t testType);
+    dcgmReturn_t RunHeadNode(dcgmRunMnDiag_t const &params,
+                             uid_t effectiveUid,
+                             dcgmMnDiagResponse_t &response,
+                             HeadNodeRunId runId,
+                             HeadNodeRunContext &runContext);
 
     /**
-     * @brief Revokes remote authorizations
-     * @return DCGM_ST_OK if successful, DCGM_ST_* on failure
+     * Mark cancellation sticky and retain a published runner for stop forwarding.
+     *
+     * @param[in,out] activeRun Active lifecycle state protected by `HeadNodeRunControl::mutex`.
+     * @pre The caller holds `HeadNodeRunControl::mutex`.
+     * @return The runner when cancellation is newly requested after publication.
+     * @return `nullptr` when cancellation was already requested or no runner is published yet.
      */
-    dcgmReturn_t RevokeRemoteAuthorizations();
+    MnDiagMpiRunnerBase *RequestHeadNodeRunCancellation(ActiveHeadNodeRun &activeRun);
 
     /**
-     * @brief Starts a tunnel session for the given connection parameters
-     * @param[in,out] params Connection parameters including hostname and address
-     * @return TunnelState indicating success or failure
+     * Forward the retained runner stop request without holding the lifecycle mutex.
+     *
+     * @param[in] runId Identity of the active run that retained `runner`.
+     * @param[in] runner Borrowed runner retained under the lifecycle mutex.
+     * @return `DCGM_ST_OK` when the stop signal was sent.
+     * @return A child-process error when the stop signal could not be sent.
+     * @note A failed request restores retryability only when the same active run still owns `runner`.
      */
-    DcgmNs::Common::RemoteConn::detail::TunnelState StartTunnelSession(ConnectionParams &params);
+    dcgmReturn_t ForwardRunnerStopRequest(HeadNodeRunId runId, MnDiagMpiRunnerBase *runner);
 
     /**
-     * @brief Ends a tunnel session (opposite of StartTunnelSession)
-     * @param[in] params Connection parameters
+     * Publish the borrowed runner and replay a cancellation that arrived before publication.
+     *
+     * @param[in] runId Admitted run identity.
+     * @param[in] runner Borrowed runner owned by the run thread.
+     * @return The publication state when publication and any required cancellation forwarding succeed.
+     * @return A child-process error when a pending cancellation could not be forwarded.
      */
-    void EndTunnelSession(ConnectionParams const &params);
+    std::expected<RunnerPublication, dcgmReturn_t> PublishHeadNodeRunner(HeadNodeRunId runId,
+                                                                         MnDiagMpiRunnerBase *runner);
 
     /**
-     * @brief Parses connection parameters from a host string
-     * @param[in] host The host string to parse
-     * @param[in] effectiveUid The effective user ID
-     * @return ConnectionParams structure with parsed information
+     * Remove the borrowed runner reference before the run-owning thread destroys it.
+     *
+     * @param[in] runId Admitted run identity.
+     * @param[in] runner Borrowed runner being removed.
      */
-    ConnectionParams ParseConnectionParams(std::string const &host, uid_t effectiveUid);
+    void ClearHeadNodeRunner(HeadNodeRunId runId, MnDiagMpiRunnerBase *runner);
 
     /**
-     * @brief Creates a DCGM connection through the established tunnel
-     * @param[in] params Connection parameters with local address populated
-     * @param[out] handle Output parameter for the DCGM handle
-     * @return dcgmReturn_t indicating success or failure
+     * Undo every setup phase acquired by the run while preserving the first cleanup error.
+     *
+     * @param[in] runContext Setup phases owned by the terminating run.
+     * @return `DCGM_ST_OK` when all applicable cleanup phases succeed.
+     * @return The first error reported by an applicable cleanup phase.
      */
-    dcgmReturn_t CreateDcgmConnection(ConnectionParams const &params, dcgmHandle_t &handle);
+    dcgmReturn_t CleanupHeadNodeRun(HeadNodeRunContext const &runContext);
 
     /**
-     * @brief Creates and stores ConnectionInfo from successful connection
-     * @param[in] params Connection parameters used to establish the connection
-     * @param[in] handle DCGM connection handle
-     * @return ConnectionInfo structure for storage in m_connections
+     * Wait for the local resource state machine to return to `MnDiagStatus::READY`.
+     *
+     * @return `DCGM_ST_OK` when the state machine reaches `READY`.
+     * @return `DCGM_ST_TIMEOUT` when it does not reach `READY` within `MnDiagConstants::MAX_WAIT_MS`.
+     * @return `DCGM_ST_GENERIC_ERROR` when the condition-variable wait fails.
      */
-    ConnectionInfo CreateConnectionInfo(ConnectionParams const &params, dcgmHandle_t handle);
+    dcgmReturn_t WaitForReadyState();
+
+    /** Launch the MPI process, detect it on all nodes, and wait for completion.
+     *
+     * @param[in] params        Host list and diagnostic settings.
+     * @param[in] effectiveUid  Effective UID of the caller.
+     * @param[out] response     Diagnostic response populated by the runner.
+     * @param[in] runId         Admitted run identity.
+     * @param[in] testType      Validated test type.
+     * @param[in] mpiRunner     Runner created by the factory.
+     * @return `DCGM_ST_OK` on success.
+     * @return A child-process or detection error.
+     */
+    dcgmReturn_t LaunchAndMonitorTest(dcgmRunMnDiag_t const &params,
+                                      uid_t effectiveUid,
+                                      dcgmMnDiagResponse_t &response,
+                                      HeadNodeRunId runId,
+                                      dcgmMultinodeTestType_t testType,
+                                      std::unique_ptr<MnDiagMpiRunnerBase> &mpiRunner);
+
+    dcgmReturn_t BroadcastEnvVariablesToRemoteNodes();
+
+    // Generate a unique ID for the current node
+    size_t GenerateCurrentNodeId() const;
+
+    /** Set the diagnostic status.
+     *
+     * Used by the state machine callback.
+     *
+     * @param[in] status The new status of the diagnostic.
+     */
+    void SetStatus(MnDiagStatus status);
 
     /**
-     * @brief Connects to a single remote node using the unified connection logic (without authorization)
-     * @param[in] params Connection parameters (taken by value; StartTunnelSession mutates localAddress)
-     * @return ConnectionInfo on success, or dcgmReturn_t error code on failure
+     * Remove every workload file recorded by HandleBroadcastRunParameters and not yet removed.
+     *
+     * Paths whose removal fails stay recorded so that a later call retries them.
      */
-    std::expected<ConnectionInfo, dcgmReturn_t> ConnectSingleNode(ConnectionParams params);
-
-    /**
-     * @brief Cleans up connections
-     * @return DCGM_ST_OK if successful, DCGM_ST_* on failure
-     */
-    dcgmReturn_t CleanupConnections();
+    void RemoveWorkloadFile();
 
     static constexpr std::size_t c_maxConcurrentHostRequests = 64; //!< Max hosts per batch in MultinodeRequest fan-out
 
@@ -356,9 +541,7 @@ private:
     // Condition variable for status change notifications
     std::condition_variable m_statusCV;
 
-    /*!< hostname -> ConnectionInfo mapping
-         TODO: Consider changing to {hostname, gpuid} -> ConnectionInfo */
-    ConnectionMap m_connections;
+    std::unique_ptr<MnDiagConnectionManagerBase> m_connectionManager; //!< Connection and tunnel lifecycle manager
 
     MnDiagStatus m_status;                          //!< Current status of the diagnostic
     std::unique_ptr<DcgmCoreProxyBase> m_coreProxy; //!< Proxy for interacting with DCGM core
@@ -372,14 +555,18 @@ private:
     std::unique_ptr<DcgmResourceHandleBase> m_resourceHandle; //!< Resource handle for interacting with the hostengine
     std::unique_ptr<DcgmResourceHandleFactoryBase> m_resourceHandleFactory; //!< Factory for creating resource handles
 
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< Borrowed DCGM operations used by the manager
-
-    std::unique_ptr<TcpSSHTunnelManagerBase> m_tcpSSHTunnelManager; //!< Manager for TCP SSH tunnels
-    std::unique_ptr<UdsSSHTunnelManagerBase> m_udsSSHTunnelManager; //!< Manager for Unix domain socket SSH tunnels
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< Borrowed DCGM operations used by the manager
 
     std::unique_ptr<MnDiagMpiRunnerFactoryBase> m_mpiRunnerFactory; //!< Factory for creating MPI runners
 
-    std::unordered_set<std::string> m_supportedSkus; //!< Set of supported GPU SKUs
+    std::unique_ptr<MnDiagDetail::MnDiagWorkloadFileOpsBase> m_workloadFileOps; //!< Workload file write/remove ops
+    std::mutex m_workloadFileMutex;                                             //!< Protects m_workloadFilePaths
+    std::list<std::filesystem::path> m_workloadFilePaths; //!< Workload files written by broadcasts and not yet removed
+
+    HeadNodeRunControl m_headNodeRun; //!< Head-node run admission, cancellation, and completion state.
+
+    std::unordered_map<std::string, DcgmNs::MnDiag::MnDiagSkuSettings>
+        m_supportedSkus; //!< Supported GPU SKUs and their mndiag settings
 
     nodeInfoMap_t m_nodeInfo; //!< Map of node information for all nodes in the cluster
 
@@ -389,8 +576,6 @@ private:
     std::chrono::milliseconds m_processDetectionRetryInterval {
         MnDiagConstants::PROCESS_DETECTION_RETRY_INTERVAL
     }; //!< Retry interval for process detection (configurable for testing)
-
-    friend class MnDiagManagerTests;
 };
 
 #endif // DCGM_MNDIAG_MANAGER_H

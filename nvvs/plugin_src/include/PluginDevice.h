@@ -17,8 +17,8 @@
 #ifndef __PLUGINDEVICE_H__
 #define __PLUGINDEVICE_H__
 
-#include <CudaOpsAnyPtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include "DcgmError.h"
 #include "NvvsDeviceList.h"
@@ -35,10 +35,10 @@ public:
     std::string warning;
     std::string m_pciBusId;
     std::string m_testName;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
-    CudaOpsAnyPtr cudaOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
+    CudaOpsAnyRef cudaOps;
 
-    PluginDevice(DcgmNs::DcgmOpsAnyPtr dcgmOpsPtr, CudaOpsAnyPtr cudaOpsPtr)
+    PluginDevice(DcgmNs::DcgmOpsAnyRef dcgmOpsPtr, CudaOpsAnyRef cudaOpsPtr)
         : dcgmOps(dcgmOpsPtr)
         , cudaOps(cudaOpsPtr)
     {}
@@ -47,9 +47,9 @@ public:
                  unsigned int ndi,
                  const char *pciBusId,
                  Plugin *p,
-                 DcgmNs::DcgmOpsAnyPtr dcgmOpsPtr,
+                 DcgmNs::DcgmOpsAnyRef dcgmOpsPtr,
                  dcgmHandle_t handle,
-                 CudaOpsAnyPtr cudaOpsPtr)
+                 CudaOpsAnyRef cudaOpsPtr)
         : cudaDeviceIdx(0)
         , gpuId(ndi)
         , warning()
@@ -81,7 +81,7 @@ public:
         }
 
         m_pciBusId = pciBusId;
-        cuSt       = cudaOps->cudaDeviceGetByPCIBusId(&this->cudaDeviceIdx, pciBusId);
+        cuSt       = cudaOps.cudaDeviceGetByPCIBusId(&this->cudaDeviceIdx, pciBusId);
         if (cuSt != cudaSuccess)
         {
             DcgmError d { gpuId };
@@ -89,7 +89,7 @@ public:
             snprintf(buf,
                      sizeof(buf) - 1,
                      "'%s' for GPU %u, bus ID = %s",
-                     cudaOps->cudaGetErrorString(cuSt),
+                     cudaOps.cudaGetErrorString(cuSt),
                      this->gpuId,
                      pciBusId);
             d.AddDetail(buf);

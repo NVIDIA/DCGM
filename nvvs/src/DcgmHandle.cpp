@@ -22,17 +22,17 @@
 #include "DcgmHandle.h"
 #include "NvvsCommon.h" //logging functions
 #include "dcgm_test_apis.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmStringHelpers.h>
 
-DcgmHandle::DcgmHandle(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+DcgmHandle::DcgmHandle(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_lastReturn(DCGM_ST_OK)
     , m_handle(0)
     , m_ownHandle(true)
     , m_dcgmOps(dcgmOps)
 {}
 
-DcgmHandle::DcgmHandle(DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle)
+DcgmHandle::DcgmHandle(DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle)
     : m_lastReturn(DCGM_ST_OK)
     , m_handle(handle)
     , m_ownHandle(false)
@@ -71,9 +71,9 @@ void DcgmHandle::Cleanup()
     if (m_ownHandle && m_handle)
     {
         if (m_handle == (dcgmHandle_t)DCGM_EMBEDDED_HANDLE)
-            m_dcgmOps->dcgmStopEmbedded(m_handle);
+            m_dcgmOps.dcgmStopEmbedded(m_handle);
         else
-            m_dcgmOps->dcgmDisconnect(m_handle);
+            m_dcgmOps.dcgmDisconnect(m_handle);
 
         m_handle = 0;
         /* Don't call dcgmShutdown here as it will nuke all other connections */
@@ -127,9 +127,9 @@ dcgmReturn_t DcgmHandle::ConnectToDcgm(const std::string &dcgmHostname)
             SafeCopyTo<sizeof(hostname)>(hostname, dcgmHostname.c_str());
     }
 
-    m_lastReturn = m_dcgmOps->dcgmInit();
+    m_lastReturn = m_dcgmOps.dcgmInit();
     if (m_lastReturn == DCGM_ST_OK)
-        m_lastReturn = m_dcgmOps->dcgmConnect_v2(hostname, &params, &m_handle);
+        m_lastReturn = m_dcgmOps.dcgmConnect_v2(hostname, &params, &m_handle);
 
     /* If we got connected or another error, return */
     if (m_lastReturn != DCGM_ST_CONNECTION_NOT_VALID)
@@ -142,7 +142,7 @@ dcgmReturn_t DcgmHandle::ConnectToDcgm(const std::string &dcgmHostname)
        the embedded host engine. Only the first instance of this class should do that */
     int count                                    = 0;
     unsigned int gpuIdList[DCGM_MAX_NUM_DEVICES] = { 0 };
-    m_lastReturn = m_dcgmOps->dcgmGetAllDevices((dcgmHandle_t)DCGM_EMBEDDED_HANDLE, gpuIdList, &count);
+    m_lastReturn = m_dcgmOps.dcgmGetAllDevices((dcgmHandle_t)DCGM_EMBEDDED_HANDLE, gpuIdList, &count);
     /* If the API succeeded (already running) or we got another error, return */
     if (m_lastReturn != DCGM_ST_UNINITIALIZED)
     {
@@ -152,6 +152,6 @@ dcgmReturn_t DcgmHandle::ConnectToDcgm(const std::string &dcgmHostname)
     }
 
     log_debug("Starting embedded host engine.");
-    m_lastReturn = m_dcgmOps->dcgmStartEmbedded(DCGM_OPERATION_MODE_AUTO, &m_handle);
+    m_lastReturn = m_dcgmOps.dcgmStartEmbedded(DCGM_OPERATION_MODE_AUTO, &m_handle);
     return m_lastReturn;
 }

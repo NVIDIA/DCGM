@@ -49,6 +49,7 @@
 #include <inc/tests.h>
 
 #include <cuda_runtime.h>
+#include <fmt/format.h>
 #include <fmt/ostream.h>
 
 #include <chrono>
@@ -68,74 +69,74 @@ static __thread unsigned int *err_count;
 #define GRIDSIZE      1024 /* Every GPU we support has a max dimension of 1024. Use that to maximize kernel occupancy */
 #define TDIFF(tb, ta) (tb.tv_sec - ta.tv_sec + 0.000001 * (tb.tv_usec - ta.tv_usec))
 #define DIM(x)        (sizeof(x) / sizeof(x[0]))
-#define CUERR                                                                                       \
-    do                                                                                              \
-    {                                                                                               \
-        cudaError_t cuda_err;                                                                       \
-        if ((cuda_err = cudaOps->cudaGetLastError()) != cudaSuccess)                                \
-        {                                                                                           \
-            DCGM_LOG_ERROR << "CUDA error: " << cudaOps->cudaGetErrorString(cuda_err) << ", line "; \
-        }                                                                                           \
+#define CUERR                                                                                      \
+    do                                                                                             \
+    {                                                                                              \
+        cudaError_t cuda_err;                                                                      \
+        if ((cuda_err = cudaOps.cudaGetLastError()) != cudaSuccess)                                \
+        {                                                                                          \
+            DCGM_LOG_ERROR << "CUDA error: " << cudaOps.cudaGetErrorString(cuda_err) << ", line "; \
+        }                                                                                          \
     } while (0)
 
-#define CUERR_RETURN                                                                                \
-    do                                                                                              \
-    {                                                                                               \
-        cudaError_t cuda_err;                                                                       \
-        if ((cuda_err = cudaOps->cudaGetLastError()) != cudaSuccess)                                \
-        {                                                                                           \
-            DCGM_LOG_ERROR << "CUDA error: " << cudaOps->cudaGetErrorString(cuda_err) << ", line "; \
-            return DCGM_ST_MEMORY;                                                                  \
-        }                                                                                           \
+#define CUERR_RETURN                                                                               \
+    do                                                                                             \
+    {                                                                                              \
+        cudaError_t cuda_err;                                                                      \
+        if ((cuda_err = cudaOps.cudaGetLastError()) != cudaSuccess)                                \
+        {                                                                                          \
+            DCGM_LOG_ERROR << "CUDA error: " << cudaOps.cudaGetErrorString(cuda_err) << ", line "; \
+            return DCGM_ST_MEMORY;                                                                 \
+        }                                                                                          \
     } while (0)
 
 
 int test0(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test1(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test2(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test3(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test4(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test5(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test6(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test7(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test8(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test9(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test10(memtest_device_p gpu,
            MemoryChunkManager const &memoryManager,
-           CudaOpsAnyPtr cudaOps,
-           CudaCommonAnyPtr cudaCommon);
+           CudaOpsAnyRef cudaOps,
+           CudaCommonAnyRef cudaCommon);
 
-typedef int (*test_func_t)(memtest_device_p, MemoryChunkManager const &, CudaOpsAnyPtr, CudaCommonAnyPtr);
+typedef int (*test_func_t)(memtest_device_p, MemoryChunkManager const &, CudaOpsAnyRef, CudaCommonAnyRef);
 
 typedef struct cuda_memtest_s
 {
@@ -158,28 +159,28 @@ cuda_memtest_t cuda_memtests[] = {
     { test10, "Test10 [Memory stress test]", 1 },
 };
 
-dcgmReturn_t allocate_small_mem(CudaOpsAnyPtr cudaOps)
+dcgmReturn_t allocate_small_mem(CudaOpsAnyRef cudaOps)
 {
-    cudaOps->cudaMalloc((void **)&err_count, sizeof(unsigned int));
+    cudaOps.cudaMalloc((void **)&err_count, sizeof(unsigned int));
     CUERR_RETURN;
-    cudaOps->cudaMemset(err_count, 0, sizeof(unsigned int));
+    cudaOps.cudaMemset(err_count, 0, sizeof(unsigned int));
     CUERR_RETURN;
 
-    cudaOps->cudaMalloc((void **)&err_addr, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMalloc((void **)&err_addr, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
     CUERR_RETURN;
-    cudaOps->cudaMemset(err_addr, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMemset(err_addr, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
 
-    cudaOps->cudaMalloc((void **)&err_expect, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMalloc((void **)&err_expect, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
     CUERR_RETURN;
-    cudaOps->cudaMemset(err_expect, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMemset(err_expect, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
 
-    cudaOps->cudaMalloc((void **)&err_current, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMalloc((void **)&err_current, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
     CUERR_RETURN;
-    cudaOps->cudaMemset(err_current, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMemset(err_current, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
 
-    cudaOps->cudaMalloc((void **)&err_second_read, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMalloc((void **)&err_second_read, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
     CUERR_RETURN;
-    cudaOps->cudaMemset(err_second_read, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+    cudaOps.cudaMemset(err_second_read, 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
 
     return DCGM_ST_OK;
 }
@@ -189,10 +190,10 @@ dcgmReturn_t allocate_small_mem(CudaOpsAnyPtr cudaOps)
 Memtest::Memtest(TestParameters *testParameters,
                  MemtestPlugin *plugin,
                  dcgmHandle_t handle,
-                 DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                 CudaOpsAnyPtr cudaOps,
-                 CudaCommonAnyPtr cudaCommon,
-                 NvvsCommon *nvvsCommon)
+                 DcgmNs::DcgmOpsAnyRef dcgmOps,
+                 CudaOpsAnyRef const &cudaOps,
+                 CudaCommonAnyRef cudaCommon,
+                 NvvsCommon &nvvsCommon)
     : m_plugin(plugin)
     , m_handle(handle)
     , m_dcgmOps(dcgmOps)
@@ -269,7 +270,7 @@ void Memtest::Cleanup()
     {
         if (gpu.cuModule != nullptr)
         {
-            if (auto cuSt = cudaOps->cuModuleUnload(gpu.cuModule); cuSt != CUDA_SUCCESS)
+            if (auto cuSt = cudaOps.cuModuleUnload(gpu.cuModule); cuSt != CUDA_SUCCESS)
             {
                 LOG_CUDA_ERROR_FOR_PLUGIN(
                     m_cudaCommon, m_plugin, m_plugin->GetMmeTestTestName(), "cuModuleUnload", cuSt, gpu.gpuId);
@@ -279,7 +280,7 @@ void Memtest::Cleanup()
         if (gpu.cuContext != nullptr)
         {
             /* Unload our context and reset the default context so that the next plugin gets a clean state */
-            if (auto cuSt = cudaOps->cuCtxDestroy_v2(gpu.cuContext); cuSt != CUDA_SUCCESS)
+            if (auto cuSt = cudaOps.cuCtxDestroy_v2(gpu.cuContext); cuSt != CUDA_SUCCESS)
             {
                 LOG_CUDA_ERROR_FOR_PLUGIN(
                     m_cudaCommon, m_plugin, m_plugin->GetMmeTestTestName(), "cuCtxDestroy_v2", cuSt, gpu.gpuId);
@@ -287,7 +288,7 @@ void Memtest::Cleanup()
             gpu.cuContext = nullptr;
         }
 
-        if (auto cuSt = cudaOps->cuDevicePrimaryCtxReset(gpu.cuDevice); cuSt != CUDA_SUCCESS)
+        if (auto cuSt = cudaOps.cuDevicePrimaryCtxReset(gpu.cuDevice); cuSt != CUDA_SUCCESS)
         {
             LOG_CUDA_ERROR_FOR_PLUGIN(
                 m_cudaCommon, m_plugin, m_plugin->GetMmeTestTestName(), "cuDevicePrimaryCtxReset", cuSt, gpu.gpuId);
@@ -306,7 +307,7 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
 
     CUresult cuSt;
 
-    cuSt = cudaOps->cuCtxSetCurrent(gpu->cuContext);
+    cuSt = cudaOps.cuCtxSetCurrent(gpu->cuContext);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "cuCtxSetCurrent failed. cuSt: " << cuSt;
@@ -314,7 +315,7 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* Load our cuda module so we can find all of the functions */
-    cuSt = cudaOps->cuModuleLoadData(&gpu->cuModule, (const char *)memtest_ptx_string);
+    cuSt = cudaOps.cuModuleLoadData(&gpu->cuModule, (const char *)memtest_ptx_string);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda module memtest_ptx_string. cuSt: " << cuSt;
@@ -323,21 +324,21 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
 
     /* Load functions from our cuda module */
     /* test_move_inv */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncMoveInvWrite, gpu->cuModule, move_inv_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncMoveInvWrite, gpu->cuModule, move_inv_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << move_inv_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncMoveInvReadWrite, gpu->cuModule, move_inv_readwrite_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncMoveInvReadWrite, gpu->cuModule, move_inv_readwrite_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << move_inv_readwrite_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncMoveInvRead, gpu->cuModule, move_inv_read_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncMoveInvRead, gpu->cuModule, move_inv_read_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << move_inv_read_func_name << ", cuSt: " << cuSt;
@@ -345,28 +346,28 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* test 0 cuda functions */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest0GlobalWrite, gpu->cuModule, test0_global_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest0GlobalWrite, gpu->cuModule, test0_global_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test0_global_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest0GlobalRead, gpu->cuModule, test0_global_read_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest0GlobalRead, gpu->cuModule, test0_global_read_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test0_global_read_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest0Write, gpu->cuModule, test0_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest0Write, gpu->cuModule, test0_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test0_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest0Read, gpu->cuModule, test0_read_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest0Read, gpu->cuModule, test0_read_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test0_read_func_name << ", cuSt: " << cuSt;
@@ -374,14 +375,14 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* test 1 cuda functions */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest1Write, gpu->cuModule, test1_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest1Write, gpu->cuModule, test1_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test1_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest1Read, gpu->cuModule, test1_read_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest1Read, gpu->cuModule, test1_read_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test1_read_func_name << ", cuSt: " << cuSt;
@@ -389,21 +390,21 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* test 5 cuda functions */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest5Init, gpu->cuModule, test5_init_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest5Init, gpu->cuModule, test5_init_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test5_init_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest5Move, gpu->cuModule, test5_move_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest5Move, gpu->cuModule, test5_move_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test5_move_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest5Check, gpu->cuModule, test5_check_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest5Check, gpu->cuModule, test5_check_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test5_check_func_name << ", cuSt: " << cuSt;
@@ -411,21 +412,21 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* test moveinv32 cuda functions */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncMoveInv32Write, gpu->cuModule, movinv32_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncMoveInv32Write, gpu->cuModule, movinv32_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << movinv32_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncMoveInv32ReadWrite, gpu->cuModule, movinv32_readwrite_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncMoveInv32ReadWrite, gpu->cuModule, movinv32_readwrite_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << movinv32_readwrite_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncMoveInv32Read, gpu->cuModule, movinv32_read_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncMoveInv32Read, gpu->cuModule, movinv32_read_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << movinv32_read_func_name << ", cuSt: " << cuSt;
@@ -433,21 +434,21 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* test7 */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest7Write, gpu->cuModule, test7_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest7Write, gpu->cuModule, test7_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test7_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest7ReadWrite, gpu->cuModule, test7_readwrite_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest7ReadWrite, gpu->cuModule, test7_readwrite_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test7_readwrite_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest7Read, gpu->cuModule, test7_read_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest7Read, gpu->cuModule, test7_read_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test7_read_func_name << ", cuSt: " << cuSt;
@@ -455,14 +456,14 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* modtest functions */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncModTestWrite, gpu->cuModule, modtest_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncModTestWrite, gpu->cuModule, modtest_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << modtest_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncModTestRead, gpu->cuModule, modtest_read_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncModTestRead, gpu->cuModule, modtest_read_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << modtest_read_func_name << ", cuSt: " << cuSt;
@@ -470,14 +471,14 @@ int Memtest::LoadCudaModule(memtest_device_p gpu)
     }
 
     /* test10 */
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest10Write, gpu->cuModule, test10_write_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest10Write, gpu->cuModule, test10_write_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test10_write_func_name << ", cuSt: " << cuSt;
         return -1;
     }
 
-    cuSt = cudaOps->cuModuleGetFunction(&gpu->cuFuncTest10ReadWrite, gpu->cuModule, test10_readwrite_func_name);
+    cuSt = cudaOps.cuModuleGetFunction(&gpu->cuFuncTest10ReadWrite, gpu->cuModule, test10_readwrite_func_name);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function " << test10_readwrite_func_name << ", cuSt: " << cuSt;
@@ -500,14 +501,14 @@ int Memtest::CudaInit()
         int cudaDeviceOrdinal = static_cast<int>(gpu.cuDevice);
 
         // Clean up resources before context creation
-        cudaError_t cudaResult = cudaOps->cudaSetDevice(cudaDeviceOrdinal);
+        cudaError_t cudaResult = cudaOps.cudaSetDevice(cudaDeviceOrdinal);
         if (cudaResult != cudaSuccess)
         {
             LOG_CUDA_ERROR_FOR_PLUGIN(
                 m_cudaCommon, m_plugin, m_plugin->GetMmeTestTestName(), "cudaSetDevice", cudaResult, gpu.gpuId);
             return -1;
         }
-        cudaResult = cudaOps->cudaDeviceReset();
+        cudaResult = cudaOps.cudaDeviceReset();
         if (cudaResult != cudaSuccess)
         {
             LOG_CUDA_ERROR_FOR_PLUGIN(
@@ -515,7 +516,7 @@ int Memtest::CudaInit()
             return -1;
         }
         {
-            if (auto cuSt = cudaOps->cuCtxCreate_v2(&gpu.cuContext, 0, gpu.cuDevice); cuSt != CUDA_SUCCESS)
+            if (auto cuSt = cudaOps.cuCtxCreate_v2(&gpu.cuContext, 0, gpu.cuDevice); cuSt != CUDA_SUCCESS)
             {
                 LOG_CUDA_ERROR_FOR_PLUGIN(
                     m_cudaCommon, m_plugin, m_plugin->GetMmeTestTestName(), "cuCtxCreate_v2", cuSt, gpu.gpuId);
@@ -539,7 +540,7 @@ dcgmReturn_t Memtest::Init(const dcgmDiagPluginEntityList_v1 &entityList)
     auto cudaOps = m_cudaOps;
 
     /* Need to call cuInit before we call cuDeviceGetByPCIBusId */
-    if (auto const cuSt = cudaOps->cuInit(0); cuSt != CUDA_SUCCESS)
+    if (auto const cuSt = cudaOps.cuInit(0); cuSt != CUDA_SUCCESS)
     {
         LOG_CUDA_ERROR_FOR_PLUGIN(m_cudaCommon, m_plugin, m_plugin->GetMmeTestTestName(), "cuInit", cuSt, 0, 0, false);
         return DCGM_ST_INIT_ERROR;
@@ -565,8 +566,8 @@ dcgmReturn_t Memtest::Init(const dcgmDiagPluginEntityList_v1 &entityList)
             return DCGM_ST_INIT_ERROR;
         }
 
-        if (auto cuSt = cudaOps->cuDeviceGetByPCIBusId(&memtestDevice.cuDevice,
-                                                       entity.auxField.gpu.attributes.identifiers.pciBusId);
+        if (auto cuSt = cudaOps.cuDeviceGetByPCIBusId(&memtestDevice.cuDevice,
+                                                      entity.auxField.gpu.attributes.identifiers.pciBusId);
             cuSt != CUDA_SUCCESS)
         {
             LOG_CUDA_ERROR_FOR_PLUGIN(m_cudaCommon,
@@ -758,8 +759,8 @@ MemtestWorker::MemtestWorker(memtest_device_p device,
                              MemtestPlugin &plugin,
                              DcgmRecorder &dr,
                              MemtestGpuResults &gpuResults,
-                             CudaOpsAnyPtr cudaOps,
-                             CudaCommonAnyPtr cudaCommon)
+                             CudaOpsAnyRef cudaOps,
+                             CudaCommonAnyRef cudaCommon)
     : m_device(device)
     , m_testParameters(tp)
     , m_plugin(plugin)
@@ -802,9 +803,19 @@ int MemtestWorker::RunTests(MemoryChunkManager const &memoryManager)
 
     auto runStart = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point end;
+    uint64_t iteration = 0;
 
     while (!main_should_stop)
     {
+        if (iteration % 10 == 0)
+        {
+            if (m_plugin.CheckGpuTemperature(m_plugin.GetMmeTestTestName(), m_dcgmRecorder, m_device->gpuId))
+            {
+                break;
+            }
+        }
+        ++iteration;
+
         for (i = 0; i < DIM(cuda_memtests) && !main_should_stop; i++)
         {
             if (cuda_memtests[i].enabled)
@@ -878,13 +889,13 @@ void MemtestWorker::run()
     auto constexpr minBlocks = 16;
 
     cudaDeviceProp prop {};
-    if (auto cuErr = cudaOps->cudaGetDeviceProperties(&prop, m_device->cuDevice); cuErr != cudaSuccess)
+    if (auto cuErr = cudaOps.cudaGetDeviceProperties(&prop, m_device->cuDevice); cuErr != cudaSuccess)
     {
         log_error("cudaGetDeviceProperties failed for gpu {} (CUDA device: {:x}) with error: ({}) {}",
                   m_device->gpuId,
                   m_device->cuDevice,
                   cuErr,
-                  cudaOps->cudaGetErrorString(cuErr));
+                  cudaOps.cudaGetErrorString(cuErr));
         return;
     }
 
@@ -909,7 +920,7 @@ void MemtestWorker::run()
     }
     tot_num_blocks -= minBlocks;
 
-    cuSt = cudaOps->cuCtxSetCurrent(m_device->cuContext);
+    cuSt = cudaOps.cuCtxSetCurrent(m_device->cuContext);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "cuCtxSetCurrent failed for gpu " << m_device->gpuId << ": " << cuSt;
@@ -935,12 +946,12 @@ void MemtestWorker::run()
         minAllocationFraction = DEFAULT_MIN_ALLOCATION_PERCENTAGE / 100.0;
     }
 
-    if (auto st = cudaOps->cudaMemGetInfo(&freeMem, &totalMem); st != cudaSuccess)
+    if (auto st = cudaOps.cudaMemGetInfo(&freeMem, &totalMem); st != cudaSuccess)
     {
         log_error("cudaMemGetInfo failed for gpu {} with error: ({}) {}",
                   m_device->gpuId,
-                  cuSt,
-                  cudaOps->cudaGetErrorString(st));
+                  st,
+                  cudaOps.cudaGetErrorString(st));
         return;
     }
     log_debug("freeMem: {}, totalMem: {} for GPU {}", freeMem, totalMem, m_device->gpuId);
@@ -1000,7 +1011,7 @@ void MemtestWorker::run()
 }
 
 
-unsigned int error_checking(const char * /*msg*/, unsigned int blockidx, CudaOpsAnyPtr cudaOps)
+unsigned int error_checking(const char * /*msg*/, unsigned int blockidx, CudaOpsAnyRef cudaOps)
 {
     unsigned int err = 0;
     unsigned long host_err_addr[MAX_ERR_RECORD_COUNT];
@@ -1009,27 +1020,27 @@ unsigned int error_checking(const char * /*msg*/, unsigned int blockidx, CudaOps
     unsigned long host_err_second_read[MAX_ERR_RECORD_COUNT];
     unsigned int i;
 
-    cudaOps->cudaMemcpy((void *)&err, (void *)err_count, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+    cudaOps.cudaMemcpy((void *)&err, (void *)err_count, sizeof(unsigned int), cudaMemcpyDeviceToHost);
     CUERR;
-    cudaOps->cudaMemcpy((void *)&host_err_addr[0],
-                        (void *)err_addr,
-                        sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
-                        cudaMemcpyDeviceToHost);
+    cudaOps.cudaMemcpy((void *)&host_err_addr[0],
+                       (void *)err_addr,
+                       sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
+                       cudaMemcpyDeviceToHost);
     CUERR;
-    cudaOps->cudaMemcpy((void *)&host_err_expect[0],
-                        (void *)err_expect,
-                        sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
-                        cudaMemcpyDeviceToHost);
+    cudaOps.cudaMemcpy((void *)&host_err_expect[0],
+                       (void *)err_expect,
+                       sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
+                       cudaMemcpyDeviceToHost);
     CUERR;
-    cudaOps->cudaMemcpy((void *)&host_err_current[0],
-                        (void *)err_current,
-                        sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
-                        cudaMemcpyDeviceToHost);
+    cudaOps.cudaMemcpy((void *)&host_err_current[0],
+                       (void *)err_current,
+                       sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
+                       cudaMemcpyDeviceToHost);
     CUERR;
-    cudaOps->cudaMemcpy((void *)&host_err_second_read[0],
-                        (void *)err_second_read,
-                        sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
-                        cudaMemcpyDeviceToHost);
+    cudaOps.cudaMemcpy((void *)&host_err_second_read[0],
+                       (void *)err_second_read,
+                       sizeof(unsigned long) * MAX_ERR_RECORD_COUNT,
+                       cudaMemcpyDeviceToHost);
     CUERR;
 
     if (err)
@@ -1049,13 +1060,13 @@ unsigned int error_checking(const char * /*msg*/, unsigned int blockidx, CudaOps
             DCGM_LOG_ERROR << "(second_read=" << host_err_second_read[i] << ", expect=" << host_err_expect[i];
         }
 
-        cudaOps->cudaMemset(err_count, 0, sizeof(unsigned int));
+        cudaOps.cudaMemset(err_count, 0, sizeof(unsigned int));
         CUERR;
-        cudaOps->cudaMemset((void *)&err_addr[0], 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+        cudaOps.cudaMemset((void *)&err_addr[0], 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
         CUERR;
-        cudaOps->cudaMemset((void *)&err_expect[0], 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+        cudaOps.cudaMemset((void *)&err_expect[0], 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
         CUERR;
-        cudaOps->cudaMemset((void *)&err_current[0], 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
+        cudaOps.cudaMemset((void *)&err_current[0], 0, sizeof(unsigned long) * MAX_ERR_RECORD_COUNT);
         CUERR;
     }
 
@@ -1072,8 +1083,8 @@ unsigned int error_checking(const char * /*msg*/, unsigned int blockidx, CudaOps
 
 int test0(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     CUresult cuRes;
 
@@ -1111,7 +1122,7 @@ int test0(memtest_device_p gpu,
         paramsGlobalWrite[0] = &chunkPtr;
         paramsGlobalWrite[1] = &chunkEnd;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncTest0GlobalWrite, 1, 1, 1, 1, 1, 1, 0, 0, paramsGlobalWrite, 0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncTest0GlobalWrite, 1, 1, 1, 1, 1, 1, 0, 0, paramsGlobalWrite, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1135,7 +1146,7 @@ int test0(memtest_device_p gpu,
         paramsGlobalRead[0] = &chunkPtr;
         paramsGlobalRead[1] = &chunkEnd;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncTest0GlobalRead, 1, 1, 1, 1, 1, 1, 0, 0, paramsGlobalRead, 0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncTest0GlobalRead, 1, 1, 1, 1, 1, 1, 0, 0, paramsGlobalRead, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1169,7 +1180,7 @@ int test0(memtest_device_p gpu,
                 grid.x = GRIDSIZE;
                 loc    = ptr + i * BLOCKSIZE;
 
-                cuRes = cudaOps->cuLaunchKernel(
+                cuRes = cudaOps.cuLaunchKernel(
                     gpu->cuFuncTest0Write, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
                 if (cuRes != CUDA_SUCCESS)
                 {
@@ -1200,7 +1211,7 @@ int test0(memtest_device_p gpu,
                 grid.x = GRIDSIZE;
                 loc    = ptr + i * BLOCKSIZE;
 
-                cuRes = cudaOps->cuLaunchKernel(
+                cuRes = cudaOps.cuLaunchKernel(
                     gpu->cuFuncTest0Read, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
                 if (CUDA_SUCCESS != cuRes)
                 {
@@ -1226,8 +1237,8 @@ cleanup:
 
 int test1(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     CUresult cuRes;
 
@@ -1265,7 +1276,7 @@ int test1(memtest_device_p gpu,
             loc    = ptr + i * BLOCKSIZE;
 
             cuRes
-                = cudaOps->cuLaunchKernel(gpu->cuFuncTest1Write, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
+                = cudaOps.cuLaunchKernel(gpu->cuFuncTest1Write, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
             if (cuRes != CUDA_SUCCESS)
             {
                 auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1296,7 +1307,7 @@ int test1(memtest_device_p gpu,
             grid.x = GRIDSIZE;
             loc    = ptr + i * BLOCKSIZE;
 
-            cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncTest1Read, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
+            cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncTest1Read, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
             if (cuRes != CUDA_SUCCESS)
             {
                 auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1324,8 +1335,8 @@ unsigned int move_inv_test(memtest_device_p gpu,
                            unsigned int p1,
                            unsigned int p2,
                            unsigned int sleepSeconds,
-                           CudaOpsAnyPtr cudaOps,
-                           CudaCommonAnyPtr cudaCommon)
+                           CudaOpsAnyRef cudaOps,
+                           CudaCommonAnyRef cudaCommon)
 {
     CUresult cuRes;
     unsigned int err = 0;
@@ -1366,7 +1377,7 @@ unsigned int move_inv_test(memtest_device_p gpu,
         grid.x = GRIDSIZE;
         loc    = ptr + i * BLOCKSIZE;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncMoveInvWrite, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncMoveInvWrite, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1392,7 +1403,7 @@ unsigned int move_inv_test(memtest_device_p gpu,
         grid.x = GRIDSIZE;
         loc    = ptr + i * BLOCKSIZE;
 
-        cuRes = cudaOps->cuLaunchKernel(
+        cuRes = cudaOps.cuLaunchKernel(
             gpu->cuFuncMoveInvReadWrite, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsReadWrite, 0);
         if (cuRes != CUDA_SUCCESS)
         {
@@ -1420,7 +1431,7 @@ unsigned int move_inv_test(memtest_device_p gpu,
         grid.x = GRIDSIZE;
         loc    = ptr + i * BLOCKSIZE;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncMoveInvRead, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncMoveInvRead, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1447,8 +1458,8 @@ cleanup:
 
 int test2(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     unsigned int err = 0;
     unsigned int p1  = 0;
@@ -1485,8 +1496,8 @@ int test2(memtest_device_p gpu,
 
 int test3(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     unsigned int err = 0;
     unsigned int p0  = 0x80;
@@ -1527,8 +1538,8 @@ int test3(memtest_device_p gpu,
 
 int test4(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     unsigned int p1, p2;
     unsigned int err = 0;
@@ -1565,8 +1576,8 @@ int test4(memtest_device_p gpu,
 
 int test5(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     CUresult cuRes;
     unsigned int err = 0;
@@ -1602,7 +1613,7 @@ int test5(memtest_device_p gpu,
             grid.x = GRIDSIZE;
             loc    = ptr + i * BLOCKSIZE;
 
-            cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncTest5Init, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsInit, 0);
+            cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncTest5Init, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsInit, 0);
             if (cuRes != CUDA_SUCCESS)
             {
                 auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1633,7 +1644,7 @@ int test5(memtest_device_p gpu,
             grid.x = GRIDSIZE;
             loc    = ptr + i * BLOCKSIZE;
 
-            cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncTest5Move, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsInit, 0);
+            cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncTest5Move, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsInit, 0);
             if (cuRes != CUDA_SUCCESS)
             {
                 auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1665,7 +1676,7 @@ int test5(memtest_device_p gpu,
             loc    = ptr + i * BLOCKSIZE;
 
             cuRes
-                = cudaOps->cuLaunchKernel(gpu->cuFuncTest5Check, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsCheck, 0);
+                = cudaOps.cuLaunchKernel(gpu->cuFuncTest5Check, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsCheck, 0);
             if (cuRes != CUDA_SUCCESS)
             {
                 auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1693,8 +1704,8 @@ unsigned int movinv32(memtest_device_p gpu,
                       unsigned int lb,
                       unsigned int sval,
                       unsigned int offset,
-                      CudaOpsAnyPtr cudaOps,
-                      CudaCommonAnyPtr cudaCommon)
+                      CudaOpsAnyRef cudaOps,
+                      CudaCommonAnyRef cudaCommon)
 {
     CUresult cuRes;
 
@@ -1733,7 +1744,7 @@ unsigned int movinv32(memtest_device_p gpu,
         loc    = ptr + i * BLOCKSIZE;
 
         cuRes
-            = cudaOps->cuLaunchKernel(gpu->cuFuncMoveInv32Write, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
+            = cudaOps.cuLaunchKernel(gpu->cuFuncMoveInv32Write, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1753,7 +1764,7 @@ unsigned int movinv32(memtest_device_p gpu,
         grid.x = GRIDSIZE;
         loc    = ptr + i * BLOCKSIZE;
 
-        cuRes = cudaOps->cuLaunchKernel(
+        cuRes = cudaOps.cuLaunchKernel(
             gpu->cuFuncMoveInv32ReadWrite, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
         if (cuRes != CUDA_SUCCESS)
         {
@@ -1776,7 +1787,7 @@ unsigned int movinv32(memtest_device_p gpu,
         grid.x = GRIDSIZE;
         loc    = ptr + i * BLOCKSIZE;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncMoveInv32Read, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncMoveInv32Read, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1807,8 +1818,8 @@ cleanup:
 
 int test6(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     unsigned int i;
     unsigned int pattern;
@@ -1851,8 +1862,8 @@ int test6(memtest_device_p gpu,
 
 int test7(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     CUresult cuRes;
     unsigned int *host_buf;
@@ -1875,7 +1886,7 @@ int test7(memtest_device_p gpu,
     for (size_t chunkIndex = 0; chunkIndex < memoryManager.GetNumChunks(); chunkIndex++)
     {
         char *ptr = memoryManager.GetChunkStart(chunkIndex);
-        if (auto res = cudaOps->cudaMemcpy(ptr, host_buf, BLOCKSIZE, cudaMemcpyHostToDevice); res != cudaSuccess)
+        if (auto res = cudaOps.cudaMemcpy(ptr, host_buf, BLOCKSIZE, cudaMemcpyHostToDevice); res != cudaSuccess)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
             LOG_CUDA_ERROR_FOR_PLUGIN(
@@ -1905,7 +1916,7 @@ int test7(memtest_device_p gpu,
             loc    = ptr + i * BLOCKSIZE;
 
             cuRes
-                = cudaOps->cuLaunchKernel(gpu->cuFuncTest7Write, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
+                = cudaOps.cuLaunchKernel(gpu->cuFuncTest7Write, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
             if (cuRes != CUDA_SUCCESS)
             {
                 auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -1944,7 +1955,7 @@ int test7(memtest_device_p gpu,
             grid.x = GRIDSIZE;
             loc    = ptr + i * BLOCKSIZE;
 
-            cuRes = cudaOps->cuLaunchKernel(
+            cuRes = cudaOps.cuLaunchKernel(
                 gpu->cuFuncTest7ReadWrite, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsReadWrite, 0);
             if (cuRes != CUDA_SUCCESS)
             {
@@ -1985,7 +1996,7 @@ int test7(memtest_device_p gpu,
             grid.x = GRIDSIZE;
             loc    = ptr + i * BLOCKSIZE;
 
-            cuRes = cudaOps->cuLaunchKernel(
+            cuRes = cudaOps.cuLaunchKernel(
                 gpu->cuFuncTest7Read, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsReadWrite, 0);
             if (cuRes != CUDA_SUCCESS)
             {
@@ -2016,8 +2027,8 @@ unsigned int modtest(memtest_device_p gpu,
                      unsigned int offset,
                      unsigned int p1,
                      unsigned int p2,
-                     CudaOpsAnyPtr cudaOps,
-                     CudaCommonAnyPtr cudaCommon)
+                     CudaOpsAnyRef cudaOps,
+                     CudaCommonAnyRef cudaCommon)
 {
     CUresult cuRes;
 
@@ -2051,7 +2062,7 @@ unsigned int modtest(memtest_device_p gpu,
         grid.x = GRIDSIZE;
         loc    = ptr + i * BLOCKSIZE;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncModTestWrite, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncModTestWrite, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsWrite, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -2071,7 +2082,7 @@ unsigned int modtest(memtest_device_p gpu,
         grid.x = GRIDSIZE;
         loc    = ptr + i * BLOCKSIZE;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncModTestRead, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncModTestRead, grid.x, grid.y, grid.z, 1, 1, 1, 0, 0, paramsRead, 0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -2101,8 +2112,8 @@ cleanup:
 
 int test8(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     unsigned int i;
     unsigned int err = 0;
@@ -2140,8 +2151,8 @@ int test8(memtest_device_p gpu,
 
 int test9(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon)
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon)
 {
     unsigned int err = 0;
     unsigned int p1  = 0;
@@ -2186,8 +2197,8 @@ int test9(memtest_device_p gpu,
 #define STRESS_GRIDSIZE  (1024 * 32)
 int test10(memtest_device_p gpu,
            MemoryChunkManager const &memoryManager,
-           CudaOpsAnyPtr cudaOps,
-           CudaCommonAnyPtr cudaCommon)
+           CudaOpsAnyRef cudaOps,
+           CudaCommonAnyRef cudaCommon)
 {
     unsigned int err = 0;
     unsigned long p1, p2;
@@ -2209,31 +2220,31 @@ int test10(memtest_device_p gpu,
     p1 = mt();
     p2 = ~p1;
 
-    cuRes = cudaOps->cuStreamCreate(&stream, CU_STREAM_DEFAULT);
+    cuRes = cudaOps.cuStreamCreate(&stream, CU_STREAM_DEFAULT);
     if (cuRes)
     {
         DCGM_LOG_ERROR << "cuStreamCreate() in test10 failed: " << cuRes;
         return -1;
     }
-    cuRes = cudaOps->cuEventCreate(&start, CU_EVENT_DEFAULT);
+    cuRes = cudaOps.cuEventCreate(&start, CU_EVENT_DEFAULT);
     if (cuRes)
     {
         DCGM_LOG_ERROR << "cuEventCreate(start) in test10 failed: " << cuRes;
         return -1;
     }
-    cuRes = cudaOps->cuEventCreate(&stop, CU_EVENT_DEFAULT);
+    cuRes = cudaOps.cuEventCreate(&stop, CU_EVENT_DEFAULT);
     if (cuRes)
     {
-        cudaOps->cuEventDestroy(start);
+        cudaOps.cuEventDestroy(start);
         DCGM_LOG_ERROR << "cuEventCreate(stop) in test10 failed: " << cuRes;
         return -1;
     }
 
-    cuRes = cudaOps->cuEventRecord(start, stream);
+    cuRes = cudaOps.cuEventRecord(start, stream);
     if (cuRes)
     {
-        cudaOps->cuEventDestroy(start);
-        cudaOps->cuEventDestroy(stop);
+        cudaOps.cuEventDestroy(start);
+        cudaOps.cuEventDestroy(stop);
         DCGM_LOG_ERROR << "cuEventRecord() in test10 failed: " << cuRes;
         return -1;
     }
@@ -2251,17 +2262,17 @@ int test10(memtest_device_p gpu,
         paramsWrite[1] = &size;
         paramsWrite[2] = &p1;
 
-        cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncTest10Write,
-                                        gridDim.x,
-                                        gridDim.y,
-                                        gridDim.z,
-                                        blockDim.x,
-                                        blockDim.y,
-                                        blockDim.z,
-                                        0,
-                                        0,
-                                        paramsWrite,
-                                        0);
+        cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncTest10Write,
+                                       gridDim.x,
+                                       gridDim.y,
+                                       gridDim.z,
+                                       blockDim.x,
+                                       blockDim.y,
+                                       blockDim.z,
+                                       0,
+                                       0,
+                                       paramsWrite,
+                                       0);
         if (cuRes != CUDA_SUCCESS)
         {
             auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -2294,17 +2305,17 @@ int test10(memtest_device_p gpu,
             paramsReadWrite[7] = &err_current;
             paramsReadWrite[8] = &err_second_read;
 
-            cuRes = cudaOps->cuLaunchKernel(gpu->cuFuncTest10ReadWrite,
-                                            gridDim.x,
-                                            gridDim.y,
-                                            gridDim.z,
-                                            blockDim.x,
-                                            blockDim.y,
-                                            blockDim.z,
-                                            0,
-                                            0,
-                                            paramsReadWrite,
-                                            0);
+            cuRes = cudaOps.cuLaunchKernel(gpu->cuFuncTest10ReadWrite,
+                                           gridDim.x,
+                                           gridDim.y,
+                                           gridDim.z,
+                                           blockDim.x,
+                                           blockDim.y,
+                                           blockDim.z,
+                                           0,
+                                           0,
+                                           paramsReadWrite,
+                                           0);
             if (cuRes != CUDA_SUCCESS)
             {
                 auto *memtestPlugin = static_cast<MemtestPlugin *>(gpu->nvvsDevice->GetPlugin());
@@ -2323,14 +2334,14 @@ int test10(memtest_device_p gpu,
     }
 
 cleanup:
-    cuRes = cudaOps->cuEventRecord(stop, stream);
+    cuRes = cudaOps.cuEventRecord(stop, stream);
     if (CUDA_SUCCESS != cuRes)
     {
         DCGM_LOG_WARNING << "cuEventRecord() in test10 failed: " << cuRes;
     }
-    cudaOps->cuEventSynchronize(stop);
+    cudaOps.cuEventSynchronize(stop);
     err = error_checking("test10[Memory stress test]", 0, cudaOps);
-    cudaOps->cuEventElapsedTime(&elapsedtime, start, stop);
+    cudaOps.cuEventElapsedTime(&elapsedtime, start, stop);
 
     // Calculate total blocks across all chunks for bandwidth calculation
     unsigned int total_blocks = 0;
@@ -2342,10 +2353,10 @@ cleanup:
     DCGM_LOG_DEBUG << "test10: elapsedtime=" << elapsedtime
                    << ", bandwidth=" << ((2 * NUM_ITERATIONS + 1) * total_blocks / elapsedtime) << "GB/s";
 
-    cudaOps->cuEventDestroy(start);
-    cudaOps->cuEventDestroy(stop);
+    cudaOps.cuEventDestroy(start);
+    cudaOps.cuEventDestroy(stop);
 
-    cudaOps->cuStreamDestroy(stream);
+    cudaOps.cuStreamDestroy(stream);
 
     return err;
 }

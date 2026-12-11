@@ -28,10 +28,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Environment variable holding the exit code the mock should return.
 const ENV_MOCKED_SDC_EXIT_CODE: &str = "DCGM_MOCKED_SDC_EXIT_CODE";
+/// Environment variable holding the path of the canned output the mock should emit.
 const ENV_MOCKED_SDC_RETURN_PATH: &str = "DCGM_MOCKED_SDC_RETURN_PATH";
+/// Environment variable holding the interval, in seconds, between simulated missed heartbeats.
 const ENV_MOCKED_SDC_MISSED_HEARTBEAT_INTERVAL_SEC: &str = "DCGM_MOCKED_SDC_MISSED_HEARTBEAT_INTERVAL_SEC";
+/// Command-line argument selecting stdout output.
 const ARG_STDOUT: &str = "--stdout";
+/// Command-line argument enabling heartbeat messages.
 const ARG_ENABLE_HEARTBEAT: &str = "--enable-heartbeat";
 
 /// The arguments for the mocked SDC binary.

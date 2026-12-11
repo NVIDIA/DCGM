@@ -27,7 +27,7 @@
 #include "TestParameters.h"
 
 #include <CudaOpsAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <NvvsStructs.h>
 #include <PluginInterface.h>
@@ -40,7 +40,7 @@ public:
            DcgmNs::DcgmOpsAnyUniquePtr dcgmOps,
            CudaOpsAnyUniquePtr cudaOps,
            CudaCommonAnyUniquePtr cudaCommon,
-           NvvsCommon *nvvsCommon);
+           NvvsCommon &nvvsCommon);
     ~Memory()
     {}
 
@@ -56,7 +56,7 @@ private:
     CudaOpsAnyUniquePtr m_cudaOps;
     CudaCommonAnyUniquePtr m_cudaCommon;
     //! NVVS common state
-    NvvsCommon *m_nvvsCommon;
+    NvvsCommon &m_nvvsCommon;
     dcgmHandle_t m_handle;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> m_entityInfo;
     std::unique_ptr<TestParameters> m_defaultTestParameters;

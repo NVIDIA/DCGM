@@ -24,6 +24,7 @@ import ast
 import errno
 import glob
 import importlib
+import importlib.util
 import inspect
 import json
 import os
@@ -31,8 +32,11 @@ import re
 import string
 import subprocess
 import sys
+import time
 import traceback
+import test_globals
 import shutil
+import socket
 import xml.etree.ElementTree as ET
 
 from dcgm_structs import DCGM_ST_INIT_ERROR, dcgmExceptionClass
@@ -50,6 +54,8 @@ import dcgmvalue
 import fast_run_utils
 import nvidia_smi_utils
 import pydcgm
+from FieldPolicy import FieldPolicy
+from GroupPolicy import GroupPolicy
 import test_compile
 import version
 
@@ -68,6 +74,50 @@ g_dcgmCurrentSkusEnv = None
 
 DIAG_SMALL_FB_MODE_VAR = '__DCGM_DIAG_SMALL_FB_MODE'
 smallFbModeEnv = {DIAG_SMALL_FB_MODE_VAR: '1'}
+INJECTION_APIS_ENV_VAR = 'DCGM_ENABLE_INJECTION_APIS'
+ENABLE_TEST_FUNCTIONALITY_ENV_VAR = 'DCGM_ENABLE_TEST_FUNCTIONALITY'
+
+
+class EnvironmentVariableCallbacks:
+    """Stores paired callbacks for setting and unsetting environment variables."""
+
+    def __init__(self):
+        self._callbacks = []
+        self._setVariables = set()
+
+    def makeSetFunction(self, name, value):
+        """Create a callback that sets an environment variable if it is undefined."""
+        def setVariable():
+            """Set the configured environment variable if it is undefined."""
+            if name not in os.environ:
+                os.environ[name] = value
+                self._setVariables.add(name)
+
+        return setVariable
+
+    def makeUnsetFunction(self, name):
+        """Create a callback that unsets an environment variable set by this instance."""
+        def unsetVariable():
+            """Unset the configured environment variable if this instance set it."""
+            if name in self._setVariables:
+                os.environ.pop(name, None)
+                self._setVariables.remove(name)
+
+        return unsetVariable
+
+    def register(self, setFunction, unsetFunction):
+        """Register callbacks that set and unset an environment variable."""
+        self._callbacks.append((setFunction, unsetFunction))
+
+    def setAll(self):
+        """Call every registered environment-variable setter."""
+        for setFunction, _ in self._callbacks:
+            setFunction()
+
+    def unsetAll(self):
+        """Call every registered environment-variable unsetter."""
+        for _, unsetFunction in self._callbacks:
+            unsetFunction()
 
 
 # This class has start and reset methods to capture the state of the hostengine
@@ -99,6 +149,11 @@ class HostengineModuleManager(fast_run_utils.StateManager):
 def check_output(*args, **kwargs):
     kwargs['universal_newlines'] = True
     return subprocess.check_output(*args, **kwargs)
+
+
+def get_usec_since_1970():
+    """Return the current Unix timestamp in integer microseconds."""
+    return int(time.time() * 1e6)
 
 
 def set_test_directories(testDirList):
@@ -166,28 +221,211 @@ def is_hostengine_running():
         return False
 
 
+def get_worker_hostengine_pid_basename():
+    """
+    Returns the basename of the pid file used by hostengines started by this
+    parallel test worker, or None if this is not a parallel test worker
+    (DCGM_TEST_WORKER is not set).
+
+    Each worker's hostengines are started with --pid <dir>/<this basename>, which
+    identifies them even though they daemonize and are no longer our children.
+    """
+    workerSlot = os.environ.get('DCGM_TEST_WORKER')
+    if workerSlot is None:
+        return None
+
+    return f'nv-hostengine.{workerSlot}.pid'
+
+
+# Environment variable dcgmi reads for the host engine address to use when it
+# is not given --host.
+DCGMI_DEFAULT_HOST_ENV = 'DCGMI_HOSTENGINE_ADDRESS'
+
+
+def hostengine_address(host='127.0.0.1'):
+    """
+    Returns the address at which to connect to the standalone host engine on
+    host, for tests that connect on their own, rather than using the handle
+    they are given, or start a client that takes a host name.
+
+    In a parallel test worker, the host engine listens on a port of its own, so
+    this is host:port. Otherwise, it is host, which uses the default port.
+    """
+    if is_parallel_worker():
+        address = os.environ.get(DCGMI_DEFAULT_HOST_ENV)
+        if address is not None and not address.startswith('unix://'):
+            port = address.rpartition(':')[2]
+            if port.isdigit():
+                return f'{host}:{port}'
+
+    return host
+
+
+def standalone_hostengine_home_dir():
+    """
+    Returns the home directory of standalone hostengines: DCGM_HOME_DIR if it
+    is set, the parallel test worker's own home directory in a parallel test
+    worker, and the default one otherwise.
+    """
+    return (os.environ.get("DCGM_HOME_DIR")
+            or os.environ.get("DCGM_TEST_WORKER_HOME_DIR")
+            or "/var/log/nvidia-dcgm")
+
+
+def worker_unique_path(path):
+    """
+    Returns path, made unique to this parallel test worker, for files and
+    sockets that would otherwise be shared between workers. Outside a
+    parallel test worker, this is path unchanged. An absolute path is recorded,
+    to be removed when the run is over (see parallel_run.record_worker_path).
+    """
+    workerSlot = os.environ.get('DCGM_TEST_WORKER')
+    if workerSlot is None:
+        return path
+
+    import parallel_run
+    uniquePath = f'{path}.{workerSlot}'
+    parallel_run.record_worker_path(uniquePath)
+    return uniquePath
+
+
+def worker_unique_dir_path(path):
+    """
+    Returns path, moved into a directory unique to this parallel test worker,
+    for files that must keep their name, such as executables found by name
+    on PATH. The directory is created. Outside a parallel test worker, this is
+    path unchanged.
+    """
+    workerSlot = os.environ.get('DCGM_TEST_WORKER')
+    if workerSlot is None:
+        return path
+
+    import parallel_run
+    workerDir = os.path.join(os.path.dirname(
+        path), f'dcgm_test_worker_{workerSlot}')
+    os.makedirs(workerDir, mode=0o777, exist_ok=True)
+    parallel_run.record_worker_path(workerDir)
+    return os.path.join(workerDir, os.path.basename(path))
+
+
+def hostengine_host_entry(entry):
+    """
+    Returns a multi-node diagnostic host list entry, "host" or "host=gpus", with
+    a bare "localhost" host given the port of the standalone host engine (see
+    hostengine_address()). Other entries, which name a host engine we do not
+    start, are returned unchanged.
+    """
+    host, separator, gpus = entry.partition('=')
+    if host == 'localhost':
+        host = hostengine_address(host)
+
+    return host + separator + gpus
+
+
+def is_parallel_worker():
+    """
+    Returns True if this process is a parallel test worker (DCGM_TEST_WORKER is set).
+    """
+    return os.environ.get('DCGM_TEST_WORKER') is not None
+
+
+_HOSTENGINE_PORT_BASE = 5555  # DCGM_HE_PORT_NUMBER
+_HOSTENGINE_PORTS_PER_WORKER = 50
+_nextHostenginePortOffset = 0
+
+
+def _port_is_free(port):
+    """
+    Returns True if nothing is listening on, or otherwise holding, the TCP port.
+    """
+    for family in (socket.AF_INET, socket.AF_INET6):
+        if family == socket.AF_INET6 and not socket.has_ipv6:
+            continue
+
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                # As the hostengine does, so that a port in TIME_WAIT is free.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(('', port))
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                return False
+            # Anything else, such as IPv6 being disabled, says nothing about
+            # the port.
+
+    return True
+
+
+def allocate_hostengine_port():
+    """
+    Returns a TCP port for a hostengine started by this parallel test worker,
+    or None if this is not a parallel test worker, in which case hostengines
+    use the default port.
+
+    Each worker owns a block of ports starting at
+    5555 + slot * test_globals.DCGM_TEST_PORT_STRIDE. Ports are handed out
+    round-robin, skipping any that are in use, so a port is not reused while
+    a hostengine still holds it, any worker's alternate ports, and the default
+    port 5555. Call this only when about to start a hostengine,
+    as a port is only known to be in use once the hostengine is listening.
+    """
+    global _nextHostenginePortOffset
+
+    if not is_parallel_worker():
+        return None
+
+    slot = int(os.environ['DCGM_TEST_WORKER'])
+    blockStart = _HOSTENGINE_PORT_BASE + slot * test_globals.DCGM_TEST_PORT_STRIDE
+
+    for _ in range(_HOSTENGINE_PORTS_PER_WORKER):
+        port = blockStart + _nextHostenginePortOffset
+        _nextHostenginePortOffset = (
+            _nextHostenginePortOffset + 1) % _HOSTENGINE_PORTS_PER_WORKER
+        # Never the default port: NVVS started by an embedded hostengine, which
+        # does not listen, still tries the default port first, and must not
+        # find another worker's hostengine there.
+        if (port != _HOSTENGINE_PORT_BASE
+                and not test_globals.is_any_worker_alt_port(port)
+                and _port_is_free(port)):
+            return port
+
+    raise RuntimeError(
+        f"No free hostengine port in {blockStart}-{blockStart + _HOSTENGINE_PORTS_PER_WORKER - 1}")
+
+
 def check_for_running_hostengine_and_log_details(quiet):
     """
     Helper function to check if there is an existing hostengine running.
     Logs entries (level INFO) from `ps -ef` output which correspond to running hostengine processes.
     If no hostengine process is found, logs "No hostengine process found" (level INFO)
 
-    Returns True if a running host engine was found, and False otherwise.
+    In a parallel test worker, only hostengines started by that worker are
+    considered, so that cleaning up never affects other workers.
+
+    Returns the list of process ids of the running hostengines found.
     """
 
+    workerPidBasename = get_worker_hostengine_pid_basename()
+
     header = "*************** List of nv-hostengine processes ***************"
-    ps_output = check_output(["ps", "-ef"])
+    ps_output = check_output(
+        ["ps", "-efww"] if workerPidBasename is not None else ["ps", "-ef"])
     processes_list = ps_output.split("\n")
     process_ids = []
     for process in processes_list:
         if "nv-hostengine" in process:
+            if workerPidBasename is not None and workerPidBasename not in process:
+                continue
+
             if header is not None:
                 if not quiet:
                     logger.info(header)
                 header = None
             if not quiet:
                 logger.info(process)
-            fields = process.split(' ')
+            # Splitting on whitespace, not ' ', so the pid is found however the
+            # UID column is padded.
+            fields = process.split() if workerPidBasename is not None else process.split(' ')
             if len(fields) > 1 and fields[1]:
                 process_ids.append(fields[1])
 
@@ -588,7 +826,11 @@ def run_only_if_lshw_exists():
     return decorator
 
 
-NVML_INJECTION_FOLDER = "/run/nvml-injection"
+# The folder the injected NVML library reads its event files from. Parallel
+# test workers are each given their own (see nvml-injection's
+# DCGM_NVML_INJECTION_FOLDER).
+NVML_INJECTION_FOLDER = os.environ.get(
+    "DCGM_NVML_INJECTION_FOLDER") or "/run/nvml-injection"
 
 
 def run_with_nvml_injection_folder():
@@ -605,7 +847,11 @@ def run_with_nvml_injection_folder():
         def wrapper(*args, **kwds):
             created = False
             if not os.path.exists(NVML_INJECTION_FOLDER):
-                os.makedirs(NVML_INJECTION_FOLDER, exist_ok=True)
+                try:
+                    os.makedirs(NVML_INJECTION_FOLDER, exist_ok=True)
+                except PermissionError:
+                    skip_test(
+                        f"Unable to create {NVML_INJECTION_FOLDER} as the current user.")
                 created = True
             try:
                 fn(*args, **kwds)
@@ -794,6 +1040,103 @@ def helper_check_for_duplicate_test_names(test_content):
             seenTestNames[testName] = True
 
 
+# Missing dependency -> names of the test modules that could not be imported
+# because of it. Filled by import_test_module().
+_import_failures = {}
+# ImportError message (the module exists but, e.g., lacks a name) -> names of
+# the test modules that hit it.
+_other_import_errors = {}
+_failed_modules = set()
+
+
+def _find_missing_top_level_imports(name):
+    '''
+    Returns the names of the modules that the top level "import" and "from ...
+    import" statements of the module called "name" need but that can not be
+    found. Python stops at the first failing import in a module; this finds the
+    rest. Imports inside functions, try, and if blocks are skipped as they can
+    be optional.
+    '''
+    try:
+        spec = importlib.util.find_spec(name)
+        with open(spec.origin, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except (ImportError, AttributeError, OSError, SyntaxError, ValueError, TypeError):
+        return []
+
+    wanted = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            wanted.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            wanted.append(node.module)
+
+    missing = []
+    for module_name in wanted:
+        try:
+            if importlib.util.find_spec(module_name) is None:
+                missing.append(module_name)
+        except ModuleNotFoundError as e:
+            missing.append(e.name or module_name)
+        except (ImportError, ValueError):
+            pass
+    return missing
+
+
+def import_test_module(name):
+    '''
+    Imports the test module called "name". If the module has an import that can
+    not be satisfied, records which one and returns None so the caller can keep
+    going and find the rest. Callers must call exit_on_import_failures() once
+    they have tried all their modules.
+    '''
+    if name in _failed_modules:
+        return None
+
+    try:
+        return import_module(name)
+    except ImportError as e:
+        _failed_modules.add(name)
+        missing = set(_find_missing_top_level_imports(name))
+        if isinstance(e, ModuleNotFoundError) and e.name:
+            missing.add(e.name)
+        elif not missing:
+            _other_import_errors.setdefault(str(e), set()).add(name)
+        for dependency in missing:
+            _import_failures.setdefault(dependency, set()).add(name)
+        return None
+
+
+def exit_on_import_failures():
+    '''
+    If any test module failed to import, reports every missing dependency and
+    every other import error along with the test modules that hit it on stderr
+    and exits the framework with a failure status instead of continuing with a
+    partial set of tests.
+    '''
+    if not _import_failures and not _other_import_errors:
+        return
+
+    lines = []
+    if _import_failures:
+        lines.append(
+            "Unable to import some test modules. Missing dependencies:")
+        for dependency in sorted(_import_failures):
+            lines.append(f"  {dependency}")
+            lines.extend(f"    {module}" for module in sorted(
+                _import_failures[dependency]))
+    if _other_import_errors:
+        lines.append("Unable to import some test modules. Import errors:")
+        for error in sorted(_other_import_errors):
+            lines.append(f"  {error}")
+            lines.extend(f"    {module}" for module in sorted(
+                _other_import_errors[error]))
+    if _import_failures:
+        lines.append("Install the missing dependencies and re-run the tests.")
+    print("\n".join(lines), file=sys.stderr)
+    sys.exit(1)
+
+
 def get_test_content(run_compiled_flag=False):
     '''
     Searches for all modules with name "test*" and all functions with name "test*" in each module.
@@ -805,7 +1148,12 @@ def get_test_content(run_compiled_flag=False):
     test_file_name = ""
     skip_file_name = ""
     if run_compiled_flag:
-        test_file_name = test_compile.run_compilation()
+        if option_parser.options.worker_shared_dir is not None:
+            # The parent process compiled the tests once. Compiling here would
+            # rewrite the file other workers are importing.
+            test_file_name = test_compile.get_file_name()
+        else:
+            test_file_name = test_compile.run_compilation()
         # In this case we run the test_compiled_all.py test file created in
         # tests.
         local_test_directories = ["tests"]
@@ -836,10 +1184,8 @@ def get_test_content(run_compiled_flag=False):
 
     test_module_names.sort()
 
-    # see help(__import__) for info on __import__ fromlist parameter
-    test_modules = [__import__(name,
-                               fromlist=("non-empty list has a side effect of import loading the module.submodule instead of module"))
-                    for name in test_module_names]
+    test_modules = [import_test_module(name) for name in test_module_names]
+    exit_on_import_failures()
 
     def test_functions_in_module(module):
         attributes = dir(module)
@@ -1091,10 +1437,14 @@ class SubTest(object):
             supress_errors=True,
             disconnect_is_failure=True,
             count=True,
-            dvssc_log=False):
+            dvssc_log=False,
+            propagate_system_exit=False):
         """
         Set quiet to True if you want the test to be removed from the logs if it succeeded.
         Useful when test is minor and you don't want to clobber the output with minor tests.
+
+        Set propagate_system_exit to True to let SystemExit leave this SubTest. By default
+        it is recorded as a failure, so a test calling sys.exit() doesn't end the run.
 
         """
         self.name = name
@@ -1110,6 +1460,7 @@ class SubTest(object):
         self.disconnect_is_failure = disconnect_is_failure
         self.count = count
         self.dvssc_log = dvssc_log
+        self.propagate_system_exit = propagate_system_exit
 
     def __enter__(self):
         self.parent = SubTest._stack[-1]
@@ -1186,12 +1537,15 @@ class SubTest(object):
              initialDiag.DcgmInitialDiagError)):
             return False
 
+        if self.propagate_system_exit and isinstance(exception, SystemExit):
+            return False
+
         if self.result == SubTest.FAILED and option_parser.options.break_at_failure:
             try:
                 # import debugging
                 # debugging.break_after_exception()
                 import pdb
-                breakpoint()
+                pdb.set_trace()
             except ImportError:
                 logger.warning(
                     "Unable to find Python Debugging Module - \"-b\" option is unavailable")
@@ -1481,25 +1835,44 @@ class RunEmbeddedHostEngine(fast_run_utils.StateManager):
         self.opmode = opmode
         self.handle = None
         self.startTcpServer = startTcpServer
+        self.environmentVariableCallbacks = EnvironmentVariableCallbacks()
+        self.environmentVariableCallbacks.register(
+            self.environmentVariableCallbacks.makeSetFunction(
+                INJECTION_APIS_ENV_VAR, '1'),
+            self.environmentVariableCallbacks.makeUnsetFunction(INJECTION_APIS_ENV_VAR))
+        self.environmentVariableCallbacks.register(
+            self.environmentVariableCallbacks.makeSetFunction(
+                ENABLE_TEST_FUNCTIONALITY_ENV_VAR, '1'),
+            self.environmentVariableCallbacks.makeUnsetFunction(ENABLE_TEST_FUNCTIONALITY_ENV_VAR))
 
         if option_parser.options.use_running_hostengine:
             skip_test(
                 "Skipping embedded test due to option --use-running-hostengine")
 
     def __enter__(self):
-        dcgm_agent.dcgmInit()  # Will throw an exception on error
-        self.handle = dcgm_agent.dcgmStartEmbedded(self.opmode)
-        logger.info("embedded host engine started")
-        self.hostEngineStarted = True
-        if self.startTcpServer:
-            dcgm_agent.dcgmServerRun(5555, '127.0.0.1', DcgmConnectionTypeTcp)
-            self.handle = dcgm_agent.dcgmConnect('127.0.0.1:5555')
-            logger.info("Started TCP server")
-        set_connect_mode(DCGM_CONNECT_MODE_EMBEDDED)
-        self.logLevelHandler = HostengineLogLevelHandler(self.handle)
-        logger.LevelUpdateManager.register(self.logLevelHandler)
-        pydcgm.DcgmGroup.clear()
-        return self
+        try:
+            self.environmentVariableCallbacks.setAll()
+            dcgm_agent.dcgmInit()  # Will throw an exception on error
+            self.handle = dcgm_agent.dcgmStartEmbedded(self.opmode)
+            logger.info("embedded host engine started")
+            self.hostEngineStarted = True
+            if self.startTcpServer:
+                dcgm_agent.dcgmServerRun(
+                    5555, '127.0.0.1', DcgmConnectionTypeTcp)
+                self.handle = dcgm_agent.dcgmConnect('127.0.0.1:5555')
+                logger.info("Started TCP server")
+            set_connect_mode(DCGM_CONNECT_MODE_EMBEDDED)
+            self.logLevelHandler = HostengineLogLevelHandler(self.handle)
+            logger.LevelUpdateManager.register(self.logLevelHandler)
+            pydcgm.DcgmGroup.clear()
+            pydcgm.DcgmFieldGroup.clear()
+            GroupPolicy.GetManager().clear()
+            FieldPolicy.GetManager().clear()
+
+            return self
+        except Exception:
+            self.environmentVariableCallbacks.unsetAll()
+            raise
 
     def __exit__(self, exception_type, exception, trace):
         if self.hostEngineStarted:
@@ -1512,19 +1885,28 @@ class RunEmbeddedHostEngine(fast_run_utils.StateManager):
                 logger.info("embedded host engine was already stopped")
             pydcgm.DcgmGroup.clear()
             pydcgm.DcgmFieldGroup.clear()
+            GroupPolicy.GetManager().clear()
+            FieldPolicy.GetManager().clear()
             self.hostEngineStarted = False
         else:
             logger.info(
                 "Skipping dcgmEngineShutdown. Host engine was not running")
+        self.environmentVariableCallbacks.unsetAll()
         set_connect_mode(DCGM_CONNECT_MODE_UNKNOWN)
 
     def Handle(self):
         return self.handle
 
+    def start(self, kwargs, itemKwargs):
+        GroupPolicy.GetManager().start(kwargs, itemKwargs)
+        FieldPolicy.GetManager().start(kwargs, itemKwargs)
+
     def reset(self, kwargs, itemKwargs):
         self.handle = kwargs["handle"]
         pydcgm.DcgmGroup.reset()
         pydcgm.DcgmFieldGroup.reset()
+        GroupPolicy.GetManager().reset(kwargs, itemKwargs)
+        FieldPolicy.GetManager().reset(kwargs, itemKwargs)
         dcgm_agent_internal.dcgmEmptyCache(self.handle)
         logger.LevelUpdateManager.deregister(self.logLevelHandler)
         self.logLevelHandler = HostengineLogLevelHandler(self.handle)
@@ -1580,7 +1962,8 @@ class RunStandaloneHostEngine:
         self.timeout = timeout
         self.heArgs = heArgs
         self.profile_dir = profile_dir
-        self.heEnv = heEnv
+        self.heEnv = dict(heEnv) if heEnv is not None else {}
+        self.heEnv.setdefault(INJECTION_APIS_ENV_VAR, '1')
         self.nvhost_engine = None
 
         """
@@ -1646,6 +2029,16 @@ class RunStandaloneHostEngine:
     def HostEngine(self):
         return self.nvhost_engine
 
+    def Port(self):
+        """
+        Returns the TCP port the started hostengine listens on when it is not
+        the default one, and None otherwise.
+        """
+        if self.nvhost_engine is None:
+            return None
+
+        return self.nvhost_engine.port
+
 
 class RunClientInitShutdown(fast_run_utils.StateManager):
     """
@@ -1679,8 +2072,19 @@ class RunClientInitShutdown(fast_run_utils.StateManager):
         else:
             connectParams.persistAfterDisconnect = 0
 
-        if self.port is not None and not self.addressIsUnixSocket:
-            ipAddress = self.ipAddress + f":{self.port}"
+        port = self.port
+
+        # A hostengine started on a port of its own choosing, such as by a
+        # parallel test worker, tells us where to find it, unless we were
+        # given a complete address.
+        if (port is None and not self.addressIsUnixSocket
+                and self.hostengineApp is not None
+                and hasattr(self.hostengineApp, 'Port')
+                and not re.search(r':\d+$', self.ipAddress)):
+            port = self.hostengineApp.Port()
+
+        if port is not None and not self.addressIsUnixSocket:
+            ipAddress = self.ipAddress + f":{port}"
         else:
             ipAddress = self.ipAddress
 
@@ -1722,12 +2126,30 @@ class RunClientInitShutdown(fast_run_utils.StateManager):
     def __exit__(self, exception_type, exception, trace):
         if self.clientAPIStarted:
             logger.LevelUpdateManager.deregister(self.logLevelHandler)
+
+            try:
+                FieldPolicy.GetManager().reset(
+                    {'handle': self.dcgm_handle}, {})
+            except dcgmExceptionClass(dcgm_structs.DCGM_ST_CONNECTION_NOT_VALID):
+                logger.info("Client connection no longer valid")
+            except dcgmExceptionClass(dcgm_structs.DCGM_ST_GPUS_DETACHED):
+                # This can happen in bind/unbind tests. Since they should not also
+                # create field policies, this should not matter. However, don't
+                # try to combine bind/unbind and field policy tests in the same
+                # tests or the same decorator sequence.
+                logger.info(
+                    "GPUs are detached so can't have policies deleted.")
+
             try:
                 dcgm_agent.dcgmShutdown()
             except dcgmExceptionClass(dcgm_structs.DCGM_ST_INIT_ERROR):
                 logger.info("Client API is already shut down")
+
             pydcgm.DcgmGroup.clear()
             pydcgm.DcgmFieldGroup.clear()
+            GroupPolicy.GetManager().clear()
+            FieldPolicy.GetManager().clear()
+
             self.clientAPIStarted = False
 
     def start(self, kwargs, itemKwargs):
@@ -1739,17 +2161,27 @@ class RunClientInitShutdown(fast_run_utils.StateManager):
             recover the last handle we set in the last reset method call.
             """
             kwargs['handle'] = handle
+            FieldPolicy.GetManager().start(kwargs, itemKwargs)
 
     def reset(self, kwargs, itemKwargs):
-        if self.hostengineApp.reconnect(self.dcgm_handle, kwargs):
-            # Hostengine was stopped and restarted.
+        restarted = self.hostengineApp.reconnect(self.dcgm_handle, kwargs)
+
+        if restarted:
+            # Hostengine was stopped and restarted. The old handle is dead,
+            # so local caches can only be cleared here. Field policies persist
+            # across the restart, so they still need to be deleted, but that
+            # has to wait until self.connect() below gives us a live handle.
+            logger.debug("hostengine stopped and restarted.")
             pydcgm.DcgmGroup.clear()
             pydcgm.DcgmFieldGroup.clear()
         else:
             # Hostengine was still running.
+            logger.debug("hostengine still running.")
             try:
                 pydcgm.DcgmGroup.reset()
                 pydcgm.DcgmFieldGroup.reset()
+                GroupPolicy.GetManager().reset(kwargs, itemKwargs)
+                FieldPolicy.GetManager().reset(kwargs, itemKwargs)
                 dcgm_agent_internal.dcgmEmptyCache(self.dcgm_handle)
                 dcgm_agent.dcgmDisconnect(self.dcgm_handle)
             except dcgmExceptionClass(dcgm_structs.DCGM_ST_CONNECTION_NOT_VALID):
@@ -1763,6 +2195,13 @@ class RunClientInitShutdown(fast_run_utils.StateManager):
 
         if 'handle' in kwargs:
             kwargs['handle'] = self.dcgm_handle  # Set new handle.
+
+        if restarted:
+            # Group policies aren't persisted across a restart (their group
+            # IDs don't survive it), so the local cache is enough. Field
+            # policies do persist, so they need deleting via the new handle.
+            GroupPolicy.GetManager().clear()
+            FieldPolicy.GetManager().reset(kwargs, itemKwargs)
 
     def Handle(self):
         return self.dcgm_handle
@@ -1782,21 +2221,39 @@ def run_with_standalone_host_engine(
     """
     Run this test with the standalone host engine.  This will start the host engine process before the test
     and stop the host engine process after the test
+
+    The port the host engine listens on, and the client connects to, is the
+    port argument. An outer decorator can instead supply it in the "port"
+    keyword argument, as get_hostengine_port_and_heArgs() does; it is consumed
+    here and not passed to the test. In a parallel test worker, a host engine
+    given neither a port nor a domain socket is given a port of its own.
     """
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwds):
-            local_heArgs = heArgs
+            # Copy, as the list is extended below and by NvHostEngineApp.
+            local_heArgs = list(heArgs) if heArgs is not None else None
             if 'heArgs' in kwds:
-                if heArgs is None:
-                    local_heArgs = kwds['heArgs']
+                kwdsHeArgs = kwds['heArgs']
+                if not isinstance(kwdsHeArgs, list):
+                    kwdsHeArgs = [kwdsHeArgs]
+
+                if local_heArgs is None:
+                    local_heArgs = list(kwdsHeArgs)
                 else:
-                    if isinstance(kwds['heArgs'], list):
-                        for item in kwds['heArgs']:
-                            local_heArgs.append(item)
-                    else:
-                        local_heArgs.append(kwds['heArgs'])
+                    local_heArgs.extend(kwdsHeArgs)
                 del kwds['heArgs']
+
+            local_port = port
+            if 'port' in kwds:
+                if local_port is None:
+                    local_port = kwds['port']
+                del kwds['port']
+
+            if local_port is not None and not (
+                    local_heArgs and ('--port' in local_heArgs or '-p' in local_heArgs)):
+                local_heArgs = (local_heArgs or []) + \
+                    ['--port', str(local_port)]
             local_heEnv = heEnv() if callable(heEnv) else heEnv
             if local_heEnv:
                 none_keys = [k for k, v in local_heEnv.items() if v is None]
@@ -1821,7 +2278,7 @@ def run_with_standalone_host_engine(
 
                     with RunClientInitShutdown(hostengineApp,
                                                ipAddr,
-                                               port,
+                                               local_port,
                                                addressIsUnixSocket=isUnixSocket
                                                ) as connection:
                         kwds['handle'] = connection.Handle()
@@ -1833,7 +2290,9 @@ def run_with_standalone_host_engine(
 
                         try:
                             fn(*args, **kwds)
-                        except dcgmExceptionClass(dcgm_structs.DCGM_ST_CONNECTION_NOT_VALID):
+                        except dcgmExceptionClass(dcgm_structs.DCGM_ST_CONNECTION_NOT_VALID) as ex:
+                            logger.warning(
+                                "Restarting the host engine after its connection became invalid: %s" % ex)
                             # Wow: hostengine is likely running but become non-responsive, likely
                             # because a test forced a timeout. So, we restart
                             # it, and reconnect.
@@ -1948,7 +2407,7 @@ def run_with_current_system_injection_nvml(skuFileName):
     return decorator
 
 
-def run_with_injection_nvml_using_specific_sku(skuFileName: str):
+def run_with_injection_nvml_using_specific_sku(skuFileName: str, track=False):
     """
     Have DCGM load injection NVML instead of normal NVML
     """
@@ -1964,12 +2423,235 @@ def run_with_injection_nvml_using_specific_sku(skuFileName: str):
             os.environ[NVML_YAML_FILE] = skuFilePath
             fast_run_utils.Managers.Add(
                 "injectionNvml", runInjectionNvmlState, {})
+            if track:
+                kwds['SKU'] = skuFilePath
             try:
                 fn(*args, **kwds)
             finally:
+                if track:
+                    del kwds['SKU']
                 fast_run_utils.Managers.Del("injectionNvml")
                 del os.environ[NVML_YAML_FILE]
                 del os.environ[INJECTION_MODE_VAR]
+            return
+        return wrapper
+    return decorator
+
+
+# State reset for run_with_config_reset
+#
+# DcgmConfigManager caches target config (dcgmConfigSet /
+# dcgmConfigSetWorkloadPowerProfile) per GPU ID for the life of the host
+# engine process; it is not reset by creating or deleting a dcgmGroup. Under
+# --fast-run, tests sharing an amortized decorator stack share one host
+# engine process, so target config left behind by one test would otherwise
+# still be visible to the next.
+
+
+class RunConfigManagerState(fast_run_utils.StateManager):
+    def reset(self, kwargs, itemKwargs):
+        if 'handle' in kwargs:
+            status = pydcgm.DcgmStatus()
+            dcgm_agent.dcgmConfigReset(
+                kwargs['handle'], dcgm_structs.DCGM_GROUP_ALL_GPUS, status.handle)
+
+
+runConfigManagerState = RunConfigManagerState()
+
+
+def run_with_config_reset():
+    """
+    Reset the host engine's DcgmConfigManager target config after each test,
+    so tests that assert on the initial (blank) target config still pass
+    when amortized with other tests under --fast-run.
+    """
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwds):
+            fast_run_utils.Managers.Add(
+                "configManager", runConfigManagerState, {})
+            try:
+                fn(*args, **kwds)
+            finally:
+                fast_run_utils.Managers.Del("configManager")
+            return
+        return wrapper
+    return decorator
+
+
+class RunValueIterator(fast_run_utils.StateManager):
+    # Hands each test under an amortized decorator sequence a different
+    # number. The key, starting value and increment come from itemKwargs, so
+    # one instance serves every run_with_iterator() in use.
+    def __init__(self):
+        # The keyword dictionary this iterator last advanced, per key. A
+        # failing test is reset twice, once by run_subtest after re-running it
+        # with logging on and once by with_amortized_decorators, and both
+        # calls are given the same dictionary. Remembering it keeps the second
+        # call from advancing the value a second time. Holding the reference
+        # also keeps that dictionary alive, so a later one cannot be mistaken
+        # for it by reusing its identity.
+        self._advanced = {}
+
+    def start(self, kwargs, itemKwargs):
+        name = itemKwargs['name']
+        kwargs[name] = itemKwargs['start']
+        self._advanced.pop(name, None)
+
+    def reset(self, kwargs, itemKwargs):
+        name = itemKwargs['name']
+        if self._advanced.get(name) is kwargs:
+            return
+
+        self._advanced[name] = kwargs
+        kwargs[name] = kwargs.get(
+            name, itemKwargs['start']) + itemKwargs['increment']
+
+
+runValueIterator = RunValueIterator()
+
+
+def run_with_iterator(name, start=0, increment=1):
+    """
+    Pass the test a numeric keyword argument that takes a new value for each
+    test amortized with it under --fast-run: start for the first, start +
+    increment for the second, and so on. Without --fast-run every test gets
+    start, as each one runs under its own decorator sequence.
+
+    Use this where tests sharing a hostengine would otherwise collide over a
+    number, such as tests that each need a GPU or an id of their own.
+    """
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwds):
+            kwds[name] = start
+            # Keyed by name so iterators over different keywords do not share
+            # a registration.
+            fast_run_utils.Managers.Add(
+                f"iterator:{name}", runValueIterator,
+                {'name': name, 'start': start, 'increment': increment})
+            try:
+                fn(*args, **kwds)
+            finally:
+                fast_run_utils.Managers.Del(f"iterator:{name}")
+            return
+        return wrapper
+    return decorator
+
+
+class RunHealthXidHistoryState(fast_run_utils.StateManager):
+    def reset(self, kwargs, itemKwargs):
+        if 'handle' not in kwargs:
+            return
+
+        gpuIds = get_live_gpu_ids(kwargs['handle'])
+        if gpuIds:
+            try:
+                dcgm_agent_internal.dcgmHealthClearXidHistory(
+                    kwargs['handle'], gpuIds)
+            except dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_NO_PERMISSION):
+                logger.error(
+                    f"The hostengine refused to clear the XID history. It must be started with {ENABLE_TEST_FUNCTIONALITY_ENV_VAR}=1 "
+                    "in its environment, as it is when the test framework starts it, which it was not if it is running already "
+                    "(--use-running-hostengine).")
+                raise
+
+
+runHealthXidHistoryState = RunHealthXidHistoryState()
+
+
+def run_with_xid_history_cleared():
+    """
+    Clear DcgmHealthWatch's recorded XID history after each test, so a
+    devastating or subsystem XID left behind by one test doesn't cause a
+    later test's health check to FAIL when amortized with it under
+    --fast-run.
+
+    The hostengine must have DCGM_ENABLE_TEST_FUNCTIONALITY in its environment,
+    or it refuses to clear the history. Hostengines the framework starts do. One
+    that is already running (--use-running-hostengine) must be started with it.
+    """
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwds):
+            fast_run_utils.Managers.Add(
+                "healthXidHistory", runHealthXidHistoryState, {})
+            try:
+                fn(*args, **kwds)
+            finally:
+                fast_run_utils.Managers.Del("healthXidHistory")
+            return
+        return wrapper
+    return decorator
+
+
+class RunNvLinkState(fast_run_utils.StateManager):
+    """
+    Restores the NvLink link states of the GPUs and NvSwitches to what they
+    were before the first test of an amortized group, after each test.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.initialStates = {}
+
+    @staticmethod
+    def _linkStates(handle):
+        """
+        Returns {(entityGroupId, entityId): [link state of each link]} for
+        every GPU and NvSwitch.
+        """
+        status = dcgm_agent.dcgmGetNvLinkLinkStatus(handle)
+        states = {(dcgm_fields.DCGM_FE_GPU, status.gpus[i].entityId):
+                  list(status.gpus[i].linkState)
+                  for i in range(status.numGpus)}
+        states.update({(dcgm_fields.DCGM_FE_SWITCH, status.nvSwitches[i].entityId):
+                       list(status.nvSwitches[i].linkState)
+                       for i in range(status.numNvSwitches)})
+        return states
+
+    def start(self, kwargs, itemKwargs):
+        if 'handle' not in kwargs:
+            return
+
+        self.initialStates = self._linkStates(kwargs['handle'])
+
+    def reset(self, kwargs, itemKwargs):
+        if 'handle' not in kwargs:
+            return
+
+        handle = kwargs['handle']
+        currentStates = self._linkStates(handle)
+        for entity, initialStates in self.initialStates.items():
+            if entity not in currentStates:
+                continue
+
+            entityGroupId, entityId = entity
+            for linkId, (initial, current) in enumerate(
+                    zip(initialStates, currentStates[entity])):
+                if current != initial:
+                    dcgm_agent_internal.dcgmSetEntityNvLinkLinkState(
+                        handle, entityGroupId, entityId, linkId, initial)
+
+
+runNvLinkState = RunNvLinkState()
+
+
+def run_with_nvlink_state_restored():
+    """
+    Restore the NvLink link states of the GPUs and NvSwitches after each test
+    to what they were before the first test, so a link a test leaves Down doesn't make the
+    health check of a later test fail, or have it skip as already unhealthy,
+    when amortized with it under --fast-run.
+    """
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwds):
+            fast_run_utils.Managers.Add("nvLinkState", runNvLinkState, {})
+            try:
+                fn(*args, **kwds)
+            finally:
+                fast_run_utils.Managers.Del("nvLinkState")
             return
         return wrapper
     return decorator
@@ -2072,24 +2754,6 @@ def run_with_diag_small_fb_mode():
     return decorator
 
 
-def create_injection_nvml_gpus(dcgmHandle, count):
-    index = 0
-    created_indices = []
-    while len(created_indices) < count and index < dcgm_structs.DCGM_MAX_NUM_DEVICES:
-        try:
-            ret = dcgm_agent_internal.dcgmCreateNvmlInjectionGpu(
-                dcgmHandle, index)
-            # We'll use the if statement, but really it throws an exception if
-            # it fails
-            if ret == dcgm_structs.DCGM_ST_OK:
-                created_indices.append(index)
-                index = index + 1
-        except Exception as e:
-            index = index + 1
-
-    return created_indices
-
-
 def get_live_gpu_ids(handle):
     """
     Get the gpu ids of live GPUs on the system. This works in embedded or remote mode
@@ -2132,6 +2796,137 @@ def run_only_with_live_gpus():
     return decorator
 
 
+# State reset for NVML-injected GPU bind/unbind (attach/detach) status.
+#
+# Tests such as those in tests/test_bind_unbind_gpus.py simulate a GPU going
+# missing by writing an "unbind" NVML system event, which drives the GPU's
+# DCGM status to Detached. Under --fast-run the same hostengine and injected
+# GPU set are reused across tests in an amortized decorator sequence, so a
+# GPU left Detached by one test (because it forgot to rebind it, or failed
+# before doing so) would otherwise still be Detached when the next test
+# starts, breaking operations like AddGpu() that reject Detached GPUs.
+
+
+def _write_nvml_sys_event(eventType, uuids):
+    '''
+    Write an NVML system event file for the injected NVML library to pick up.
+
+    This file is the only channel by which the injection layer learns about
+    bind / unbind events: InjectedNvml::nvmlSystemEventSetWaitImpl polls for
+    it and turns its contents into NVML system events.
+    '''
+    path = os.path.join(NVML_INJECTION_FOLDER, "sys-event.yaml")
+    with open(path, "w") as f:
+        f.write(f"{eventType}:\n")
+        for uuid in uuids:
+            f.write(f"  - {uuid}\n")
+
+
+def write_nvml_bind_event(uuids):
+    '''
+    Ask the injected NVML library to report the given GPUs as bound.
+    '''
+    _write_nvml_sys_event("bind", uuids)
+
+
+def write_nvml_unbind_event(uuids):
+    '''
+    Ask the injected NVML library to report the given GPUs as unbound.
+    '''
+    _write_nvml_sys_event("unbind", uuids)
+
+
+class RunGpuBindState(fast_run_utils.StateManager):
+    def __init__(self):
+        self._uuids = {}
+
+    def start(self, kwargs, itemKwargs):
+        if 'handle' not in kwargs or 'gpuIds' not in kwargs:
+            return
+
+        handle = kwargs['handle']
+        dcgmSystem = pydcgm.DcgmHandle(handle=handle).GetSystem()
+
+        for gpuId in kwargs['gpuIds']:
+            status = dcgmSystem.discovery.GetGpuStatus(gpuId)
+            if status == dcgm_structs_internal.DcgmEntityStatusOk:
+                self._uuids[gpuId] = dcgmSystem.discovery.GetGpuAttributes(
+                    gpuId).identifiers.uuid
+                logger.debug(
+                    f"RunGpuBindState start {gpuId} {self._uuids[gpuId]}")
+
+    def reset(self, kwargs, itemKwargs):
+        if 'handle' not in kwargs or 'gpuIds' not in kwargs:
+            return
+
+        handle = kwargs['handle']
+        dcgmSystem = pydcgm.DcgmHandle(handle=handle).GetSystem()
+        toRebind = []
+
+        for gpuId in kwargs['gpuIds']:
+            status = dcgmSystem.discovery.GetGpuStatus(gpuId)
+            if status == dcgm_structs_internal.DcgmEntityStatusOk:
+                self._uuids[gpuId] = dcgmSystem.discovery.GetGpuAttributes(
+                    gpuId).identifiers.uuid
+                logger.debug(
+                    f"RunGpuBindState reset OK {gpuId} {self._uuids[gpuId]}")
+            elif status == dcgm_structs_internal.DcgmEntityStatusDetached:
+                if gpuId in self._uuids:
+                    logger.debug(f"RunGpuBindState reset OK {gpuId} toReBind")
+                    toRebind.append(gpuId)
+                else:
+                    logger.warning(
+                        f"GPU {gpuId} is Detached but has no cached UUID to "
+                        f"restore it with. It was likely already Detached "
+                        f"when the first test ran under this hostengine.")
+
+        if not toRebind:
+            return
+
+        logger.info(
+            f"Restoring Detached GPUs left over from a previous test: {toRebind}")
+        startTs = int(time.time() * 1000000)
+        write_nvml_bind_event([self._uuids[gpuId] for gpuId in toRebind])
+
+        # The NVML system event thread polls for the bind event about once a
+        # second, and the host engine then has to run a full detach / attach
+        # cycle, so allow several seconds here.
+        retryTimes = 64
+        for gpuId in toRebind:
+            for _ in range(retryTimes):
+                if dcgmSystem.discovery.GetGpuStatus(
+                        gpuId) == dcgm_structs_internal.DcgmEntityStatusOk:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(
+                    f"Failed to restore GPU {gpuId} to Ok status between tests")
+
+        # The status becomes Ok before the modules (e.g. policy) have processed
+        # their AttachGpus message, so wait for the reinitialization-completed
+        # event or the next test may see the GPU as lost.
+        fieldId = dcgm_fields.DCGM_FI_SYSTEM_GPU_BIND_EVENT
+        dcgm_agent_internal.dcgmWatchFieldValue(handle, 0, fieldId, 1000000,
+                                                600.0, 0)
+        for _ in range(retryTimes):
+            values = dcgm_agent_internal.dcgmGetMultipleValuesForField(
+                handle, 0, fieldId, 100, startTs, 0,
+                dcgm_structs.DCGM_ORDER_ASCENDING)
+            if any(
+                    fv.value.i64 == dcgm_structs.
+                    DCGM_BU_EVENT_STATE_SYSTEM_REINITIALIZATION_COMPLETED
+                    for fv in values):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(
+                "Timed out waiting for GPU reinitialization to complete "
+                "between tests")
+
+
+runGpuBindState = RunGpuBindState()
+
+
 def run_with_nvml_injected_gpus():
     """
     Only run this test if NVML injected gpus are present on the system
@@ -2153,7 +2948,12 @@ def run_with_nvml_injected_gpus():
                     "Test requires injected GPUs. None were found, skipping test.")
             else:
                 kwds['gpuIds'] = gpuIds
-                fn(*args, **kwds)
+                fast_run_utils.Managers.Add(
+                    "gpuBindState", runGpuBindState, {})
+                try:
+                    fn(*args, **kwds)
+                finally:
+                    fast_run_utils.Managers.Del("gpuBindState")
             return
         return wrapper
     return decorator
@@ -2700,7 +3500,7 @@ def watch_all_fields(handle,
     mig_enabled = is_mig_mode_enabled()
 
     for gpuId in gpuIds:
-        for fieldId in range(1, dcgm_fields.DCGM_FI_MAX_FIELDS):
+        for fieldId in range(1, dcgm_fields.DCGM_FI_SYSTEM_FIELD_MAX_IDS):
             # Accounting cannot be enabled for MIG mode: CUDANVML-153
             if mig_enabled and fieldId == dcgm_fields.DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS:
                 continue
@@ -3186,6 +3986,17 @@ def get_device_names(gpu_ids, handle=None):
     for gpuId in gpu_ids:
         attributes = dcgm_system.discovery.GetGpuAttributes(gpuId)
         yield (str(attributes.identifiers.deviceName).lower(), gpuId)
+
+
+def get_gpu_pci_bus_ids(handle, gpu_ids):
+    system = pydcgm.DcgmHandle(handle=handle).GetSystem()
+    pci_bus_ids = [
+        system.discovery.GetGpuAttributes(gpu_id).identifiers.pciBusId
+        for gpu_id in gpu_ids
+    ]
+    assert all(pci_bus_ids), (
+        "Expected PCI bus IDs for injected GPUs, got %s" % pci_bus_ids)
+    return pci_bus_ids
 
 
 def skip_denylisted_gpus(denylist=None):
@@ -3781,10 +4592,22 @@ def _run_with_timeout(command, args, timeout=10.0):
         app.validate()  # silently pass
 
 
+def service_account_name():
+    """
+    Returns the name of the service account tests run the host engine as. It
+    is created and removed by with_service_account(), so a parallel test worker
+    gets an account of its own rather than sharing one with the other workers.
+    """
+    return worker_unique_path('dcgm-tests-service-account')
+
+
 def with_service_account(serviceAccountName, timeout=10.0):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
+            if not utils.is_root():
+                skip_test("Run as root user to create a service account.")
+
             try:
                 _run_with_timeout(
                     'groupadd', [
@@ -4023,6 +4846,42 @@ def run_only_with_gpus_present():
     return decorator
 
 
+def get_hostengine_port_and_heArgs():
+    '''
+    Returns a decorator for functions. The decorator sets the port keyword
+    argument to a port for a host engine to listen on, and adds it to the
+    heArgs keyword argument, for run_with_standalone_host_engine to consume.
+    The port is one allocated to this parallel test worker, or the default
+    port outside a parallel test worker. If heArgs already has a --port, that
+    port is used, and is not added again.
+    '''
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            heArgs = kwargs.get("heArgs", [])
+            if not isinstance(heArgs, list):
+                heArgs = [heArgs]
+
+            # A port the caller already put in heArgs is the one the host
+            # engine listens on, so the port keyword argument must be it too.
+            if '--port' in heArgs:
+                portIndex = heArgs.index('--port') + 1
+                if portIndex >= len(heArgs):
+                    raise ValueError("heArgs has --port without a port")
+                kwargs["port"] = int(heArgs[portIndex])
+                kwargs["heArgs"] = heArgs
+            else:
+                port = allocate_hostengine_port()
+                if port is None:
+                    port = _HOSTENGINE_PORT_BASE
+
+                kwargs["port"] = port
+                kwargs["heArgs"] = heArgs + ['--port', str(port)]
+            fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
 def get_domainSocketFilename_and_heArgs():
     '''
     Returns a decorator for functions. The decorator sets the
@@ -4077,9 +4936,15 @@ def with_amortized_decorators(
         do_unwrap,
         *args,
         **kwargs):
+    # Not at the top of the file, as parallel_run imports this one (through
+    # test_compile).
+    import parallel_run
+
     fast_run_utils.Managers.Start(kwargs)
 
-    for function in functions:
+    # Another parallel test worker may run some of the tests of the group.
+    tests = parallel_run.claim_tests(functions)
+    for function in tests:
         file = function[0]
         separator_index = file.index('/')
         prefix = file[: separator_index]
@@ -4096,10 +4961,31 @@ def with_amortized_decorators(
         if do_unwrap:
             called_function = unwrap(called_function)
 
-        kwargs = run_subtest(called_function, test_data_obj, *args, **kwargs)
+        try:
+            kwargs = run_subtest(
+                called_function, test_data_obj, *args, **kwargs)
 
-        if do_unwrap:
-            fast_run_utils.Managers.Reset(kwargs)
+            if do_unwrap:
+                fast_run_utils.Managers.Reset(kwargs)
+        except Exception as ex:
+            # The failure is in restoring the state the tests share, as the
+            # tests themselves do not raise. Without this the exception ends
+            # the group and its remaining tests silently never run.
+            unreached = list(tests)
+            if unreached:
+                logger.error(
+                    "Could not restore the shared state after test %s, so the remaining tests of its group cannot run: %s" %
+                    (function_name, ex))
+            else:
+                # No test is left to fail, and the cleanup is not a test, so
+                # it is a warning, which the summary counts.
+                logger.warning(
+                    "Could not restore the shared state after test %s, the last of its group: %s" %
+                    (function_name, ex))
+            for unreachedFunction in unreached:
+                _report_amortized_failure(
+                    test_data_obj, unreachedFunction, ex)
+            return
 
 # with_amortized_exception_decorators
 #
@@ -4124,37 +5010,58 @@ def with_amortized_exception_decorators(
         do_unwrap,
         *args,
         **kwargs):
+    import parallel_run
+
     fast_run_utils.Managers.Clear()
 
-    for function in functions:
-        file = function[0]
-        separator_index = file.index('/')
-        module_name = file[separator_index + 1:].replace('/', '.')
-        function_name = function[1]
+    # Only the tests this worker runs, or would have run, get the exception.
+    for function in parallel_run.claim_tests(functions, replay=True):
+        _report_amortized_failure(test_data_obj, function, ex)
 
-        with SubTest("%s" % function_name, dvssc_log=True) as subTest:
-            test_data_obj.addModuleName(module_name)
-            test_data_obj.addName(function_name)
-            test_data_obj.addStartTime()
 
-            if ex is None:
-                test_data_obj.addTestStatus('PASSED')
-                test_data_obj.addMessage(str(ex))
-            elif type(ex).__name__ == "AssertionError":
-                test_data_obj.addTestStatus('FAILED')
-                test_data_obj.addMessage(str(ex))
-            elif type(ex).__name__ == "TestSkipped":
-                test_data_obj.addTestStatus('SKIPPED')
-                test_data_obj.addMessage(str(ex))
-            else:
-                test_data_obj.addTestStatus('FAILED')
-                test_data_obj.addMessage(str(ex))
+# _report_amortized_failure
+#
+#    Records ex as the result of a test of an amortized group that did not run,
+# and logs it as the test's failure.
+#
+# Arguments:
+#    test_data_obj: TestData object to track results.
+#    function:      the (file, function name) entry of the test.
+#    ex:            exception.
+#
 
-            test_data_obj.addEndTime()
-            test_data_obj.saveMapToJson()
 
-            if ex is not None:
-                raise ex
+def _report_amortized_failure(test_data_obj, function, ex):
+    file = function[0]
+    separator_index = file.index('/')
+    module_name = file[separator_index + 1:].replace('/', '.')
+    function_name = function[1]
+
+    with SubTest("%s" % function_name, dvssc_log=True) as subTest:
+        test_data_obj.addModuleName(module_name)
+        test_data_obj.addName(function_name)
+        test_data_obj.addStartTime()
+
+        if ex is None:
+            test_data_obj.addTestStatus('PASSED')
+            test_data_obj.addMessage(str(ex))
+        elif type(ex).__name__ == "AssertionError":
+            test_data_obj.addTestStatus('FAILED')
+            test_data_obj.addMessage(str(ex))
+        elif type(ex).__name__ == "TestSkipped":
+            test_data_obj.addTestStatus('SKIPPED')
+            test_data_obj.addMessage(str(ex))
+        else:
+            test_data_obj.addTestStatus('FAILED')
+            test_data_obj.addMessage(str(ex))
+
+        test_data_obj.addEndTime()
+        test_data_obj.saveMapToJson()
+
+        if ex is not None:
+            # The enclosing SubTest records this as the test's result and
+            # suppresses it, so the caller goes on to report the other tests.
+            raise ex
 
 
 def run_only_with_nvsdm_live():
@@ -4243,7 +5150,7 @@ def get_mock_nvidia_smi_path():
     """
     Returns the path to the nvidia-smi command.
     """
-    mock_path = "/tmp/nvidia-smi"
+    mock_path = worker_unique_dir_path("/tmp/nvidia-smi")
     return mock_path
 
 
@@ -4251,7 +5158,7 @@ def get_mock_mnubergemm_path():
     """
     Returns the path to the mock mnubergemm command.
     """
-    mock_path = "/tmp/mock_mnubergemm"
+    mock_path = worker_unique_dir_path("/tmp/mock_mnubergemm")
     return mock_path
 
 
@@ -4259,7 +5166,7 @@ def get_mock_nvloom_path():
     """
     Returns the path to the mock nvloom_cli command.
     """
-    mock_path = "/tmp/mock_nvloom_cli"
+    mock_path = worker_unique_dir_path("/tmp/mock_nvloom_cli")
     return mock_path
 
 
@@ -4267,7 +5174,7 @@ def get_mock_mnnvbandwidth_path():
     """
     Returns the path to the mock mnnvbandwidth command.
     """
-    mock_path = "/tmp/mock_mnnvbandwidth"
+    mock_path = worker_unique_dir_path("/tmp/mock_mnnvbandwidth")
     return mock_path
 
 
@@ -4275,7 +5182,7 @@ def get_mnubergemm_log_file_path():
     """
     Returns the path to the mnubergemm log file.
     """
-    log_dir = os.environ.get("DCGM_HOME_DIR", "/var/log/nvidia-dcgm")
+    log_dir = standalone_hostengine_home_dir()
     log_file = os.path.join(log_dir, "dcgm_mndiag_mnubergemm_stdout.txt")
     return log_file
 
@@ -4284,7 +5191,7 @@ def get_stderr_output_file_path():
     """
     Returns the path to the stderr output file.
     """
-    log_dir = os.environ.get("DCGM_HOME_DIR", "/var/log/nvidia-dcgm")
+    log_dir = standalone_hostengine_home_dir()
     log_file = os.path.join(log_dir, "dcgm_mndiag_mnubergemm_stderr.txt")
     return log_file
 

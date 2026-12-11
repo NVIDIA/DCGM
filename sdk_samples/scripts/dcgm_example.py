@@ -169,7 +169,7 @@ def should_ignore_error(diagException):
     return False
 
 
-def main(manualOpMode=False, embeddedHostengine=True):
+def main(manualOpMode=False, embeddedHostengine=True, hostengineAddress='127.0.0.1'):
 
     if manualOpMode:
         # Initialize the DCGM Engine as manual operation mode. This implies that it's execution is
@@ -198,7 +198,8 @@ def main(manualOpMode=False, embeddedHostengine=True):
         print(("Connecting to a standalone hostengine with %s opmode..." %
               ('manual' if manualOpMode else 'auto')))
 
-        dcgmHandle = pydcgm.DcgmHandle(ipAddress='127.0.0.1', opMode=opMode)
+        dcgmHandle = pydcgm.DcgmHandle(
+            ipAddress=hostengineAddress, opMode=opMode)
     print("")
 
     # Get a handle to the system level object for DCGM
@@ -427,8 +428,15 @@ if __name__ == "__main__":
         'same process. Standalone means that a separate hostengine process ' +
         'is already running that will be connected to. ')
 
+    parser.add_argument(
+        '-a',
+        '--address',
+        default='127.0.0.1',
+        help='Address of the standalone hostengine to connect to, as host or host:port. ' +
+        'Defaults to 127.0.0.1.')
+
     args = parser.parse_args()
     manualOpMode = args.opmode == 'manual'
     embeddedHostengine = args.type == 'embedded'
 
-    main(manualOpMode, embeddedHostengine)
+    main(manualOpMode, embeddedHostengine, args.address)

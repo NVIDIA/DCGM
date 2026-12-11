@@ -39,7 +39,7 @@ dcgmReturn_t dcgmi_create_entity_group(dcgmHandle_t dcgmHandle,
                                        dcgmGroupType_t groupType,
                                        dcgmGpuGrp_t *groupId,
                                        std::vector<dcgmGroupEntityPair_t> &entityList,
-                                       DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                       DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t dcgmReturn;
     static int numGroupsCreated = 0;
@@ -49,7 +49,7 @@ dcgmReturn_t dcgmi_create_entity_group(dcgmHandle_t dcgmHandle,
 
     snprintf(groupName, sizeof(groupName) - 1, "dcgmi_%u_%d", myPid, ++numGroupsCreated);
 
-    dcgmReturn = dcgmOps->dcgmGroupCreate(dcgmHandle, groupType, groupName, groupId);
+    dcgmReturn = dcgmOps.dcgmGroupCreate(dcgmHandle, groupType, groupName, groupId);
     if (dcgmReturn != DCGM_ST_OK)
     {
         SHOW_AND_LOG_ERROR << "Got error while creating a GPU group: " << dcgmReturn << " " << errorString(dcgmReturn);
@@ -59,7 +59,7 @@ dcgmReturn_t dcgmi_create_entity_group(dcgmHandle_t dcgmHandle,
     for (i = 0; i < entityList.size(); i++)
     {
         dcgmReturn
-            = dcgmOps->dcgmGroupAddEntity(dcgmHandle, *groupId, entityList[i].entityGroupId, entityList[i].entityId);
+            = dcgmOps.dcgmGroupAddEntity(dcgmHandle, *groupId, entityList[i].entityGroupId, entityList[i].entityId);
         if (dcgmReturn != DCGM_ST_OK)
         {
             SHOW_AND_LOG_ERROR << "Error: Got error " << dcgmReturn << " " << errorString(dcgmReturn) << " while "
@@ -137,7 +137,7 @@ dcgmReturn_t dcgmi_parse_field_id_list_string(std::string input, std::vector<uns
 dcgmReturn_t dcgmi_create_field_group(dcgmHandle_t dcgmHandle,
                                       dcgmFieldGrp_t *groupId,
                                       std::vector<unsigned short> const &fieldIds,
-                                      DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                      DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t dcgmReturn;
     static int numGroupsCreated = 0;
@@ -152,7 +152,7 @@ dcgmReturn_t dcgmi_create_field_group(dcgmHandle_t dcgmHandle,
 
     snprintf(groupName, sizeof(groupName) - 1, "dcgmi_%u_%d", myPid, ++numGroupsCreated);
 
-    dcgmReturn = dcgmOps->dcgmFieldGroupCreate(dcgmHandle, fieldIds.size(), fieldIds.data(), groupName, groupId);
+    dcgmReturn = dcgmOps.dcgmFieldGroupCreate(dcgmHandle, fieldIds.size(), fieldIds.data(), groupName, groupId);
     if (dcgmReturn != DCGM_ST_OK)
     {
         SHOW_AND_LOG_ERROR << "Got error while creating a Field Group: " << errorString(dcgmReturn);

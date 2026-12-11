@@ -35,8 +35,21 @@
                           "entity_id": {
                             "type": "integer"
                           },
+                          "pci_bus_ids": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "type": "string"
+                            }
+                          },
                           "status": {
                             "type": "string"
+                          },
+                          "info": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
                           },
                           "warnings": {
                             "type": "array",
@@ -66,10 +79,21 @@
                           }
                         },
                         "required": [
-                          "entity_group",
-                          "entity_group_id",
-                          "entity_id",
                           "status"
+                        ],
+                        "oneOf": [
+                          {
+                            "required": [
+                              "entity_group",
+                              "entity_group_id",
+                              "entity_id"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "pci_bus_ids"
+                            ]
+                          }
                         ]
                       }
                     },
@@ -78,6 +102,12 @@
                       "properties": {
                         "status": {
                           "type": "string"
+                        },
+                        "info": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
                         }
                       },
                       "required": [

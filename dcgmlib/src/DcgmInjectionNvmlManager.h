@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -54,8 +54,6 @@ public:
 
     dcgmReturn_t RestoreGpu(char const *uuid);
 #endif
-
-    dcgmReturn_t CreateDevice(unsigned int index);
 
     dcgmReturn_t InjectFieldValue(nvmlDevice_t nvmlDevice, const dcgmFieldValue_v1 &value, dcgm_field_meta_p fieldMeta);
 

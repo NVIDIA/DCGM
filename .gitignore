@@ -22,3 +22,4 @@ venv/
 .claude/settings.local.json
 .codex/config.toml
 .cursor/sandbox.json
+.devin/config.json

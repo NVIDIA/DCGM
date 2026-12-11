@@ -17,7 +17,7 @@
 #define NVVSDEVICELIST_H
 
 #include "Plugin.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <vector>
 
 /*****************************************************************************/
@@ -50,7 +50,7 @@ public:
 class NvvsDevice : public NvvsDeviceBase
 {
 public:
-    NvvsDevice(Plugin *plugin, DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle);
+    NvvsDevice(Plugin *plugin, DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle);
     ~NvvsDevice();
 
     /*************************************************************************/
@@ -143,7 +143,7 @@ private:
     // int m_cudaIndex;          /* Cuda index of the GPU */
 
     Plugin *m_plugin;                /* Plugin object to log to */
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
     dcgmHandle_t m_handle;           // DCGM connection handle.
     // struct cudaDeviceProp m_cudaDeviceProp;
 
@@ -162,7 +162,7 @@ public:
      * plugin: Plugin object to log to. NULL=not inside plugin
      *
      */
-    NvvsDeviceList(Plugin *plugin, DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle);
+    NvvsDeviceList(Plugin *plugin, DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle);
 
     // Avoid auto-generating the copy constructor/copy assignment as we use std::vector<std::unique_ptr<NvvsDeviceBase>>
     NvvsDeviceList(NvvsDeviceList const &)            = delete;
@@ -233,7 +233,7 @@ public:
 
 private:
     Plugin *m_plugin;                /* Plugin object to log to. Can be null */
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
     dcgmHandle_t m_handle;           // DCGM connection handle.
     std::vector<std::unique_ptr<NvvsDeviceBase>> m_devices;
     friend class NvvsDeviceListTest;

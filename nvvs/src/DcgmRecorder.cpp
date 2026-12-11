@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "DcgmLogging.h"
-#include "DcgmOpsAnyPtr.hpp"
+#include "DcgmOpsAnyRef.hpp"
 #include "DcgmRecorder.h"
 #include "DcgmUtilities.h"
 #include "NvvsCommon.h"
@@ -35,14 +35,15 @@
 
 const long long defaultFrequency = 5000000; // update each field every 5 seconds (a million microseconds)
 
-errorType_t standardErrorFields[] = { { DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, TS_STR_SBE_ERROR_THRESHOLD },
-                                      { DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, nullptr },
-                                      { DCGM_FI_DEV_XID_ERROR, nullptr },
-                                      { DCGM_FI_DEV_PCIE_REPLAY_TOTAL, PCIE_STR_MAX_PCIE_REPLAYS },
-                                      { DCGM_FI_DEV_ROW_REMAP_PENDING, nullptr },
-                                      { DCGM_FI_DEV_ROW_REMAP_FAILED, nullptr },
-                                      { DCGM_FI_DEV_SXID_FATAL_ERROR, nullptr },
-                                      { 0, nullptr } };
+errorType_t standardErrorFields[]
+    = { { DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, TS_STR_SBE_ERROR_THRESHOLD, {} },
+        { DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, nullptr, DcgmNs::ErrorThresholds::c_volatileDbe },
+        { DCGM_FI_DEV_XID_ERROR, nullptr, {} },
+        { DCGM_FI_DEV_PCIE_REPLAY_TOTAL, PCIE_STR_MAX_PCIE_REPLAYS, {} },
+        { DCGM_FI_DEV_ROW_REMAP_PENDING, nullptr, DcgmNs::ErrorThresholds::c_pendingRowRemap },
+        { DCGM_FI_DEV_ROW_REMAP_FAILED, nullptr, DcgmNs::ErrorThresholds::c_rowRemapFailure },
+        { DCGM_FI_DEV_SXID_FATAL_ERROR, nullptr, DcgmNs::ErrorThresholds::c_nvSwitchFatalError },
+        { 0, nullptr, {} } };
 
 unsigned short standardInfoFields[] = { DCGM_FI_DEV_GPU_TEMP_CELSIUS,    DCGM_FI_DEV_GPU_UTIL,
                                         DCGM_FI_DEV_BOARD_POWER_WATTS,   DCGM_FI_DEV_SM_CLOCK,
@@ -145,12 +146,59 @@ dcgmReturn_t DcgmRecorderBase::GetFieldSummary(dcgmFieldSummaryRequest_t &)
     return DCGM_ST_NOT_SUPPORTED;
 }
 
+bool DcgmRecorderBase::IsGpuTemperatureAboveMaxOperatingTemperature(unsigned int gpuId, DcgmError &error)
+{
+    dcgmFieldValue_v2 currentTemperature {};
+    dcgmReturn_t const currentTemperatureRet
+        = GetCurrentFieldValue(gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, currentTemperature, DCGM_FV_FLAG_LIVE_DATA);
+    if (currentTemperatureRet != DCGM_ST_OK || currentTemperature.status != DCGM_ST_OK
+        || DCGM_INT64_IS_BLANK(currentTemperature.value.i64))
+    {
+        log_debug("Cannot determine the current operating temperature for GPU {}: query status {}, field status {}",
+                  gpuId,
+                  currentTemperatureRet,
+                  currentTemperature.status);
+        return false;
+    }
+
+    dcgmFieldValue_v2 maxOperatingTemperature {};
+    dcgmReturn_t const maxOperatingTemperatureRet = GetCurrentFieldValue(
+        gpuId, DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, maxOperatingTemperature, DCGM_FV_FLAG_LIVE_DATA);
+    if (maxOperatingTemperatureRet != DCGM_ST_OK || maxOperatingTemperature.status != DCGM_ST_OK
+        || DCGM_INT64_IS_BLANK(maxOperatingTemperature.value.i64))
+    {
+        log_debug("Cannot determine the maximum operating temperature for GPU {}: query status {}, field status {}",
+                  gpuId,
+                  maxOperatingTemperatureRet,
+                  maxOperatingTemperature.status);
+        return false;
+    }
+
+    bool const isAboveMax = currentTemperature.value.i64 > maxOperatingTemperature.value.i64;
+    if (isAboveMax)
+    {
+        char const *temperatureViolationSource = "GPU";
+        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_TEMP_VIOLATION,
+                                  error,
+                                  currentTemperature.value.i64,
+                                  temperatureViolationSource,
+                                  gpuId,
+                                  maxOperatingTemperature.value.i64);
+        log_error("GPU {} temperature {} C exceeds its maximum operating temperature of {} C",
+                  gpuId,
+                  currentTemperature.value.i64,
+                  maxOperatingTemperature.value.i64);
+    }
+
+    return isAboveMax;
+}
+
 std::string DcgmRecorderBase::GetGpuUtilizationNote(unsigned int, timelib64_t)
 {
     return "";
 }
 
-DcgmRecorder::DcgmRecorder(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon)
+DcgmRecorder::DcgmRecorder(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon)
     : m_nvvsCommon(nvvsCommon)
     , m_fieldIds()
     , m_gpuIds()
@@ -170,7 +218,7 @@ DcgmRecorder::DcgmRecorder(DcgmRecorder &&other) noexcept
     , m_gpuIds(other.m_gpuIds)
     , m_fieldGroupId(other.m_fieldGroupId)
     , m_dcgmHandle(std::move(other.m_dcgmHandle))
-    , m_dcgmOps(std::move(other.m_dcgmOps))
+    , m_dcgmOps(other.m_dcgmOps)
     , m_dcgmGroup(std::move(other.m_dcgmGroup))
     , m_dcgmSystem(std::move(other.m_dcgmSystem))
     , m_valuesHolder(other.m_valuesHolder)
@@ -208,9 +256,9 @@ dcgmReturn_t DcgmRecorder::AddWatches(const std::vector<unsigned short> &fieldId
     m_fieldIds = fieldIds;
     m_gpuIds   = gpuIds;
 
-    if (fieldIds.size() == 0 || fieldIds.size() > DCGM_FI_MAX_FIELDS)
+    if (fieldIds.size() == 0 || fieldIds.size() > DCGM_FI_SYSTEM_FIELD_MAX_IDS)
     {
-        log_error("Invalid number of field ids {} is not in range 0-{}", fieldIds.size(), DCGM_FI_MAX_FIELDS);
+        log_error("Invalid number of field ids {} is not in range 0-{}", fieldIds.size(), DCGM_FI_SYSTEM_FIELD_MAX_IDS);
         return DCGM_ST_BADPARAM;
     }
 
@@ -253,7 +301,7 @@ dcgmReturn_t DcgmRecorder::Shutdown()
     if (m_fieldGroupId != 0)
     {
         // coverity[check_return]
-        m_dcgmOps->dcgmFieldGroupDestroy(m_dcgmHandle.GetHandle(), m_fieldGroupId);
+        m_dcgmOps.dcgmFieldGroupDestroy(m_dcgmHandle.GetHandle(), m_fieldGroupId);
         m_fieldGroupId = 0;
     }
 
@@ -472,7 +520,7 @@ dcgmReturn_t DcgmRecorder::GetFieldSummary(dcgmFieldSummaryRequest_t &request)
     std::string errStr;
 
     request.version = dcgmFieldSummaryRequest_version1;
-    ret             = m_dcgmOps->dcgmGetFieldSummary(m_dcgmHandle.GetHandle(), &request);
+    ret             = m_dcgmOps.dcgmGetFieldSummary(m_dcgmHandle.GetHandle(), &request);
 
     if (ret == DCGM_ST_NO_DATA)
     {
@@ -707,7 +755,7 @@ int DcgmRecorder::CheckXIDs(unsigned int gpuId,
     int count = DCGM_MAX_XID_INFO;
     dcgmFieldValue_v1 values[DCGM_MAX_XID_INFO];
 
-    int st = m_dcgmOps->dcgmGetMultipleValuesForField(
+    int st = m_dcgmOps.dcgmGetMultipleValuesForField(
         m_dcgmHandle.GetHandle(), gpuId, DCGM_FI_DEV_XID_ERROR, &count, startTime, 0, DCGM_ORDER_ASCENDING, values);
 
     if (st != DCGM_ST_OK)
@@ -741,7 +789,8 @@ int DcgmRecorder::CheckErrorFields(std::vector<unsigned short> &fieldIds,
                                    unsigned int gpuId,
                                    std::vector<DcgmError> &fatalErrorList,
                                    std::vector<DcgmError> &ignoredErrorList,
-                                   timelib64_t startTime)
+                                   timelib64_t startTime,
+                                   bool reportAsThresholdViolation)
 {
     int st = DR_SUCCESS;
 
@@ -813,14 +862,29 @@ int DcgmRecorder::CheckErrorFields(std::vector<unsigned short> &fieldIds,
                      && DCGM_INT64_IS_BLANK(fsr.response.values[valueIndex].i64) == 0)
             {
                 st = DR_VIOLATION;
-                AddFieldThresholdViolationError(fieldIds[i],
-                                                gpuId,
-                                                fsr.response.values[valueIndex].i64,
-                                                (*failureThresholds)[i].val.i64,
-                                                fm->tag,
-                                                fatalErrorList,
-                                                ignoredErrorList,
-                                                st);
+                if (reportAsThresholdViolation)
+                {
+                    AddFieldThresholdViolationError(fieldIds[i],
+                                                    gpuId,
+                                                    fsr.response.values[valueIndex].i64,
+                                                    (*failureThresholds)[i].val.i64,
+                                                    fm->tag,
+                                                    fatalErrorList,
+                                                    ignoredErrorList,
+                                                    st);
+                }
+                else
+                {
+                    AddFieldViolationError(fieldIds[i],
+                                           gpuId,
+                                           startTime,
+                                           fsr.response.values[valueIndex].i64,
+                                           DCGM_FP64_BLANK,
+                                           fm->tag,
+                                           fatalErrorList,
+                                           ignoredErrorList,
+                                           st);
+                }
             }
         }
         else if (fm->fieldType == DCGM_FT_DOUBLE)
@@ -843,17 +907,32 @@ int DcgmRecorder::CheckErrorFields(std::vector<unsigned short> &fieldIds,
                      && fsr.response.values[valueIndex].fp64 > (*failureThresholds)[i].val.fp64
                      && DCGM_FP64_IS_BLANK(fsr.response.values[valueIndex].fp64) == 0)
             {
-                DcgmError d { gpuId };
-                std::string const entityGroupString = fmt::format("{}", DCGM_FE_GPU);
-                DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_FIELD_THRESHOLD_DBL,
-                                          d,
-                                          fsr.response.values[valueIndex].fp64,
-                                          fm->tag,
-                                          entityGroupString.c_str(),
-                                          gpuId,
-                                          (*failureThresholds)[i].val.fp64);
                 st = DR_VIOLATION;
-                AddOrClearError(d, fatalErrorList, ignoredErrorList, st);
+                if (reportAsThresholdViolation)
+                {
+                    DcgmError d { gpuId };
+                    std::string const entityGroupString = fmt::format("{}", DCGM_FE_GPU);
+                    DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_FIELD_THRESHOLD_DBL,
+                                              d,
+                                              fsr.response.values[valueIndex].fp64,
+                                              fm->tag,
+                                              entityGroupString.c_str(),
+                                              gpuId,
+                                              (*failureThresholds)[i].val.fp64);
+                    AddOrClearError(d, fatalErrorList, ignoredErrorList, st);
+                }
+                else
+                {
+                    AddFieldViolationError(fieldIds[i],
+                                           gpuId,
+                                           startTime,
+                                           DCGM_INT64_BLANK,
+                                           fsr.response.values[valueIndex].fp64,
+                                           fm->tag,
+                                           fatalErrorList,
+                                           ignoredErrorList,
+                                           st);
+                }
             }
         }
         else
@@ -873,9 +952,11 @@ int DcgmRecorder::CheckErrorFields(std::vector<unsigned short> &fieldIds,
                                    long long maxTemp,
                                    std::vector<DcgmError> &fatalErrorList,
                                    std::vector<DcgmError> &ignoredErrorList,
-                                   timelib64_t startTime)
+                                   timelib64_t startTime,
+                                   bool reportAsThresholdViolation)
 {
-    int st = CheckErrorFields(fieldIds, failureThresholds, gpuId, fatalErrorList, ignoredErrorList, startTime);
+    int st = CheckErrorFields(
+        fieldIds, failureThresholds, gpuId, fatalErrorList, ignoredErrorList, startTime, reportAsThresholdViolation);
 
     std::string infoMsg;
     long long highTemp;
@@ -1017,9 +1098,9 @@ int DcgmRecorder::CheckForClocksEvent(unsigned int gpuId,
     uint64_t mask                     = failureMask;
 
     // Update mask to ignore clocks event reasons given by the ignoreMask
-    if (m_nvvsCommon->clocksEventIgnoreMask != DCGM_INT64_BLANK && m_nvvsCommon->clocksEventIgnoreMask > 0)
+    if (m_nvvsCommon.clocksEventIgnoreMask != DCGM_INT64_BLANK && m_nvvsCommon.clocksEventIgnoreMask > 0)
     {
-        mask &= ~m_nvvsCommon->clocksEventIgnoreMask;
+        mask &= ~m_nvvsCommon.clocksEventIgnoreMask;
     }
 
     dcgmFieldValue_v1 dfv;
@@ -1144,7 +1225,7 @@ std::string DcgmRecorder::GetGpuUtilizationNote(unsigned int gpuId, timelib64_t 
 dcgmReturn_t DcgmRecorder::GetDeviceAttributes(unsigned int gpuId, dcgmDeviceAttributes_t &attributes)
 {
     memset(&attributes, 0, sizeof(attributes));
-    attributes.version = dcgmDeviceAttributes_version3;
+    attributes.version = dcgmDeviceAttributes_version4;
     return m_dcgmSystem.GetDeviceAttributes(gpuId, attributes);
 }
 
@@ -1200,8 +1281,15 @@ void DcgmRecorder::CheckNonFatalErrors(timelib64_t startTime,
     }
 
     std::vector<unsigned short> nfFieldIds = { DCGM_FI_DEV_THERMAL_VIOLATION };
+
+    dcgmTimeseriesInfo_t thermalThreshold = {};
+    thermalThreshold.isInt                = true;
+    thermalThreshold.val.i64
+        = static_cast<long long>(ErrorThresholdValue(m_nvvsCommon, DcgmNs::ErrorThresholds::c_thermalViolation));
+    std::vector<dcgmTimeseriesInfo_t> nfThresholds { thermalThreshold };
+
     // error checking and reporting handled in CheckErrorFields()
-    (void)CheckErrorFields(nfFieldIds, nullptr, entity.entityId, fatalErrors, ignoredErrors, startTime);
+    (void)CheckErrorFields(nfFieldIds, &nfThresholds, entity.entityId, fatalErrors, ignoredErrors, startTime, false);
 }
 
 
@@ -1214,43 +1302,46 @@ void DcgmRecorder::CheckCommonErrors(TestParameters &tp,
 {
     std::vector<unsigned short> fieldIds;
     std::vector<dcgmTimeseriesInfo_t> thresholds;
-    std::vector<dcgmTimeseriesInfo_t> *thresholdsPtr = nullptr;
-    bool needThresholds                              = false;
-    dcgmTimeseriesInfo_t tsInfo                      = {};
-    tsInfo.isInt                                     = true;
+    bool reportAsThresholdViolation = false;
+    dcgmTimeseriesInfo_t tsInfo     = {};
+    tsInfo.isInt                    = true;
 
     for (unsigned int i = 0; standardErrorFields[i].fieldId != 0; i++)
     {
         if (standardErrorFields[i].thresholdName == nullptr)
         {
             fieldIds.push_back(standardErrorFields[i].fieldId);
-            tsInfo.val.i64 = 0;
+            tsInfo.val.i64 = standardErrorFields[i].errorThresholdName.empty()
+                                 ? 0
+                                 : static_cast<long long>(
+                                       ErrorThresholdValue(m_nvvsCommon, standardErrorFields[i].errorThresholdName));
             thresholds.push_back(tsInfo);
         }
         else if (tp.HasKey(standardErrorFields[i].thresholdName))
         {
             fieldIds.push_back(standardErrorFields[i].fieldId);
-            needThresholds = true;
-            tsInfo.val.i64 = tp.GetDouble(standardErrorFields[i].thresholdName);
+            reportAsThresholdViolation = true;
+            tsInfo.val.i64             = tp.GetDouble(standardErrorFields[i].thresholdName);
             thresholds.push_back(tsInfo);
         }
     }
 
-    if (needThresholds)
-    {
-        thresholdsPtr = &thresholds;
-    }
-
-    m_dcgmOps->dcgmUpdateAllFields(m_dcgmHandle.GetHandle(), 1);
+    m_dcgmOps.dcgmUpdateAllFields(m_dcgmHandle.GetHandle(), 1);
     for (auto &&entityInfo : entityInfos)
     {
         if (entityInfo.entity.entityGroupId != DCGM_FE_GPU)
         {
             continue;
         }
-        long long maxTemp = DetermineMaxTemp(entityInfo);
-        int ret           = CheckErrorFields(
-            fieldIds, thresholdsPtr, entityInfo.entity.entityId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        long long maxTemp     = DetermineMaxTemp(entityInfo);
+        int ret               = CheckErrorFields(fieldIds,
+                                                 &thresholds,
+                                                 entityInfo.entity.entityId,
+                                                 maxTemp,
+                                                 fatalErrors,
+                                                 ignoredErrors,
+                                                 startTime,
+                                                 reportAsThresholdViolation);
         int retHBMErrorFields = CheckHBMErrorFields(entityInfo, fatalErrors, startTime);
 
         // ret - violation, retHBMErrorFields - violation --> ret = violation

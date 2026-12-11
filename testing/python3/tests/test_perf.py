@@ -489,8 +489,10 @@ def helper_field_has_variable_size(fieldId):
     '''
     if fieldId == dcgm_fields_internal.DCGM_FI_DEV_GPU_UTIL_SAMPLES or \
        fieldId == dcgm_fields_internal.DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES or \
+       fieldId == dcgm_fields_internal.DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO or \
+       fieldId == dcgm_fields_internal.DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO or \
        fieldId == dcgm_fields_internal.DCGM_FI_DEV_GRAPHICS_PIDS or \
-       fieldId == dcgm_fields_internal.DCGM_FI_DEV_COMPUTE_PIDS:
+       fieldId == dcgm_fields_internal.DCGM_FI_DEV_GPU_COMPUTE_PIDS:
         return True
 
     fieldMeta = dcgm_fields.DcgmFieldGetById(fieldId)

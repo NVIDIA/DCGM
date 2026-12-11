@@ -122,14 +122,6 @@ def dcgmInjectEntityFieldValueToNvml(
 
 
 @dcgm_agent.ensure_byte_strings()
-def dcgmCreateNvmlInjectionGpu(dcgmHandle, index):
-    fn = dcgm_structs._dcgmGetFunctionPointer("dcgmCreateNvmlInjectionGpu")
-    ret = fn(dcgmHandle, c_uint(index))
-    _dcgmIntCheckReturn(ret)
-    return ret
-
-
-@dcgm_agent.ensure_byte_strings()
 def dcgmInjectNvmlDevice(
         dcgmHandle,
         gpuId,
@@ -394,3 +386,14 @@ def dcgmMarkModulesReloadable(dcgmHandle, moduleMask):
     _dcgmIntCheckReturn(ret)
 
     return int(info.moduleMask)
+
+
+@dcgm_agent.ensure_byte_strings()
+def dcgmHealthClearXidHistory(dcgm_handle, gpuIds):
+    numGpuIds = len(gpuIds)
+    c_gpuIds = (c_uint32 * numGpuIds)(*gpuIds)
+
+    fn = dcgm_structs._dcgmGetFunctionPointer("dcgmHealthClearXidHistory")
+    ret = fn(dcgm_handle, c_gpuIds, c_uint32(numGpuIds))
+    _dcgmIntCheckReturn(ret)
+    return ret

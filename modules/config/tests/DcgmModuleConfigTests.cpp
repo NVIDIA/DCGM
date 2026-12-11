@@ -87,7 +87,7 @@ TEST_CASE("DcgmModuleConfig::ProcessMessage handles config routing errors")
         {
             SECTION("get config")
             {
-                dcgm_config_msg_get_v1 msg {};
+                dcgm_config_msg_get_t msg {};
                 PopulateConfigHeader(msg.header, DCGM_CONFIG_SR_GET, dcgm_config_msg_get_version - 1);
 
                 CHECK(configModule.ProcessMessage(&msg.header) == DCGM_ST_VER_MISMATCH);
@@ -95,7 +95,7 @@ TEST_CASE("DcgmModuleConfig::ProcessMessage handles config routing errors")
 
             SECTION("set config")
             {
-                dcgm_config_msg_set_v1 msg {};
+                dcgm_config_msg_set_t msg {};
                 PopulateConfigHeader(msg.header, DCGM_CONFIG_SR_SET, dcgm_config_msg_set_version - 1);
 
                 CHECK(configModule.ProcessMessage(&msg.header) == DCGM_ST_VER_MISMATCH);
@@ -124,6 +124,14 @@ TEST_CASE("DcgmModuleConfig::ProcessMessage handles config routing errors")
                 PopulateConfigHeader(msg.header,
                                      DCGM_CONFIG_SR_SET_WORKLOAD_POWER_PROFILE,
                                      dcgm_config_msg_set_workload_power_profile_version - 1);
+
+                CHECK(configModule.ProcessMessage(&msg.header) == DCGM_ST_VER_MISMATCH);
+            }
+
+            SECTION("reset config")
+            {
+                dcgm_config_msg_reset_v1 msg {};
+                PopulateConfigHeader(msg.header, DCGM_CONFIG_SR_RESET, dcgm_config_msg_reset_version - 1);
 
                 CHECK(configModule.ProcessMessage(&msg.header) == DCGM_ST_VER_MISMATCH);
             }

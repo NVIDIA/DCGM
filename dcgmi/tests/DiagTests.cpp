@@ -29,6 +29,7 @@
 #include <UniquePtrUtil.h>
 #include <dcgm_errors.h>
 #include <dcgm_structs.h>
+#include <fmt/format.h>
 #include <json/json.h>
 
 #include <algorithm>
@@ -87,6 +88,22 @@ struct DiagTestFixture
         Json::Reader reader;
         INFO(jsonText);
         REQUIRE(reader.parse(jsonText, root));
+        return root;
+    }
+
+    static Json::Value ParseSingleJsonDocument(std::string const &jsonText)
+    {
+        Json::CharReaderBuilder builder;
+        builder["failIfExtra"] = true;
+
+        Json::Value root;
+        Json::String errors;
+        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        REQUIRE(reader != nullptr);
+        INFO(jsonText);
+        bool const parsed = reader->parse(jsonText.data(), jsonText.data() + jsonText.size(), &root, &errors);
+        INFO(errors);
+        REQUIRE(parsed);
         return root;
     }
 
@@ -216,7 +233,7 @@ struct DiagTestFixture
     }
 
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps { &mockDcgmOps };
+    DcgmNs::DcgmOpsAnyRef dcgmOps { mockDcgmOps };
 };
 
 } // namespace
@@ -271,8 +288,8 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag construction and setters")
 
     SECTION("setDcgmRunDiag copies the full run configuration")
     {
-        dcgmRunDiag_v10 drd {};
-        drd.version = dcgmRunDiag_version10;
+        dcgmRunDiag_v12 drd {};
+        drd.version = dcgmRunDiag_version12;
         drd.flags   = DCGM_RUN_FLAGS_VERBOSE;
         drd.groupId = 42;
         SafeCopyTo(drd.entityIds, "0,1");
@@ -283,7 +300,7 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag construction and setters")
         TestDiag diag(1, "localhost", dcgmOps);
         diag.setDcgmRunDiag(&drd);
 
-        REQUIRE(diag.m_drd.version == dcgmRunDiag_version10);
+        REQUIRE(diag.m_drd.version == dcgmRunDiag_version12);
         REQUIRE(diag.m_drd.flags == DCGM_RUN_FLAGS_VERBOSE);
         REQUIRE(diag.m_drd.groupId == 42);
         REQUIRE(std::string(diag.m_drd.entityIds) == "0,1");
@@ -536,6 +553,82 @@ SCENARIO_METHOD(DiagTestFixture, "Diag::GetFailureResult")
         CHECK(d.GetFailureResult(response) == DCGM_ST_NVVS_ISOLATE_ERROR);
     }
 
+    SECTION("NIC EUD succeeds without DCGM entity results")
+    {
+        auto responseUptr = MakeDiagResponse();
+        auto &response    = *responseUptr;
+        auto const result = GENERATE(DCGM_DIAG_RESULT_PASS, DCGM_DIAG_RESULT_SKIP);
+        CAPTURE(result);
+        auto &test           = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, result);
+        test.auxData.version = dcgmDiagTestAuxData_version;
+        if (result == DCGM_DIAG_RESULT_PASS)
+        {
+            SafeCopyTo(
+                test.auxData.data,
+                R"({"result":"PASS","deviceResultsTruncated":false,"devices":[{"PciBusIds":["0000:98:00.0"],"result":"PASS"}]})");
+        }
+        else
+        {
+            SafeCopyTo(test.auxData.data, R"({"result":"SKIP","deviceResultsTruncated":false,"devices":[]})");
+        }
+
+        CHECK(d.GetFailureResult(response) == DCGM_ST_OK);
+
+        SECTION("Reported failures still take precedence")
+        {
+            auto const errorCode = GENERATE(DCGM_FR_VOLATILE_SBE_DETECTED, DCGM_FR_VOLATILE_DBE_DETECTED);
+            CAPTURE(errorCode);
+            AddError(response, test, 0, { DCGM_FE_NONE, 0 }, "NIC EUD failed", errorCode);
+            CHECK(d.GetFailureResult(response)
+                  == (errorCode == DCGM_FR_VOLATILE_DBE_DETECTED ? DCGM_ST_NVVS_ISOLATE_ERROR : DCGM_ST_NVVS_ERROR));
+        }
+
+        SECTION("Auxiliary data for other tests does not replace entity results")
+        {
+            SafeCopyTo(test.name, SW_PLUGIN_NAME);
+            CHECK(d.GetFailureResult(response) == DCGM_ST_NO_DATA);
+        }
+
+        SECTION("Tests that did not run still have no data")
+        {
+            test.result = DCGM_DIAG_RESULT_NOT_RUN;
+            CHECK(d.GetFailureResult(response) == DCGM_ST_NO_DATA);
+        }
+    }
+
+    SECTION("NIC EUD without a valid auxiliary outcome still has no data")
+    {
+        auto responseUptr    = MakeDiagResponse();
+        auto &response       = *responseUptr;
+        auto &test           = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_PASS);
+        test.auxData.version = dcgmDiagTestAuxData_version;
+        auto const auxData   = GENERATE("",
+                                        "{",
+                                        "[]",
+                                        "{}",
+                                        R"({"result":0})",
+                                        R"({"result":"UNKNOWN"})",
+                                        R"({"result":"FAIL"})",
+                                        R"({"result":"SKIP"})");
+        CAPTURE(auxData);
+        SafeCopyTo(test.auxData.data, auxData);
+
+        CHECK(d.GetFailureResult(response) == DCGM_ST_NO_DATA);
+    }
+
+    SECTION("NIC EUD auxiliary data requires a supported version and null termination")
+    {
+        auto responseUptr = MakeDiagResponse();
+        auto &response    = *responseUptr;
+        auto &test        = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_PASS);
+        SafeCopyTo(test.auxData.data, R"({"result":"PASS"})");
+        CHECK(d.GetFailureResult(response) == DCGM_ST_NO_DATA);
+
+        test.auxData.version = dcgmDiagTestAuxData_version;
+        std::fill(std::begin(test.auxData.data), std::end(test.auxData.data), ' ');
+        CHECK(d.GetFailureResult(response) == DCGM_ST_NO_DATA);
+    }
+
     SECTION("Diag::Sanitize")
     {
         CHECK(Sanitize("") == "");
@@ -719,6 +812,182 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag::HelperJsonBuildOutput")
         d.HelperJsonBuildOutput(output, *responseUptr);
 
         REQUIRE(!output.isMember(NVVS_METADATA));
+    }
+
+    SECTION("NIC EUD data uses standard metadata and result fields")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        AddCategory(response, 0, PLUGIN_CATEGORY_HW);
+        dcgmDiagTestRun_v2 &test = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_FAIL);
+        test.auxData.version     = dcgmDiagTestAuxData_version;
+        SafeCopyTo(
+            test.auxData.data,
+            R"({"result":"FAIL","deviceResultsTruncated":false,"version":"nic-test","eudPackageVersion":"nic-package","devices":[{"PciBusIds":["0000:98:00.0","0000:98:00.1"],"result":"FAIL","errors":[{"code":95,"message":"NIC test failed"}],"info":["NIC detail"]}]})");
+        AddEntityResult(response, test, 0, { DCGM_FE_CONNECTX, 42 }, DCGM_DIAG_RESULT_PASS);
+
+        TestDiag diag(1, "localhost", dcgmOps);
+        Json::Value output;
+        diag.HelperJsonBuildOutput(output, response);
+
+        Json::Value const &testEntry = output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS][0];
+        REQUIRE(testEntry[NVVS_TEST_NAME].asString() == NIC_EUD_PLUGIN_NAME);
+        CHECK_FALSE(testEntry.isMember(NVVS_AUX_DATA));
+        REQUIRE(testEntry[NVVS_RESULTS].size() == 2);
+        CHECK(testEntry[NVVS_RESULTS][0][NVVS_ENTITY_GRP_ID].asUInt() == DCGM_FE_CONNECTX);
+        CHECK(testEntry[NVVS_RESULTS][0][NVVS_ENTITY_ID].asUInt() == 42);
+        CHECK(testEntry[NVVS_RESULTS][0][NVVS_STATUS].asString() == "Pass");
+        Json::Value const &nicOnlyResult = testEntry[NVVS_RESULTS][1];
+        CHECK_FALSE(nicOnlyResult.isMember(NVVS_ENTITY_GRP_ID));
+        CHECK_FALSE(nicOnlyResult.isMember(NVVS_ENTITY_ID));
+        CHECK(nicOnlyResult[NVVS_PCI_BUS_IDS][0].asString() == "0000:98:00.0");
+        CHECK(nicOnlyResult[NVVS_PCI_BUS_IDS][1].asString() == "0000:98:00.1");
+        CHECK(nicOnlyResult[NVVS_STATUS].asString() == "Fail");
+        REQUIRE(nicOnlyResult[NVVS_WARNINGS].size() == 1);
+        CHECK(nicOnlyResult[NVVS_WARNINGS][0][NVVS_WARNING].asString() == "NIC test failed");
+        CHECK(nicOnlyResult[NVVS_WARNINGS][0][NVVS_ERROR_ID].asUInt() == DCGM_FR_EUD_TEST_FAILED);
+        CHECK(nicOnlyResult[NVVS_WARNINGS][0][NVVS_ERROR_CATEGORY].asUInt() == DCGM_FR_EC_SOFTWARE_EUD);
+        CHECK(nicOnlyResult[NVVS_WARNINGS][0][NVVS_ERROR_SEVERITY].asUInt() == DCGM_ERROR_ISOLATE);
+        REQUIRE(nicOnlyResult[NVVS_INFO].size() == 1);
+        CHECK(nicOnlyResult[NVVS_INFO][0].asString() == "NIC detail");
+        CHECK(output[NVVS_METADATA]["NIC EUD Test Version"].asString() == "nic-test");
+        CHECK(output[NVVS_METADATA]["NIC EUD Package Version"].asString() == "nic-package");
+    }
+
+    SECTION("Address-less NIC EUD data is preserved in the test summary")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        AddCategory(response, 0, PLUGIN_CATEGORY_HW);
+        dcgmDiagTestRun_v2 &test = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_FAIL);
+        test.auxData.version     = dcgmDiagTestAuxData_version;
+        SafeCopyTo(
+            test.auxData.data,
+            R"({"result":"FAIL","deviceResultsTruncated":false,"devices":[{"device_type":"nic","PciBusIds":[],"result":"FAIL","errors":[{"code":95,"message":"Anonymous NIC failed"}],"info":["Anonymous NIC detail"]}]})");
+
+        TestDiag diag(1, "localhost", dcgmOps);
+        Json::Value output;
+        diag.HelperJsonBuildOutput(output, response);
+
+        Json::Value const &testEntry = output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS][0];
+        CHECK_FALSE(testEntry.isMember(NVVS_AUX_DATA));
+        REQUIRE(testEntry[NVVS_RESULTS].isArray());
+        CHECK(testEntry[NVVS_RESULTS].empty());
+
+        Json::Value const &testSummary = testEntry[NVVS_TEST_SUMMARY];
+        CHECK(testSummary[NVVS_STATUS].asString() == "Fail");
+        REQUIRE(testSummary[NVVS_WARNINGS].size() == 1);
+        CHECK(testSummary[NVVS_WARNINGS][0][NVVS_WARNING].asString() == "Unknown NIC: Anonymous NIC failed");
+        CHECK(testSummary[NVVS_WARNINGS][0][NVVS_ERROR_ID].asUInt() == DCGM_FR_EUD_TEST_FAILED);
+        CHECK(testSummary[NVVS_WARNINGS][0][NVVS_ERROR_CATEGORY].asUInt() == DCGM_FR_EC_SOFTWARE_EUD);
+        CHECK(testSummary[NVVS_WARNINGS][0][NVVS_ERROR_SEVERITY].asUInt() == DCGM_ERROR_ISOLATE);
+        REQUIRE(testSummary[NVVS_INFO].size() == 2);
+        CHECK(testSummary[NVVS_INFO][0].asString() == "Unknown NIC: Fail");
+        CHECK(testSummary[NVVS_INFO][1].asString() == "Unknown NIC: Anonymous NIC detail");
+    }
+
+    SECTION("NIC EUD JSON output preserves the device type")
+    {
+        auto const [deviceType, displayType]
+            = GENERATE(table<std::string, std::string>({ { "nic", "NIC" },
+                                                         { "NiC", "NIC" },
+                                                         { "NIC", "NIC" },
+                                                         { "dpu", "DPU" },
+                                                         { "DpU", "DPU" },
+                                                         { "DPU", "DPU" },
+                                                         { "customDevice", "customDevice" },
+                                                         { "other type", "other type" },
+                                                         { "", "Unknown device" },
+                                                         { "  ", "Unknown device" },
+                                                         { "unknown", "Unknown device" } }));
+        CAPTURE(deviceType);
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        AddCategory(response, 0, PLUGIN_CATEGORY_HW);
+        dcgmDiagTestRun_v2 &test = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_FAIL);
+        test.auxData.version     = dcgmDiagTestAuxData_version;
+        std::string const aux    = fmt::format(
+            R"({{"result":"FAIL","deviceResultsTruncated":false,"devices":[{{"device_type":"{0}","PciBusIds":["0000:98:00.0"],"result":"PASS"}},{{"device_type":"{0}","PciBusIds":[],"result":"FAIL","errors":[{{"code":95,"message":"Device failed"}}],"info":["Device detail"]}}]}})",
+            deviceType);
+        SafeCopyTo(test.auxData.data, aux.c_str());
+
+        TestDiag diag(1, "localhost", dcgmOps);
+        Json::Value output;
+        diag.HelperJsonBuildOutput(output, response);
+
+        Json::Value const &testEntry = output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS][0];
+        REQUIRE(testEntry[NVVS_RESULTS].size() == 1);
+        std::string const expectedType
+            = deviceType.find_first_not_of(' ') == std::string::npos ? "unknown" : deviceType;
+        std::string const anonymousName
+            = displayType == "Unknown device" ? displayType : fmt::format("Unknown {}", displayType);
+        CHECK(testEntry[NVVS_RESULTS][0]["device_type"].asString() == expectedType);
+        Json::Value const &summary = testEntry[NVVS_TEST_SUMMARY];
+        CHECK(summary[NVVS_INFO][0].asString() == fmt::format("{}: Fail", anonymousName));
+        CHECK(summary[NVVS_INFO][1].asString() == fmt::format("{}: Device detail", anonymousName));
+        CHECK(summary[NVVS_WARNINGS][0][NVVS_WARNING].asString() == fmt::format("{}: Device failed", anonymousName));
+    }
+
+    SECTION("NIC EUD truncation is reported in the standard test summary")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        AddCategory(response, 0, PLUGIN_CATEGORY_HW);
+        dcgmDiagTestRun_v2 &test = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_PASS);
+        test.auxData.version     = dcgmDiagTestAuxData_version;
+        SafeCopyTo(test.auxData.data, R"({"result":"PASS","deviceResultsTruncated":true})");
+
+        TestDiag diag(1, "localhost", dcgmOps);
+        Json::Value output;
+        diag.HelperJsonBuildOutput(output, response);
+
+        Json::Value const &testEntry = output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS][0];
+        CHECK_FALSE(testEntry.isMember(NVVS_AUX_DATA));
+        REQUIRE(testEntry[NVVS_TEST_SUMMARY][NVVS_INFO].size() == 1);
+        CHECK(testEntry[NVVS_TEST_SUMMARY][NVVS_INFO][0].asString()
+              == "NIC EUD device results were truncated to fit the diagnostic response.");
+    }
+
+    SECTION("NIC EUD truncation is not reported when the test itself was not run")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        AddCategory(response, 0, PLUGIN_CATEGORY_HW);
+        dcgmDiagTestRun_v2 &test = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_NOT_RUN);
+        test.auxData.version     = dcgmDiagTestAuxData_version;
+        SafeCopyTo(test.auxData.data, R"({"result":"PASS","deviceResultsTruncated":true})");
+
+        TestDiag diag(1, "localhost", dcgmOps);
+        Json::Value output;
+        diag.HelperJsonBuildOutput(output, response);
+
+        Json::Value const &testEntry = output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS][0];
+        CHECK_FALSE(testEntry.isMember(NVVS_AUX_DATA));
+        CHECK_FALSE(testEntry.isMember(NVVS_TEST_SUMMARY));
+    }
+
+    SECTION("Aux data is not emitted for NIC EUD or other tests")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        AddCategory(response, 0, PLUGIN_CATEGORY_HW);
+
+        dcgmDiagTestRun_v2 &nicEud = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_PASS);
+        nicEud.auxData.version     = dcgmDiagTestAuxData_version;
+        SafeCopyTo(nicEud.auxData.data, R"({"result":"PASS","deviceResultsTruncated":false})");
+
+        dcgmDiagTestRun_v2 &memory = AddTest(response, 1, "memory", 0, DCGM_DIAG_RESULT_PASS);
+        memory.auxData.version     = dcgmDiagTestAuxData_version;
+        SafeCopyTo(memory.auxData.data, R"({"result":"PASS"})");
+
+        TestDiag diag(1, "localhost", dcgmOps);
+        Json::Value output;
+        diag.HelperJsonBuildOutput(output, response);
+
+        Json::Value const &tests = output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS];
+        REQUIRE(tests.size() == 2);
+        CHECK_FALSE(tests[0].isMember(NVVS_AUX_DATA));
+        CHECK_FALSE(tests[1].isMember(NVVS_AUX_DATA));
     }
 
     SECTION("Package versions are emitted independently of test versions")
@@ -1147,8 +1416,8 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag::HelperBuildFailureMessage")
 {
     TestDiag diag(1, "localhost", dcgmOps);
 
-    dcgmRunDiag_v10 drd {};
-    drd.version = dcgmRunDiag_version10;
+    dcgmRunDiag_v12 drd {};
+    drd.version = dcgmRunDiag_version12;
     drd.groupId = DCGM_GROUP_NULL;
     SafeCopyTo(drd.entityIds, "*,cpu:*");
     diag.setDcgmRunDiag(&drd);
@@ -1383,6 +1652,101 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag result display helpers")
         REQUIRE_FALSE(output.contains("gpu1 info should be hidden"));
     }
 
+    SECTION("HelperDisplayEntityResults hides NIC EUD device info when not verbose")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        dcgmDiagTestRun_v2 &test       = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_PASS);
+        test.auxData.version           = dcgmDiagTestAuxData_version;
+        SafeCopyTo(
+            test.auxData.data,
+            R"({"result":"PASS","deviceResultsTruncated":false,"devices":[{"device_type":"nic","PciBusIds":["0000:98:00.0"],"result":"PASS","info":["NIC detail should be hidden"]}]})");
+
+        CommandOutputController view;
+        CoutCapture redirect;
+        diag.HelperDisplayEntityResults(view, response, test, false);
+
+        std::string const output = redirect.GetOutput();
+        REQUIRE(output.contains("NIC [0000:98:00.0]: Pass"));
+        REQUIRE_FALSE(output.contains("NIC detail should be hidden"));
+    }
+
+    SECTION("HelperDisplayEntityResults emits NIC EUD device info when verbose")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        dcgmDiagTestRun_v2 &test       = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_PASS);
+        test.auxData.version           = dcgmDiagTestAuxData_version;
+        SafeCopyTo(
+            test.auxData.data,
+            R"({"result":"PASS","deviceResultsTruncated":false,"devices":[{"device_type":"nic","PciBusIds":["0000:98:00.0"],"result":"PASS","info":["NIC detail"]}]})");
+
+        CommandOutputController view;
+        CoutCapture redirect;
+        diag.HelperDisplayEntityResults(view, response, test, true);
+
+        std::string const output = redirect.GetOutput();
+        REQUIRE(output.contains("NIC [0000:98:00.0]: Pass"));
+        REQUIRE(output.contains("Info"));
+        REQUIRE(output.contains("NIC [0000:98:00.0]: NIC detail"));
+    }
+
+    SECTION("HelperDisplayEntityResults treats a missing NIC EUD device type as unknown")
+    {
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        dcgmDiagTestRun_v2 &test       = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_PASS);
+        test.auxData.version           = dcgmDiagTestAuxData_version;
+        SafeCopyTo(
+            test.auxData.data,
+            R"({"result":"PASS","deviceResultsTruncated":false,"devices":[{"PciBusIds":["0000:98:00.0"],"result":"PASS"}]})");
+
+        CommandOutputController view;
+        CoutCapture redirect;
+        diag.HelperDisplayEntityResults(view, response, test, false);
+
+        REQUIRE(redirect.GetOutput().contains("Unknown device [0000:98:00.0]: Pass"));
+    }
+
+    SECTION("HelperDisplayEntityResults uses the NIC EUD device type")
+    {
+        auto const [deviceType, displayType]
+            = GENERATE(table<std::string, std::string>({ { "nic", "NIC" },
+                                                         { "NiC", "NIC" },
+                                                         { "NIC", "NIC" },
+                                                         { "dpu", "DPU" },
+                                                         { "DpU", "DPU" },
+                                                         { "DPU", "DPU" },
+                                                         { "customDevice", "customDevice" },
+                                                         { "other type", "other type" },
+                                                         { "", "Unknown device" },
+                                                         { "  ", "Unknown device" },
+                                                         { "unknown", "Unknown device" } }));
+        bool const hasAddress = GENERATE(true, false);
+        CAPTURE(deviceType, hasAddress);
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        dcgmDiagTestRun_v2 &test       = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_FAIL);
+        test.auxData.version           = dcgmDiagTestAuxData_version;
+        std::string const aux          = fmt::format(
+            R"({{"result":"FAIL","deviceResultsTruncated":false,"devices":[{{"device_type":"{}","PciBusIds":{},"result":"FAIL","errors":[{{"code":95,"message":"Device failed"}}],"info":["Device detail"]}}]}})",
+            deviceType,
+            hasAddress ? R"(["0000:98:00.0"])" : "[]");
+        SafeCopyTo(test.auxData.data, aux.c_str());
+
+        CommandOutputController view;
+        CoutCapture redirect;
+        diag.HelperDisplayEntityResults(view, response, test, true);
+
+        std::string const deviceName
+            = hasAddress ? fmt::format("{} [0000:98:00.0]", displayType)
+                         : (displayType == "Unknown device" ? displayType : fmt::format("Unknown {}", displayType));
+        std::string const output = redirect.GetOutput();
+        CHECK(output.contains(fmt::format("{}: Fail", deviceName)));
+        CHECK(output.contains(fmt::format("{}: Device failed", deviceName)));
+        CHECK(output.contains(fmt::format("{}: Device detail", deviceName)));
+    }
+
     SECTION("HelperDisplayGlobalResult and HelperDisplayEntityResults ignore out-of-range indices")
     {
         auto responseUptr              = MakeDiagResponse();
@@ -1485,6 +1849,39 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag category and top-level display helpers")
         REQUIRE(output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS][0][NVVS_RESULTS][0][NVVS_STATUS].asString() == "Pass");
     }
 
+    SECTION("HelperDisplayAsJson emits NIC EUD data as one standard JSON document")
+    {
+        TestDiag diag(1, "localhost", dcgmOps);
+        auto responseUptr              = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        AddCategory(response, 0, PLUGIN_CATEGORY_HW);
+        dcgmDiagTestRun_v2 &test = AddTest(response, 0, NIC_EUD_PLUGIN_NAME, 0, DCGM_DIAG_RESULT_FAIL);
+        test.auxData.version     = dcgmDiagTestAuxData_version;
+        SafeCopyTo(
+            test.auxData.data,
+            R"({"result":"FAIL","deviceResultsTruncated":false,"version":"nic-test","eudPackageVersion":"nic-package","devices":[{"PciBusIds":["0000:98:00.0"],"result":"FAIL","errors":[{"code":95,"message":"NIC test failed"}],"info":["NIC detail"]}]})");
+        AddEntityResult(response, test, 0, { DCGM_FE_CONNECTX, 42 }, DCGM_DIAG_RESULT_PASS);
+
+        CoutCapture redirect;
+        dcgmReturn_t result = diag.HelperDisplayAsJson(response);
+
+        Json::Value output           = ParseSingleJsonDocument(redirect.GetOutput());
+        Json::Value const &testEntry = output[NVVS_NAME][NVVS_HEADERS][0][NVVS_TESTS][0];
+        CHECK(result == DCGM_ST_OK);
+        CHECK_FALSE(testEntry.isMember(NVVS_AUX_DATA));
+        REQUIRE(testEntry[NVVS_RESULTS].size() == 2);
+        CHECK(testEntry[NVVS_RESULTS][0][NVVS_ENTITY_GRP_ID].asUInt() == DCGM_FE_CONNECTX);
+        CHECK(testEntry[NVVS_RESULTS][0][NVVS_ENTITY_ID].asUInt() == 42);
+        CHECK(testEntry[NVVS_RESULTS][0][NVVS_STATUS].asString() == "Pass");
+        Json::Value const &nicOnlyResult = testEntry[NVVS_RESULTS][1];
+        CHECK(nicOnlyResult[NVVS_PCI_BUS_IDS][0].asString() == "0000:98:00.0");
+        CHECK(nicOnlyResult[NVVS_STATUS].asString() == "Fail");
+        CHECK(nicOnlyResult[NVVS_WARNINGS][0][NVVS_WARNING].asString() == "NIC test failed");
+        CHECK(nicOnlyResult[NVVS_INFO][0].asString() == "NIC detail");
+        CHECK(output[NVVS_METADATA]["NIC EUD Test Version"].asString() == "nic-test");
+        CHECK(output[NVVS_METADATA]["NIC EUD Package Version"].asString() == "nic-package");
+    }
+
     SECTION("HelperDisplayAsJson stores JSON for iterative output")
     {
         TestDiag diag(2, "localhost", dcgmOps);
@@ -1540,7 +1937,7 @@ SCENARIO_METHOD(DiagTestFixture, "StartDiag constructor: config file is populate
     GIVEN("both a valid params string and a config file")
     {
         auto configFile = TempFile::Random(c_configContents, "dcgmi-test-startdiag-config-");
-        dcgmRunDiag_v10 drd {};
+        dcgmRunDiag_v12 drd {};
 
         WHEN("StartDiag is constructed")
         {
@@ -1559,7 +1956,7 @@ SCENARIO_METHOD(DiagTestFixture, "StartDiag constructor validates parameter and 
 {
     GIVEN("a default diagnostic run configuration")
     {
-        dcgmRunDiag_v10 drd {};
+        dcgmRunDiag_v12 drd {};
 
         WHEN("parameters are missing an assignment operator")
         {
@@ -1608,19 +2005,25 @@ SCENARIO_METHOD(DiagTestFixture, "StartDiag constructor validates parameter and 
     }
 }
 
-SCENARIO_METHOD(DiagTestFixture, "StartDiag preserves the caller's diagnostic request version")
+SCENARIO_METHOD(DiagTestFixture, "StartDiag initializes or preserves the current diagnostic request version")
 {
-    dcgmRunDiag_v10 drd {};
-    drd.version = dcgmRunDiag_version11;
+    dcgmRunDiag_v12 drd {};
+    auto const version = GENERATE(0U, dcgmRunDiag_version12);
+    CAPTURE(version);
+    drd.version                                            = version;
+    drd.validate                                           = DCGM_POLICY_VALID_SV_SHORT;
+    mockDcgmOps.m_actionValidateState.actionValidateReturn = DCGM_ST_NVVS_NO_AVAILABLE_TEST;
 
     StartDiag command("localhost", false, "", "", false, drd, 1, dcgmOps);
 
-    CHECK(drd.version == dcgmRunDiag_version11);
+    CHECK(command.Execute() == DCGM_ST_NVVS_NO_AVAILABLE_TEST);
+    CHECK(mockDcgmOps.m_actionValidateState.actionValidateCallCount == 1);
+    CHECK(mockDcgmOps.m_actionValidateState.lastRunVersion == dcgmRunDiag_version12);
 }
 
 TEST_CASE_METHOD(DiagTestFixture, "StartDiag connection policy is observable through command execution")
 {
-    dcgmRunDiag_v10 drd {};
+    dcgmRunDiag_v12 drd {};
     mockDcgmOps.m_connectionState.connectV3Return = DCGM_ST_CONNECTION_NOT_VALID;
 
     SECTION("the default host suppresses the initial connection error before embedded fallback")

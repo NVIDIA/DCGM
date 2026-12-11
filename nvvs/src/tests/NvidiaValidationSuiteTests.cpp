@@ -23,6 +23,7 @@
 #include <Allowlist.h>
 #include <ConfigFileParser_v2.h>
 #include <CoutCapture.hpp>
+#include <CpuSet.h>
 #include <DcgmSystem.h>
 #include <Defer.hpp>
 #include <Gpu.h>
@@ -63,6 +64,7 @@ public:
     using NvidiaValidationSuite::NvidiaValidationSuite;
 
     void WrapperProcessCommandLine(int argc, char *argv[]);
+    void WrapperLoadErrorThresholds();
     bool WrapperGetListGpus(void);
     bool WrapperGetListTests(void);
     void WrapperEnumerateAllVisibleGpus();
@@ -85,6 +87,7 @@ public:
     std::string const &WrapperGetDebugLogLevel() const;
     std::string const &WrapperGetHwDiagLogFile() const;
     using NvidiaValidationSuite::BuildCommonGpusList;
+    using NvidiaValidationSuite::DistributeTests;
 };
 
 struct NvidiaValidationSuiteTestFixture
@@ -92,8 +95,8 @@ struct NvidiaValidationSuiteTestFixture
     NvidiaValidationSuiteTestFixture()
         : dcgmOps()
         , nvvsCommon()
-        , handle(&dcgmOps)
-        , system(&dcgmOps, dcgmOps.m_handleId)
+        , handle(dcgmOps)
+        , system(dcgmOps, dcgmOps.m_handleId)
     {
         handle = dcgmOps.m_handleId;
     }
@@ -105,9 +108,9 @@ struct NvidiaValidationSuiteTestFixture
 
     TestNvidiaValidationSuite MakeTestNvidiaValidationSuite()
     {
-        DcgmHandle dcgmHandle(&dcgmOps);
+        DcgmHandle dcgmHandle(dcgmOps);
         dcgmHandle = dcgmOps.m_handleId;
-        return TestNvidiaValidationSuite(&nvvsCommon, std::move(dcgmHandle), DcgmSystem(&dcgmOps, dcgmOps.m_handleId));
+        return TestNvidiaValidationSuite(nvvsCommon, std::move(dcgmHandle), DcgmSystem(dcgmOps, dcgmOps.m_handleId));
     }
 
     void ProcessCommandLine(TestNvidiaValidationSuite &nvvs, std::initializer_list<std::string> arguments)
@@ -125,7 +128,7 @@ struct NvidiaValidationSuiteTestFixture
 
     std::unique_ptr<Gpu> CreateGpu(unsigned int gpuId, std::string const &uuid)
     {
-        auto gpu             = std::make_unique<Gpu>(gpuId, &dcgmOps, &handle, &system);
+        auto gpu             = std::make_unique<Gpu>(gpuId, dcgmOps, handle, system);
         m_uuidMap[gpu.get()] = uuid;
         return gpu;
     }
@@ -256,7 +259,7 @@ TEST_CASE_METHOD(NvidiaValidationSuiteTestFixture, "Gpu: local attributes and ge
 {
     SECTION("constructor initializes defaults and NVML index")
     {
-        Gpu gpu(7, &dcgmOps, &handle, &system);
+        Gpu gpu(7, dcgmOps, handle, system);
 
         REQUIRE(gpu.GetGpuId() == 7);
         REQUIRE(gpu.getDeviceIndex() == 7);
@@ -273,9 +276,9 @@ TEST_CASE_METHOD(NvidiaValidationSuiteTestFixture, "Gpu: local attributes and ge
 
     SECTION("SetAttributes populates PCI ids and serial-backed getters")
     {
-        Gpu gpu(3, &dcgmOps, &handle, &system);
-        dcgmDeviceAttributes_v3 attrs {};
-        attrs.version                         = dcgmDeviceAttributes_version3;
+        Gpu gpu(3, dcgmOps, handle, system);
+        dcgmDeviceAttributes_v4 attrs {};
+        attrs.version                         = dcgmDeviceAttributes_version4;
         attrs.identifiers.pciDeviceId         = 0x23350000;
         attrs.identifiers.pciSubSystemId      = 0x14590000;
         attrs.powerLimits.enforcedPowerLimit  = 350;
@@ -531,7 +534,7 @@ void ConfigureMockDcgmOpsForNvvsTests(DcgmNs::MockDcgmOps &mockDcgmOps)
 TEST_CASE_METHOD(NvidiaValidationSuiteTestFixture, "Gpu: MIG helpers use DCGM field mocks")
 {
     ConfigureMockDcgmOpsForNvvsTests(dcgmOps);
-    Gpu gpu0(0, &dcgmOps, &handle, &system);
+    Gpu gpu0(0, dcgmOps, handle, system);
 
     SECTION("GetMigMode follows the mocked MIG mode field")
     {
@@ -578,40 +581,16 @@ TEST_CASE_METHOD(NvidiaValidationSuiteTestFixture, "Gpu: MIG helpers use DCGM fi
     fieldIntVal      = DCGM_MAX_INSTANCES_PER_GPU;
 }
 
-SCENARIO("NvidiaValidationSuite: RIST level-run inclusion follows configured path presence")
-{
-    GIVEN("a configured DCGM_RIST_BIN_PATH value")
-    {
-        auto const configuredPath = GENERATE(std::optional<std::string> {},
-                                             std::make_optional(std::string {}),
-                                             std::make_optional(std::string { " " }),
-                                             std::make_optional(std::string { "relative/ristapp" }),
-                                             std::make_optional(std::string { "/missing/ristapp" }),
-                                             std::make_optional(std::string { "/opt/nvidia/ristapp" }));
-
-        WHEN("level-run inclusion is evaluated")
-        {
-            auto const includeRist = NvidiaValidationSuite::ShouldIncludeRistInLevelRun(configuredPath);
-
-            THEN("only non-empty configured paths are included")
-            {
-                CAPTURE(configuredPath, includeRist);
-                CHECK(includeRist == (configuredPath.has_value() && !configuredPath->empty()));
-            }
-        }
-    }
-}
-
 TEST_CASE_METHOD(NvidiaValidationSuiteTestFixture, "NvidiaValidationSuite: build common gpu list")
 {
     ConfigureMockDcgmOpsForNvvsTests(dcgmOps);
     TestNvidiaValidationSuite nvs = MakeTestNvidiaValidationSuite();
     std::vector<unsigned int> gpuIndices;
     std::vector<Gpu *> visibleGpus;
-    Gpu gpu0(0, &dcgmOps, &handle, &system);
-    Gpu gpu1(1, &dcgmOps, &handle, &system);
-    Gpu gpu2(2, &dcgmOps, &handle, &system);
-    Gpu gpu3(3, &dcgmOps, &handle, &system);
+    Gpu gpu0(0, dcgmOps, handle, system);
+    Gpu gpu1(1, dcgmOps, handle, system);
+    Gpu gpu2(2, dcgmOps, handle, system);
+    Gpu gpu3(3, dcgmOps, handle, system);
     visibleGpus.push_back(&gpu0);
     visibleGpus.push_back(&gpu1);
     visibleGpus.push_back(&gpu2);
@@ -726,6 +705,52 @@ TEST_CASE_METHOD(NvidiaValidationSuiteTestFixture, "NvidiaValidationSuite: build
     const char *err = "Cannot run diagnostic: MIG is enabled, but no compute instances are configured."
                       " CUDA needs to execute on a compute instance if MIG is enabled.";
     REQUIRE(errorString == err);
+}
+
+SCENARIO_METHOD(NvidiaValidationSuiteTestFixture,
+                "NvidiaValidationSuite: statistics filename overrides configuration globals")
+{
+    auto const filename         = GENERATE(std::string("a"),
+                                           std::string("ab"),
+                                           std::string("stats"),
+                                           std::string("run-2_gpu.json"),
+                                           std::string("_stats"),
+                                           std::string(DCGM_PATH_LEN - 2, 'a'),
+                                           std::string(DCGM_PATH_LEN - 1, 'a'));
+    auto const overrideFilename = GENERATE(false, true);
+    CAPTURE(filename, overrideFilename);
+    auto nvvs = MakeTestNvidiaValidationSuite();
+    if (overrideFilename)
+    {
+        ProcessCommandLine(nvvs, { "nvvs", "--stats-prefix", filename });
+    }
+    else
+    {
+        ProcessCommandLine(nvvs, { "nvvs" });
+    }
+
+    FrameworkConfig config;
+    REQUIRE(config.SetFrameworkConfigValue(NVVS_FWCFG_GLOBAL_DATAFILE, std::string("configured-stats")));
+    ConfigFileParser_v2 parser(nvvsCommon, "", config);
+    parser.legacyGlobalStructHelper();
+    CHECK(nvvsCommon.logFile == (overrideFilename ? filename : "configured-stats"));
+}
+
+SCENARIO_METHOD(NvidiaValidationSuiteTestFixture, "NvidiaValidationSuite: rejects unsafe statistics filenames")
+{
+    auto const filename = GENERATE(std::string(""),
+                                   std::string("/tmp/stats"),
+                                   std::string("dir/stats"),
+                                   std::string("../stats"),
+                                   std::string(".stats"),
+                                   std::string("-stats"),
+                                   std::string("stats..json"),
+                                   std::string(DCGM_PATH_LEN, 'a'),
+                                   std::string(DCGM_PATH_LEN + 1, 'a'));
+    CAPTURE(filename);
+    auto nvvs = MakeTestNvidiaValidationSuite();
+    CHECK_THROWS_AS(ProcessCommandLine(nvvs, { "nvvs", "--stats-prefix", filename }), std::runtime_error);
+    CHECK_FALSE(nvvsCommon.statsPrefix.has_value());
 }
 
 SCENARIO_METHOD(NvidiaValidationSuiteTestFixture, "NVVS correctly processes command line arguments")
@@ -883,6 +908,43 @@ SCENARIO_METHOD(NvidiaValidationSuiteTestFixture, "overrideparameters overrides 
     CHECK(tp.GetString("test_duration") == "5");
 }
 
+SCENARIO_METHOD(NvidiaValidationSuiteTestFixture, "NvidiaValidationSuite: parses the default matrix seed")
+{
+    auto const seed = GENERATE("", "0", "1", "30", "4294967294", "4294967295");
+    CAPTURE(seed);
+    auto nvvs = MakeTestNvidiaValidationSuite();
+    if (std::string_view(seed).empty())
+    {
+        ProcessCommandLine(nvvs, { "nvvs" });
+    }
+    else
+    {
+        ProcessCommandLine(nvvs, { "nvvs", "--matrix-seed", seed });
+    }
+    CHECK(std::to_string(nvvsCommon.matrixSeed) == (std::string_view(seed).empty() ? "10" : seed));
+}
+
+SCENARIO_METHOD(NvidiaValidationSuiteTestFixture, "NvidiaValidationSuite: matrix seed defaults allow missing plugins")
+{
+    auto const selector = GENERATE("long", "xlong");
+    CAPTURE(selector);
+    auto nvvs = MakeTestNvidiaValidationSuite();
+    ProcessCommandLine(nvvs, { "nvvs", "--specifiedtest", selector, "--matrix-seed", "30" });
+    // CPU entities isolate selection and parameter handling from GPU/SKU discovery.
+    Test available(0, "cpu_sdc", CPU_SDC_PLUGIN_NAME, "available test", DCGM_FE_CPU, "Hardware");
+    nvvs.WrapperSetTestVector({ &available });
+    nvvs.WrapperValidateSubtestParameters();
+    CHECK(nvvsCommon.matrixSeed == 30);
+    CHECK(nvvsCommon.parms.empty());
+    std::vector<std::unique_ptr<EntitySet>> entities;
+    entities.push_back(std::make_unique<CpuSet>());
+    nvvs.DistributeTests(entities);
+    auto const testClass = Test::NVVS_CLASS_HARDWARE;
+    REQUIRE(available.getArgVectorSize(testClass) == 1);
+    CHECK_FALSE(available.popArgVectorElement(testClass)->HasKey(DIAGNOSTIC_STR_MATRIX_SEED));
+    CHECK(nvvsCommon.desiredTest.empty());
+}
+
 SCENARIO_METHOD(NvidiaValidationSuiteTestFixture, "InitializeParameters accepts only valid global parameters")
 {
     std::string paramString = "generic_mode=true";
@@ -943,6 +1005,11 @@ void TestNvidiaValidationSuite::WrapperProcessCommandLine(int argc, char *argv[]
     processCommandLine(argc, argv);
 }
 
+void TestNvidiaValidationSuite::WrapperLoadErrorThresholds()
+{
+    LoadErrorThresholds();
+}
+
 bool TestNvidiaValidationSuite::WrapperGetListGpus()
 {
     return listGpus;
@@ -966,7 +1033,7 @@ void TestNvidiaValidationSuite::WrapperThrowTestNotFoundException() const
 void TestNvidiaValidationSuite::WrapperEnumerateAllVisibleTests()
 {
     std::vector<std::unique_ptr<EntitySet>> entitySet;
-    m_tf = new TestFramework(entitySet, &m_dcgmOps, m_nvvsCommon, &m_dcgmHandle, &m_dcgmSystem);
+    m_tf = new TestFramework(entitySet, m_dcgmOps, m_nvvsCommon, m_dcgmHandle, m_dcgmSystem);
     enumerateAllVisibleTests();
 }
 
@@ -1008,7 +1075,7 @@ void TestNvidiaValidationSuite::WrapperEnsureTestFramework()
     }
 
     std::vector<std::unique_ptr<EntitySet>> entitySet;
-    m_tf = new TestFramework(entitySet, &m_dcgmOps, m_nvvsCommon, &m_dcgmHandle, &m_dcgmSystem);
+    m_tf = new TestFramework(entitySet, m_dcgmOps, m_nvvsCommon, m_dcgmHandle, m_dcgmSystem);
 }
 
 void TestNvidiaValidationSuite::WrapperSetTestVector(std::vector<Test *> tests)
@@ -1096,13 +1163,13 @@ SCENARIO_METHOD(NvidiaValidationSuiteTestFixture,
         ScopedEnvVars env({ { "CUDA_VISIBLE_DEVICES", "existing" } });
         auto attributes0 = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         SafeCopyTo(attributes0.identifiers.uuid, "GPU-wrapper-0");
-        auto gpu0 = std::make_unique<Gpu>(0, &dcgmOps, &handle, &system);
+        auto gpu0 = std::make_unique<Gpu>(0, dcgmOps, handle, system);
         gpu0->SetAttributes(attributes0);
         nvvs.WrapperAddGpuForTesting(std::move(gpu0));
 
         auto attributes1 = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         SafeCopyTo(attributes1.identifiers.uuid, "GPU-wrapper-1");
-        auto gpu1 = std::make_unique<Gpu>(1, &dcgmOps, &handle, &system);
+        auto gpu1 = std::make_unique<Gpu>(1, dcgmOps, handle, system);
         gpu1->SetAttributes(attributes1);
         nvvs.WrapperAddGpuForTesting(std::move(gpu1));
 
@@ -1553,6 +1620,19 @@ SCENARIO_METHOD(NvidiaValidationSuiteTestFixture,
                                            Catch::Matchers::ContainsSubstring("cannot find dependent package")));
             }
         }
+
+        WHEN("the requested test is nic_eud and the plugin is unavailable")
+        {
+            nvvsCommon.desiredTest.insert(NIC_EUD_PLUGIN_NAME);
+
+            THEN("the diagnostic reports the missing dependent packages")
+            {
+                REQUIRE_THROWS_MATCHES(nvvs.WrapperThrowTestNotFoundException(),
+                                       NvvsException,
+                                       Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring(
+                                           "[nic_eud] cannot find dependent package")));
+            }
+        }
     }
 }
 
@@ -1822,6 +1902,105 @@ SCENARIO_METHOD(NvidiaValidationSuiteTestFixture,
             THEN("It returns UUIDs for GPUs 1 and 3 in that order")
             {
                 CHECK(result == "GPU-11111111-1111-1111-1111-111111111111,GPU-33333333-3333-3333-3333-333333333333");
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(NvidiaValidationSuiteTestFixture,
+                "NvidiaValidationSuite: LoadErrorThresholds publishes the thresholds and verifies the checksum")
+{
+    constexpr char const *c_wrongChecksum = "0123456789abcdef0123456789abcdef";
+
+    auto const defaultPath
+        = std::string(DEFAULT_THRESHOLDS_YAML_DIR) + "/" + std::string(DcgmNs::ErrorThresholds::c_defaultFileName);
+    ScopedEnvVars envVars { DcgmNs::ErrorThresholds::c_fileEnvVar, defaultPath };
+
+    auto nvvs = MakeTestNvidiaValidationSuite();
+
+    GIVEN("a checksum on the command line")
+    {
+        DcgmNs::ErrorThresholds::Loader expected;
+        REQUIRE(expected.Load(defaultPath) == DCGM_ST_OK);
+        REQUIRE_FALSE(expected.GetChecksum().empty());
+
+        auto const [caseName, checksum, expectThrow] = GENERATE_REF(table<char const *, std::string, bool>({
+            { "none passed", std::string {}, false },
+            { "matching the file", expected.GetChecksum(), false },
+            { "not matching the file", std::string { c_wrongChecksum }, true },
+        }));
+
+        CAPTURE(caseName);
+
+        if (checksum.empty())
+        {
+            ProcessCommandLine(nvvs, { "nvvs" });
+        }
+        else
+        {
+            ProcessCommandLine(nvvs, { "nvvs", "--error-thresholds-checksum", checksum });
+        }
+
+        WHEN("the error thresholds are loaded")
+        {
+            if (expectThrow)
+            {
+                THEN("the error names the file and both checksums")
+                {
+                    CHECK_THROWS_MATCHES(nvvs.WrapperLoadErrorThresholds(),
+                                         std::runtime_error,
+                                         Catch::Matchers::MessageMatches(
+                                             Catch::Matchers::ContainsSubstring(defaultPath)
+                                             && Catch::Matchers::ContainsSubstring(expected.GetChecksum())
+                                             && Catch::Matchers::ContainsSubstring(std::string { c_wrongChecksum })));
+                }
+            }
+            else
+            {
+                REQUIRE_NOTHROW(nvvs.WrapperLoadErrorThresholds());
+
+                THEN("the thresholds nvvs needs are available to the rest of nvvs")
+                {
+                    CHECK(nvvsCommon.errorThresholds.GetChecksum() == expected.GetChecksum());
+
+                    for (auto const &name : NvidiaValidationSuite::c_requiredThresholds)
+                    {
+                        CAPTURE(name);
+                        CHECK(nvvsCommon.errorThresholds.GetThresholdByName(name).has_value());
+                    }
+                }
+            }
+        }
+    }
+
+    GIVEN("a file that does not have every threshold nvvs needs")
+    {
+        auto const partialYaml = fmt::format("spec: dcgm-error-thresholds-v1\n"
+                                             "version: \"1.0\"\n"
+                                             "common_thresholds:\n"
+                                             "  {}:\n"
+                                             "    GT:\n"
+                                             "      value: 0\n"
+                                             "      field_id: DCGM_FI_DEV_ECC_DBE_VOL_TOTAL\n"
+                                             "    metadata:\n"
+                                             "      system: memory\n"
+                                             "      severity: isolate\n",
+                                             DcgmNs::ErrorThresholds::c_volatileDbe);
+
+        TempDir const partialDir { TempDir::Random("dcgm-nvvs-partial-thresholds-") };
+        auto const partialFile = TempFile::Fixed(partialDir.Path() / "error_thresholds.yaml", partialYaml);
+        ScopedEnvVars partialEnv { DcgmNs::ErrorThresholds::c_fileEnvVar, partialFile.Path().string() };
+
+        ProcessCommandLine(nvvs, { "nvvs" });
+
+        WHEN("the error thresholds are loaded")
+        {
+            THEN("the missing threshold is reported")
+            {
+                CHECK_THROWS_MATCHES(
+                    nvvs.WrapperLoadErrorThresholds(),
+                    std::runtime_error,
+                    Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("is missing the")));
             }
         }
     }

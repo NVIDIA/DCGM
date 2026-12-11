@@ -37,6 +37,8 @@ set(SRCS
     DcgmModuleCommandValidation.cpp
     DcgmProfiles.cpp
     DcgmTopology.cpp
+    DcgmStructConversions.cpp
+    DcgmStructConversions.hpp
     DcgmGpmManager.cpp
     DcgmVgpu.cpp
     DcgmVgpuOps.cpp

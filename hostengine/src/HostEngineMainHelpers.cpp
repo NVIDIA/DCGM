@@ -17,6 +17,11 @@
 
 #include <DcgmLogging.h>
 
+#include <fmt/format.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -283,4 +288,44 @@ int cleanup(dcgmHandle_t dcgmHandle, int status, int parentPid)
     (void)dcgmShutdown();
 
     return status;
+}
+
+
+std::optional<std::string> GetLocalClientAddress(dcgmConnectionType_t connectionType,
+                                                 std::uint16_t port,
+                                                 std::string const &bindInterface,
+                                                 std::string const &unixSocketPath)
+{
+    switch (connectionType)
+    {
+        case DcgmConnectionTypeDomainSocket:
+            return fmt::format("{}{}", DCGM_UNIX_SOCKET_PREFIX, unixSocketPath);
+        case DcgmConnectionTypeTcp:
+        {
+            // A wildcard address listens on all interfaces, but is not an
+            // address to connect to.
+            in_addr ipv4Address {};
+            if (bindInterface.empty()
+                || (inet_pton(AF_INET, bindInterface.c_str(), &ipv4Address) == 1 && ipv4Address.s_addr == INADDR_ANY))
+            {
+                return fmt::format("127.0.0.1:{}", port);
+            }
+
+            // IPv6 addresses contain colons, so they must be bracketed to
+            // separate them from the port.
+            in6_addr ipv6Address {};
+            if (inet_pton(AF_INET6, bindInterface.c_str(), &ipv6Address) == 1)
+            {
+                if (IN6_IS_ADDR_UNSPECIFIED(&ipv6Address))
+                {
+                    return fmt::format("[::1]:{}", port);
+                }
+                return fmt::format("[{}]:{}", bindInterface, port);
+            }
+
+            return fmt::format("{}:{}", bindInterface, port);
+        }
+        default:
+            return std::nullopt;
+    }
 }

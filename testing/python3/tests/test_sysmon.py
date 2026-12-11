@@ -122,6 +122,7 @@ def test_sysmon_reading_injected_values(handle, cpuIds, coreIds):
                       [dcgm_fields.DCGM_FI_DEV_CPU_UTIL_IRQ_RATIO, 10.0],
                       [dcgm_fields.DCGM_FI_DEV_CPU_TEMP_CELSIUS, 71.0],
                       [dcgm_fields.DCGM_FI_DEV_CPU_CLOCK_CURRENT, 1294],
+                      [dcgm_fields.DCGM_FI_DEV_CPU_CLOCK_HERTZ, 1294000],
                       [dcgm_fields.DCGM_FI_DEV_CPU_POWER_LIMIT_WATTS, 150.0],
                       [dcgm_fields.DCGM_FI_DEV_CPU_POWER_WATTS, 113.1],
                       ]
@@ -154,7 +155,7 @@ def test_sysmon_reading_injected_values(handle, cpuIds, coreIds):
         assert value.status == dcgm_structs.DCGM_ST_OK, "Couldn't read field %d: '%s'" % (
             value.fieldId, str(dcgm_structs.DCGMError(value.status)))
 
-        if value.fieldId == dcgm_fields.DCGM_FI_DEV_CPU_CLOCK_CURRENT:
+        if value.fieldId in (dcgm_fields.DCGM_FI_DEV_CPU_CLOCK_CURRENT, dcgm_fields.DCGM_FI_DEV_CPU_CLOCK_HERTZ):
             assert value.value.i64 == injection_info[index][1], "Expected %d but read %d" % (
                 injection_info[index][1], value.value.i64)
         else:

@@ -265,7 +265,8 @@ if [[ "${RUSTC_WRAPPER:-}" == *sccache* ]] && command -v sccache > /dev/null; th
     # Start the daemon before Ninja launches Cargo custom commands. If sccache
     # daemonizes from inside a Ninja rule, it can keep that rule's output pipe
     # open after Cargo exits and make Ninja appear hung on a defunct shell.
-    sccache --start-server 2>/dev/null || true
+    # Serialize daemon startup across builds sharing the container.
+    flock -n "${SCCACHE_START_SERVER_LOCK:-/tmp/sccache-start-server.lock}" "${RUSTC_WRAPPER}" --start-server || true
 fi
 export CMAKE_BUILD_PARALLEL_LEVEL=${NPROC:-$(nproc)}
 

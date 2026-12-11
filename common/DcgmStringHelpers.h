@@ -79,6 +79,15 @@ std::string dcgmStrToLower(std::string s);
 namespace DcgmNs
 {
 /**
+ * Checks a diagnostic output basename for safe characters and length.
+ *
+ * @param[in] filename Nonempty basename shorter than DCGM_PATH_LEN, containing alphanumerics, underscores,
+ * hyphens or periods, without a leading period or hyphen or consecutive periods.
+ * @return Whether filename satisfies these restrictions.
+ */
+bool IsValidDiagFilename(std::string_view filename);
+
+/**
  * Compare two strings case-insensitively using ASCII case folding.
  *
  * @param[in] lhs First string to compare.

@@ -24,7 +24,7 @@
 #include "Command.h"
 #include "DcgmiOutput.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs_internal.h>
 
 #include <utility>
@@ -33,7 +33,7 @@
 class Query
 {
 public:
-    explicit Query(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Query(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Query();
 
     /*****************************************************************************
@@ -83,7 +83,7 @@ private:
     /*****************************************************************************
      * Helper method to format the display of clock information
      *****************************************************************************/
-    std::string HelperFormatClock(dcgmClockSet_t clock);
+    std::string HelperFormatClock(dcgmClockSet_v1 clock);
 
     /*****************************************************************************
      * Helper method to format the display of clock information
@@ -111,7 +111,7 @@ private:
 
     dcgmReturn_t HelperDisplayDiscoveredCpus(dcgmHandle_t dcgmHandle);
 
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 };
 
 /*****************************************************************************
@@ -124,7 +124,7 @@ private:
 class QueryDeviceInfo : public Command
 {
 public:
-    QueryDeviceInfo(std::string hostname, unsigned int device, std::string attributes, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    QueryDeviceInfo(std::string hostname, unsigned int device, std::string attributes, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -141,7 +141,7 @@ private:
 class QueryCpuInfo : public Command
 {
 public:
-    QueryCpuInfo(std::string hostname, unsigned int cpu, std::string attributes, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    QueryCpuInfo(std::string hostname, unsigned int cpu, std::string attributes, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -162,7 +162,7 @@ public:
                    unsigned int device,
                    std::string attributes,
                    bool verbose,
-                   DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                   DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -180,7 +180,7 @@ private:
 class QueryDeviceList : public Command
 {
 public:
-    QueryDeviceList(std::string hostname, bool showAll, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    QueryDeviceList(std::string hostname, bool showAll, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -193,7 +193,7 @@ private:
 class QueryHierarchyInfo : public Command
 {
 public:
-    explicit QueryHierarchyInfo(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit QueryHierarchyInfo(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

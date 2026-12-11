@@ -146,6 +146,10 @@ def test_dcgm_health_check_uncontained_errors():
     trampoline()
 
 
+def test_dcgm_health_clear_xid_history():
+    trampoline()
+
+
 def test_health_set_version2_standalone():
     trampoline()
 
@@ -279,4 +283,48 @@ def test_dcgm_health_check_xid93_volta_reported():
 
 
 def test_dcgm_health_check_xid93_non_volta_ignored():
+    trampoline()
+
+
+def test_dcgm_health_check_xid64_row_remap_failure():
+    trampoline()
+
+
+def test_health_check_gpu_recovery_action_imex_domain_embedded():
+    trampoline()
+
+
+def test_health_check_gpu_recovery_action_imex_domain_standalone():
+    trampoline()
+
+
+def test_health_set_version3_standalone():
+    trampoline()
+
+
+def test_dcgm_health_set_pcie_standalone():
+    trampoline()
+
+
+def test_dcgm_health_set_connectx_standalone():
+    trampoline()
+
+
+def test_dcgm_health_set_imex_standalone():
+    trampoline()
+
+
+def test_dcgm_health_invalid_group_embedded():
+    trampoline()
+
+
+def test_dcgm_standalone_health_set_thermal():
+    trampoline()
+
+
+def test_dcgm_standalone_health_set_power():
+    trampoline()
+
+
+def test_dcgm_standalone_health_set_nvlink():
     trampoline()

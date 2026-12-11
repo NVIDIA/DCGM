@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,4 +19,13 @@
 #include <PluginInterface.h>
 #include <dcgm_structs.h>
 
+#include <optional>
+
+namespace Json
+{
+class Value;
+}
+
 dcgmDiagResult_t GetOverallDiagResult(dcgmDiagEntityResults_v2 const &entityResults);
+std::optional<dcgmDiagResult_t> GetNicEudAuxResult(Json::Value const &auxData);
+dcgmDiagResult_t CombineDiagResults(dcgmDiagResult_t standardResult, dcgmDiagResult_t auxiliaryResult);

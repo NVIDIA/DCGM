@@ -21,14 +21,19 @@
 #include <NvvsCommon.h>
 #include <PluginLib.h>
 #include <PluginStrings.h>
+#include <ScopedDcgmFields.hpp>
 #include <ScopedEnvVars.hpp>
+#include <TempDir.hpp>
 #include <dcgm_structs.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 // RAII helper to silence glibc dlopen loader-internal allocations under LSan/ASan, no-op otherwise
@@ -51,9 +56,17 @@ struct PluginLibTestFixture
         RunThrows,
         RunStdException,
         RunUnknownException,
+        RunReturnsError,
         MultiPageStats,
+        StatsReturnsError,
+        StatsSecondPageError,
+        StatisticsOutput,
+        UnsafeStatisticsName,
         StatsThrow,
+        StatsStdException,
         StatsUnknownException,
+        ResultsReturnsError,
+        ResultsStdException,
         ResultsThrow,
         ResultsUnknownException,
     };
@@ -90,7 +103,10 @@ struct PluginLibTestFixture
             return DCGM_ST_OK;
         }
 
-        std::snprintf(info->pluginName, sizeof(info->pluginName), "software");
+        auto const pluginName = s_callbackMode == CallbackMode::UnsafeStatisticsName ? "../outside"
+                                : s_callbackMode == CallbackMode::StatisticsOutput   ? "statstest"
+                                                                                     : "software";
+        std::snprintf(info->pluginName, sizeof(info->pluginName), "%s", pluginName);
         std::snprintf(info->description, sizeof(info->description), "Callback plugin");
         info->numTests = (s_callbackMode == CallbackMode::TooManyTests) ? DCGM_MAX_PLUGIN_TEST_NUM : 1;
         std::snprintf(info->tests[0].testName, sizeof(info->tests[0].testName), "software");
@@ -130,12 +146,12 @@ struct PluginLibTestFixture
         return DCGM_ST_OK;
     }
 
-    static void RunPlugin(char const * /* testName */,
-                          unsigned int /* timeout */,
-                          unsigned int numParameters,
-                          const dcgmDiagPluginTestParameter_t *testParameters,
-                          dcgmDiagPluginEntityList_v1 const * /* entityInfo */,
-                          void * /* userData */)
+    static dcgmReturn_t RunPlugin(char const * /* testName */,
+                                  unsigned int /* timeout */,
+                                  unsigned int numParameters,
+                                  const dcgmDiagPluginTestParameter_t *testParameters,
+                                  dcgmDiagPluginEntityList_v1 const * /* entityInfo */,
+                                  void * /* userData */)
     {
         s_lastRunParameters.assign(testParameters, testParameters + numParameters);
 
@@ -151,40 +167,62 @@ struct PluginLibTestFixture
         {
             throw 7;
         }
+        if (s_callbackMode == CallbackMode::RunReturnsError)
+        {
+            return DCGM_ST_GENERIC_ERROR;
+        }
+        return DCGM_ST_OK;
     }
 
-    static void RetrieveCustomStats(char const * /* testName */,
-                                    dcgmDiagCustomStats_t *customStats,
-                                    void * /* userData */)
+    static dcgmReturn_t RetrieveCustomStats(char const * /* testName */,
+                                            dcgmDiagCustomStats_t *customStats,
+                                            void * /* userData */)
     {
         if (s_callbackMode == CallbackMode::StatsThrow)
         {
             throw std::runtime_error("stats exploded");
         }
+        if (s_callbackMode == CallbackMode::StatsStdException)
+        {
+            throw std::logic_error("stats logic exploded");
+        }
         if (s_callbackMode == CallbackMode::StatsUnknownException)
         {
             throw 9;
         }
+        if (s_callbackMode == CallbackMode::StatsReturnsError
+            || (s_callbackMode == CallbackMode::StatsSecondPageError && s_statsPage == 1))
+        {
+            return DCGM_ST_GENERIC_ERROR;
+        }
         std::memset(customStats, 0, sizeof(*customStats));
-        if (s_callbackMode == CallbackMode::MultiPageStats)
+        if (s_callbackMode == CallbackMode::MultiPageStats || s_callbackMode == CallbackMode::StatsSecondPageError
+            || s_callbackMode == CallbackMode::StatisticsOutput || s_callbackMode == CallbackMode::UnsafeStatisticsName)
         {
             customStats->moreStats                    = (s_statsPage == 0) ? 1 : 0;
             customStats->numStats                     = 1;
             customStats->stats[0].type                = DCGM_CUSTOM_STAT_TYPE_GPU;
             customStats->stats[0].gpuId               = 0;
             customStats->stats[0].numValues           = 1;
+            customStats->stats[0].values[0].type      = DcgmPluginParamInt;
             customStats->stats[0].values[0].timestamp = s_statsPage + 10;
             customStats->stats[0].values[0].value.i   = s_statsPage + 20;
             std::snprintf(
                 customStats->stats[0].statName, sizeof(customStats->stats[0].statName), "page-%u", s_statsPage);
             ++s_statsPage;
         }
+        return DCGM_ST_OK;
     }
 
-    static void RetrieveResults(char const * /* testName */,
-                                dcgmDiagEntityResults_v2 *entityResults,
-                                void * /* userData */)
+    static dcgmReturn_t RetrieveResults(char const * /* testName */,
+                                        dcgmDiagEntityResults_v2 *entityResults,
+                                        void * /* userData */)
     {
+        ++s_userData;
+        if (s_callbackMode == CallbackMode::ResultsStdException)
+        {
+            throw std::logic_error("results logic exploded");
+        }
         if (s_callbackMode == CallbackMode::ResultsThrow)
         {
             throw std::runtime_error("results exploded");
@@ -202,6 +240,7 @@ struct PluginLibTestFixture
         entityResults->info[0].entity.entityGroupId    = DCGM_FE_GPU;
         entityResults->info[0].entity.entityId         = 0;
         std::snprintf(entityResults->info[0].msg, sizeof(entityResults->info[0].msg), "callback result info");
+        return s_callbackMode == CallbackMode::ResultsReturnsError ? DCGM_ST_GENERIC_ERROR : DCGM_ST_OK;
     }
 
     static PluginCallbacks_v1 MakeCallbacks(CallbackMode mode)
@@ -261,7 +300,7 @@ TEST_CASE_METHOD(PluginLibTestFixture, "PluginLib: load fails when plugin omits 
 
     DcgmLoggingInit("-", DcgmLoggingSeverityError, DcgmLoggingSeverityNone);
 
-    PluginLib pl(&dcgmOps, &nvvsCommon);
+    PluginLib pl(dcgmOps, nvvsCommon);
     dcgmReturn_t ret = pl.LoadPlugin("./libtestplugin_incomplete.so", "software");
     CHECK(ret == DCGM_ST_GENERIC_ERROR);
 }
@@ -274,7 +313,7 @@ TEST_CASE_METHOD(PluginLibTestFixture, "PluginLib: General")
     /* Initialize logging or the plugin will crash when it tries to log to us */
     DcgmLoggingInit("-", DcgmLoggingSeverityError, DcgmLoggingSeverityNone);
 
-    PluginLib pl(&dcgmOps, &nvvsCommon);
+    PluginLib pl(dcgmOps, nvvsCommon);
     dcgmReturn_t ret = pl.LoadPlugin("./libtestplugin.so.4", "software");
     CHECK(ret == DCGM_ST_OK);
 
@@ -297,14 +336,14 @@ TEST_CASE_METHOD(PluginLibTestFixture, "PluginLib: General")
     TestParameters tp;
     tp.AddDouble(PS_LOGFILE_TYPE, 0.0);
     ScopedEnvVars envVars("result", "pass");
-    pl.RunTest("software", entityInfo, 10, &tp);
+    CHECK(pl.RunTest("software", entityInfo, 10, &tp) == DCGM_ST_OK);
     pl.SetTestRunningState("software", TestRuningState::Done);
 
     nvvsPluginResult_t result = pl.GetResult("software");
     CHECK(result == NVVS_RESULT_PASS);
 
     ScopedEnvVars failEnvVars("result", "fail");
-    pl.RunTest("software", entityInfo, 10, &tp);
+    CHECK(pl.RunTest("software", entityInfo, 10, &tp) == DCGM_ST_OK);
     pl.SetTestRunningState("software", TestRuningState::Done);
     result = pl.GetResult("software");
     CHECK(result == NVVS_RESULT_FAIL);
@@ -340,7 +379,7 @@ TEST_CASE_METHOD(PluginLibTestFixture, "PluginLib::SetIgnoreErrorCodesParam")
     /* Initialize logging or the plugin will crash when it tries to log to us */
     DcgmLoggingInit("-", DcgmLoggingSeverityError, DcgmLoggingSeverityNone);
 
-    PluginLib pl(&dcgmOps, &nvvsCommon);
+    PluginLib pl(dcgmOps, nvvsCommon);
     dcgmReturn_t ret = pl.LoadPlugin("./libtestplugin.so", "software");
     CHECK(ret == DCGM_ST_OK);
 
@@ -492,7 +531,7 @@ TEST_CASE_METHOD(PluginLibTestFixture, "PluginLib::RunTest negative test for DCG
     nvvsCommon.ignoreErrorCodesString.clear();
     nvvsCommon.parsedIgnoreErrorCodes.clear();
 
-    PluginLib pl(&dcgmOps, &nvvsCommon);
+    PluginLib pl(dcgmOps, nvvsCommon);
     REQUIRE(pl.LoadPlugin("./libtestplugin.so.4", "software") == DCGM_ST_OK);
     REQUIRE(pl.GetPluginInfo() == DCGM_ST_OK);
     REQUIRE(pl.InitializePlugin({}, 0) == DCGM_ST_OK);
@@ -504,7 +543,7 @@ TEST_CASE_METHOD(PluginLibTestFixture, "PluginLib::RunTest negative test for DCG
     TestParameters tp;
     REQUIRE(tp.AddString(PS_IGNORE_ERROR_CODES, badParameter) == TP_ST_OK);
 
-    pl.RunTest("software", entityInfo, 10, &tp);
+    CHECK(pl.RunTest("software", entityInfo, 10, &tp) == DCGM_ST_BADPARAM);
 
     auto const &errors = pl.GetErrors("software");
     REQUIRE(errors.size() == 1);
@@ -517,7 +556,7 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: VerifyTerminated checks caller
 {
     GIVEN("a PluginLib instance")
     {
-        PluginLib pluginLib(&dcgmOps, &nvvsCommon);
+        PluginLib pluginLib(dcgmOps, nvvsCommon);
 
         WHEN("the buffer pointer is null")
         {
@@ -561,7 +600,7 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback registration handles 
 {
     GIVEN("a PluginLib instance with registered callbacks")
     {
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
 
         WHEN("the plugin reports an unterminated name")
         {
@@ -624,7 +663,7 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback metadata is observabl
 {
     GIVEN("a callback plugin with declared parameter metadata")
     {
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
         InitializeCallbackPlugin(pl);
 
         WHEN("the supported-test metadata is queried")
@@ -650,11 +689,32 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback metadata is observabl
 
 SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback execution handles stats, results, and exception paths")
 {
+    STATIC_REQUIRE(std::is_same_v<
+                   std::invoke_result_t<dcgmDiagRetrieveResults_f, char const *, dcgmDiagEntityResults_v2 *, void *>,
+                   dcgmReturn_t>);
+    STATIC_REQUIRE(std::is_same_v<std::invoke_result_t<dcgmDiagRunTest_f,
+                                                       char const *,
+                                                       unsigned int,
+                                                       unsigned int,
+                                                       dcgmDiagPluginTestParameter_t const *,
+                                                       dcgmDiagPluginEntityList_v1 const *,
+                                                       void *>,
+                                  dcgmReturn_t>);
+    STATIC_REQUIRE(std::is_same_v<decltype(&PluginLib::RunTest),
+                                  dcgmReturn_t (PluginLib::*)(std::string const &,
+                                                              std::vector<dcgmDiagPluginEntityInfo_v1> const &,
+                                                              unsigned int,
+                                                              TestParameters *)>);
+
+    STATIC_REQUIRE(std::is_same_v<
+                   std::invoke_result_t<dcgmDiagRetrieveCustomStats_f, char const *, dcgmDiagCustomStats_t *, void *>,
+                   dcgmReturn_t>);
+
     DcgmLoggingInit("-", DcgmLoggingSeverityError, DcgmLoggingSeverityNone);
 
     GIVEN("a callback plugin that returns multiple custom-stat pages")
     {
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
         InitializeCallbackPlugin(pl, CallbackMode::MultiPageStats);
         REQUIRE(pl.InitializePlugin({}, 99) == DCGM_ST_OK);
 
@@ -669,7 +729,7 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback execution handles sta
 
         WHEN("the test is run")
         {
-            pl.RunTest("software", entities, 10, &tp);
+            CHECK(pl.RunTest("software", entities, 10, &tp) == DCGM_ST_OK);
             pl.SetTestRunningState("software", TestRuningState::Done);
 
             THEN("runtime parameters, paged stats, and entity results are retained")
@@ -692,20 +752,49 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback execution handles sta
         }
     }
 
+    GIVEN("a callback plugin invoked without TestParameters")
+    {
+        PluginLib pl(dcgmOps, nvvsCommon);
+        InitializeCallbackPlugin(pl);
+        REQUIRE(pl.InitializePlugin({}, 99) == DCGM_ST_OK);
+        nvvsCommon.ignoreErrorCodesString.clear();
+        nvvsCommon.parsedIgnoreErrorCodes.clear();
+        auto entities = MakePluginLibGpuEntities(1);
+
+        WHEN("the test is run with a null TestParameters pointer")
+        {
+            CHECK(pl.RunTest("software", entities, 10, nullptr) == DCGM_ST_OK);
+            pl.SetTestRunningState("software", TestRuningState::Done);
+
+            THEN("the plugin ran and PluginLib still supplied fail_early parameters")
+            {
+                CHECK(GetStringParamValue(s_lastRunParameters, FAIL_EARLY) == "false");
+                CHECK(pl.GetResult("software") == NVVS_RESULT_PASS);
+                CHECK(pl.GetErrors("software").empty());
+            }
+        }
+    }
+
     GIVEN("callback plugins that fail at each public execution stage")
     {
-        auto const [mode, expectedMessage] = GENERATE(table<CallbackMode, std::string_view>({
-            { CallbackMode::RunThrows, "execute the test" },
-            { CallbackMode::RunStdException, "execute the test" },
-            { CallbackMode::RunUnknownException, "unknown exception" },
-            { CallbackMode::StatsThrow, "retrieve custom stats" },
-            { CallbackMode::StatsUnknownException, "unknown exception" },
-            { CallbackMode::ResultsThrow, "retrieve the results" },
-            { CallbackMode::ResultsUnknownException, "unknown exception" },
+        auto const [mode, expectedMessage, expectedRet] = GENERATE(table<CallbackMode, std::string_view, dcgmReturn_t>({
+            { CallbackMode::RunThrows, "execute the test", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::RunStdException, "execute the test", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::RunUnknownException, "unknown exception", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::RunReturnsError, "RunTest failed", DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::StatsReturnsError, "RetrieveCustomStats failed", DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::StatsSecondPageError, "RetrieveCustomStats failed", DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::StatsThrow, "retrieve custom stats", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::StatsStdException, "stats logic exploded", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::StatsUnknownException, "unknown exception", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::ResultsReturnsError, "RetrieveResults failed", DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::ResultsStdException, "results logic exploded", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::ResultsThrow, "retrieve the results", DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::ResultsUnknownException, "unknown exception", DCGM_ST_PLUGIN_EXCEPTION },
         }));
-        CAPTURE(static_cast<int>(mode));
+        CAPTURE(static_cast<int>(mode), expectedMessage, expectedRet);
 
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
         InitializeCallbackPlugin(pl, mode);
         REQUIRE(pl.InitializePlugin({}, 100) == DCGM_ST_OK);
 
@@ -714,20 +803,146 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback execution handles sta
 
         WHEN("the test is run")
         {
-            pl.RunTest("software", entities, 10, &tp);
+            CHECK(pl.RunTest("software", entities, 10, &tp) == expectedRet);
 
             THEN("the stage failure is recorded as a plugin error")
             {
                 auto const &errors = pl.GetErrors("software");
                 REQUIRE(errors.size() == 1);
                 CHECK(std::string_view(errors[0].msg).find(expectedMessage) != std::string_view::npos);
+                CHECK(pl.GetEntityResults<dcgmDiagEntityResults_v2>("software").numResults == 0);
+                CHECK(pl.GetEntityResults<dcgmDiagEntityResults_v2>("software").numInfo == 0);
+                bool const skippedStats
+                    = mode == CallbackMode::RunReturnsError || mode == CallbackMode::RunThrows
+                      || mode == CallbackMode::RunStdException || mode == CallbackMode::RunUnknownException
+                      || mode == CallbackMode::StatsThrow || mode == CallbackMode::StatsUnknownException
+                      || mode == CallbackMode::StatsReturnsError || mode == CallbackMode::StatsStdException;
+                if (skippedStats)
+                {
+                    CHECK(pl.GetCustomStats("software").empty());
+                }
+                if (mode == CallbackMode::StatsSecondPageError)
+                {
+                    auto const &stats = pl.GetCustomStats("software");
+                    REQUIRE(stats.size() == 1);
+                    CHECK(stats[0].stats[0].values[0].timestamp == 10);
+                }
+                if (expectedRet == DCGM_ST_GENERIC_ERROR)
+                {
+                    CHECK(std::string_view(errors[0].msg).find(errorString(DCGM_ST_GENERIC_ERROR))
+                          != std::string_view::npos);
+                }
+            }
+        }
+    }
+
+    GIVEN("a plugin whose stats retrieval requires post-run cleanup")
+    {
+        auto const [mode, expectedRet] = GENERATE(table<CallbackMode, dcgmReturn_t>({
+            { CallbackMode::Normal, DCGM_ST_OK },
+            { CallbackMode::StatsReturnsError, DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::StatsSecondPageError, DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::StatsThrow, DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::StatsStdException, DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::StatsUnknownException, DCGM_ST_PLUGIN_EXCEPTION },
+        }));
+        auto const resultsThrow        = GENERATE(false, true);
+        CAPTURE(static_cast<int>(mode), expectedRet, resultsThrow);
+        auto callbacks            = MakeCallbacks(mode);
+        callbacks.getPluginInfoCB = [](unsigned int version, dcgmDiagPluginInfo_t *info) {
+            auto const ret = GetPluginInfo(version, info);
+            // Memory performs common-error processing without writing a stats file.
+            std::snprintf(info->pluginName, sizeof(info->pluginName), "%s", MEMORY_PLUGIN_NAME);
+            return ret;
+        };
+        if (resultsThrow)
+        {
+            callbacks.retrieveResultsCB
+                = [](char const *name, dcgmDiagEntityResults_v2 *results, void *data) -> dcgmReturn_t {
+                RetrieveResults(name, results, data);
+                throw std::runtime_error("results exploded");
+            };
+        }
+        dcgmHandle_t handle {};
+        REQUIRE(dcgmOps.dcgmConnect_v2("localhost", nullptr, &handle) == DCGM_ST_OK);
+        dcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_GPU, 0 }));
+        dcgmOps.m_fieldGroupState.nextFieldGroupId = 1;
+        PluginLib pl(dcgmOps, nvvsCommon);
+        pl.RegisterCallbacks(callbacks);
+        REQUIRE(pl.GetPluginInfo() == DCGM_ST_OK);
+        REQUIRE(pl.InitializePlugin(handle, 100) == DCGM_ST_OK);
+        TestParameters tp;
+
+        WHEN("the plugin finishes retrieving stats")
+        {
+            auto const ret = pl.RunTest("software", MakePluginLibGpuEntities(1), 10, &tp);
+            CHECK(ret == (resultsThrow && expectedRet == DCGM_ST_OK ? DCGM_ST_PLUGIN_EXCEPTION : expectedRet));
+
+            THEN("result retrieval ran and recorder resources are released before destruction")
+            {
+                CHECK(s_userData == 1);
+                auto groups = std::make_unique<dcgmAllFieldGroup_t>();
+                REQUIRE(dcgmOps.dcgmFieldGroupGetAll(handle, groups.get()) == DCGM_ST_OK);
+                CHECK(groups->numFieldGroups == 0);
+                auto group = std::make_unique<dcgmGroupInfo_t>();
+                CHECK(dcgmOps.dcgmGroupGetInfo(handle, dcgmOps.m_groupManagementState.lastGroupId, group.get())
+                      == DCGM_ST_NOT_CONFIGURED);
+            }
+        }
+    }
+
+    GIVEN("a plugin whose execution or result retrieval requires recorder cleanup")
+    {
+        auto const [mode, expectedRet] = GENERATE(table<CallbackMode, dcgmReturn_t>({
+            { CallbackMode::Normal, DCGM_ST_OK },
+            { CallbackMode::RunReturnsError, DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::RunThrows, DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::RunStdException, DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::RunUnknownException, DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::ResultsReturnsError, DCGM_ST_GENERIC_ERROR },
+            { CallbackMode::ResultsStdException, DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::ResultsThrow, DCGM_ST_PLUGIN_EXCEPTION },
+            { CallbackMode::ResultsUnknownException, DCGM_ST_PLUGIN_EXCEPTION },
+        }));
+        CAPTURE(static_cast<int>(mode), expectedRet);
+        auto callbacks            = MakeCallbacks(mode);
+        callbacks.getPluginInfoCB = [](unsigned int version, dcgmDiagPluginInfo_t *info) {
+            auto const ret = GetPluginInfo(version, info);
+            // Memory performs common-error processing without writing a stats file.
+            std::snprintf(info->pluginName, sizeof(info->pluginName), "%s", MEMORY_PLUGIN_NAME);
+            return ret;
+        };
+        dcgmHandle_t handle {};
+        REQUIRE(dcgmOps.dcgmConnect_v2("localhost", nullptr, &handle) == DCGM_ST_OK);
+        dcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_GPU, 0 }));
+        dcgmOps.m_fieldGroupState.nextFieldGroupId = 1;
+        PluginLib pl(dcgmOps, nvvsCommon);
+        pl.RegisterCallbacks(callbacks);
+        REQUIRE(pl.GetPluginInfo() == DCGM_ST_OK);
+        REQUIRE(pl.InitializePlugin(handle, 100) == DCGM_ST_OK);
+        TestParameters tp;
+
+        WHEN("the plugin finishes retrieving results")
+        {
+            CHECK(pl.RunTest("software", MakePluginLibGpuEntities(1), 10, &tp) == expectedRet);
+
+            THEN("recorder resources are released before the plugin is destroyed")
+            {
+                auto groups = std::make_unique<dcgmAllFieldGroup_t>();
+                REQUIRE(dcgmOps.dcgmFieldGroupGetAll(handle, groups.get()) == DCGM_ST_OK);
+                CHECK(groups->numFieldGroups == 0);
+                auto group = std::make_unique<dcgmGroupInfo_t>();
+                CHECK(dcgmOps.dcgmGroupGetInfo(handle, dcgmOps.m_groupManagementState.lastGroupId, group.get())
+                      == DCGM_ST_NOT_CONFIGURED);
+                CHECK(pl.GetEntityResults<dcgmDiagEntityResults_v2>("software").numInfo
+                      == (expectedRet == DCGM_ST_OK ? 1 : 0));
             }
         }
     }
 
     GIVEN("a callback plugin whose initialization callback throws")
     {
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
         InitializeCallbackPlugin(pl, CallbackMode::InitializeThrows);
 
         WHEN("the plugin is initialized")
@@ -744,7 +959,7 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback execution handles sta
 
     GIVEN("more entities than the plugin API can carry")
     {
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
         InitializeCallbackPlugin(pl);
         REQUIRE(pl.InitializePlugin({}, 102) == DCGM_ST_OK);
         TestParameters tp;
@@ -752,7 +967,7 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback execution handles sta
 
         WHEN("the test is run")
         {
-            pl.RunTest("software", entities, 10, &tp);
+            CHECK(pl.RunTest("software", entities, 10, &tp) == DCGM_ST_BADPARAM);
 
             THEN("entity-list preparation fails before the plugin callback is invoked")
             {
@@ -766,13 +981,56 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: callback execution handles sta
     }
 }
 
+SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: statistics filename prefixes cannot escape the statistics directory")
+{
+    auto const prefix = GENERATE("stats", "../outside", "nested/stats", "absolute", "embedded NUL", "unsafe plugin");
+    CAPTURE(prefix);
+    ScopedDcgmFields const fields;
+    TempDir const directory { TempDir::Random("dcgm-plugin-stats-") };
+    auto const statsDirectory = directory.Path() / "stats";
+    std::filesystem::create_directory(statsDirectory);
+    std::filesystem::create_directory(statsDirectory / "nested");
+    std::filesystem::create_directory(statsDirectory / "stats_..");
+    nvvsCommon.m_statsPath = statsDirectory.string();
+    nvvsCommon.logFile     = std::string_view(prefix) == "absolute" ? (directory.Path() / "outside").string() : prefix;
+    if (std::string_view(prefix) == "embedded NUL")
+    {
+        nvvsCommon.logFile = std::string("stats\0ignored", 13);
+    }
+    else if (std::string_view(prefix) == "unsafe plugin")
+    {
+        nvvsCommon.logFile = "stats";
+    }
+    nvvsCommon.logFileType                     = NVVS_LOGFILE_TYPE_JSON;
+    nvvsCommon.statsOnlyOnFail                 = false;
+    dcgmOps.m_fieldGroupState.nextFieldGroupId = 1;
+    dcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_GPU, 0 }));
+
+    PluginLib plugin(dcgmOps, nvvsCommon);
+    InitializeCallbackPlugin(plugin,
+                             std::string_view(prefix) == "unsafe plugin" ? CallbackMode::UnsafeStatisticsName
+                                                                         : CallbackMode::StatisticsOutput);
+    REQUIRE(plugin.InitializePlugin(dcgmOps.m_handleId, 99) == DCGM_ST_OK);
+    TestParameters parameters;
+    REQUIRE(parameters.AddDouble(PS_LOGFILE_TYPE, NVVS_LOGFILE_TYPE_JSON) == TP_ST_OK);
+    auto entities = MakePluginLibGpuEntities(1);
+    plugin.RunTest("software", entities, 10, &parameters);
+
+    CHECK(plugin.GetCustomStats("software").size() == 2);
+    CHECK(std::filesystem::exists(statsDirectory / "stats_statstest.json") == (std::string_view(prefix) == "stats"));
+    CHECK_FALSE(std::filesystem::exists(directory.Path() / "outside_statstest.json"));
+    CHECK(std::ranges::count_if(std::filesystem::recursive_directory_iterator(statsDirectory),
+                                [](auto const &entry) { return entry.is_regular_file(); })
+          == (std::string_view(prefix) == "stats" ? 1 : 0));
+}
+
 SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: reports missing plugin and unknown test access failures")
 {
     GIVEN("a plugin library path that does not exist")
     {
         DCGM_TEST_LSAN_SCOPE_DISABLE();
         DcgmLoggingInit("-", DcgmLoggingSeverityError, DcgmLoggingSeverityNone);
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
 
         WHEN("the missing plugin is loaded")
         {
@@ -789,7 +1047,7 @@ SCENARIO_METHOD(PluginLibTestFixture, "PluginLib: reports missing plugin and unk
 
     GIVEN("a callback plugin with one registered test")
     {
-        PluginLib pl(&dcgmOps, &nvvsCommon);
+        PluginLib pl(dcgmOps, nvvsCommon);
         InitializeCallbackPlugin(pl);
 
         THEN("unknown test lookups use the standard out_of_range contract")

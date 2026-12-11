@@ -36,8 +36,8 @@ namespace
 struct SoftwarePluginFrameworkTestFixture
 {
     SoftwarePluginFrameworkTestFixture()
-        : dcgmHandle(&dcgmOps)
-        , dcgmSystem(&dcgmOps, 0)
+        : dcgmHandle(dcgmOps)
+        , dcgmSystem(dcgmOps, 0)
     {}
 
     DcgmNs::MockDcgmOps dcgmOps;
@@ -71,10 +71,10 @@ public:
     // methods
     WrapperSoftwareTestFramework(std::vector<Gpu *> gpuList,
                                  EntitySet &entitySet,
-                                 DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                                 NvvsCommon *nvvsCommon,
-                                 DcgmHandle *dcgmHandle,
-                                 DcgmSystem *dcgmSystem);
+                                 DcgmNs::DcgmOpsAnyRef dcgmOps,
+                                 NvvsCommon &nvvsCommon,
+                                 DcgmHandle &dcgmHandle,
+                                 DcgmSystem &dcgmSystem);
     void WrapperInitTestNameMap();
     void WrapperInitTestParametersMap();
     void WrapperPopulateGpuInfo(std::vector<Gpu *> &gpuList);
@@ -98,17 +98,17 @@ public:
     }
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
-    DcgmHandle *m_dcgmHandle;
-    DcgmSystem *m_dcgmSystem;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
+    DcgmHandle &m_dcgmHandle;
+    DcgmSystem &m_dcgmSystem;
 };
 
 WrapperSoftwareTestFramework::WrapperSoftwareTestFramework(std::vector<Gpu *> gpuList,
                                                            EntitySet &entitySet,
-                                                           DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                                                           NvvsCommon *nvvsCommon,
-                                                           DcgmHandle *dcgmHandle,
-                                                           DcgmSystem *dcgmSystem)
+                                                           DcgmNs::DcgmOpsAnyRef dcgmOps,
+                                                           NvvsCommon &nvvsCommon,
+                                                           DcgmHandle &dcgmHandle,
+                                                           DcgmSystem &dcgmSystem)
     : SoftwarePluginFramework(std::move(gpuList), entitySet, dcgmOps, nvvsCommon, dcgmHandle, dcgmSystem)
     , m_dcgmOps(dcgmOps)
     , m_dcgmHandle(dcgmHandle)
@@ -160,13 +160,13 @@ TEST_CASE_METHOD(SoftwarePluginFrameworkTestFixture, "Test 1 - Software object c
 {
     // test class
     EntitySet entitySet;
-    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, &dcgmOps, &nvvsCommon, &dcgmHandle, &dcgmSystem);
+    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, dcgmOps, nvvsCommon, dcgmHandle, dcgmSystem);
     softwareObjLocal.createGpuObject();
 
     // ---------------------------------------
     // software class
     WrapperSoftwareTestFramework softwareObj(
-        softwareObjLocal.m_visibleGpus, entitySet, &dcgmOps, &nvvsCommon, &dcgmHandle, &dcgmSystem);
+        softwareObjLocal.m_visibleGpus, entitySet, dcgmOps, nvvsCommon, dcgmHandle, dcgmSystem);
 
     // ---------------
     // check the test map
@@ -192,7 +192,7 @@ TEST_CASE_METHOD(SoftwarePluginFrameworkTestFixture, "Test 2 - Init Test Name Ma
 {
     // test class
     EntitySet entitySet;
-    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, &dcgmOps, &nvvsCommon, &dcgmHandle, &dcgmSystem);
+    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, dcgmOps, nvvsCommon, dcgmHandle, dcgmSystem);
     softwareObjLocal.WrapperInitTestNameMap();
 
     // ---------------
@@ -212,7 +212,7 @@ TEST_CASE_METHOD(SoftwarePluginFrameworkTestFixture, "Test 3 - Init Test Paramet
 {
     // test class
     EntitySet entitySet;
-    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, &dcgmOps, &nvvsCommon, &dcgmHandle, &dcgmSystem);
+    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, dcgmOps, nvvsCommon, dcgmHandle, dcgmSystem);
     softwareObjLocal.WrapperInitTestNameMap();
     softwareObjLocal.WrapperInitTestParametersMap();
 
@@ -247,7 +247,7 @@ TEST_CASE_METHOD(SoftwarePluginFrameworkTestFixture, "Test 3 - Init Test Paramet
 TEST_CASE_METHOD(SoftwarePluginFrameworkTestFixture, "Test 4 - Populate GPU Information")
 {
     EntitySet entitySet;
-    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, &dcgmOps, &nvvsCommon, &dcgmHandle, &dcgmSystem);
+    WrapperSoftwareTestFramework softwareObjLocal({}, entitySet, dcgmOps, nvvsCommon, dcgmHandle, dcgmSystem);
     softwareObjLocal.createGpuObject();
     softwareObjLocal.WrapperPopulateGpuInfo(softwareObjLocal.m_visibleGpus);
 

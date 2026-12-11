@@ -1,0 +1,10 @@
+spec: dcgm-error-thresholds-v1
+version: "1.0"
+common_thresholds:
+  volatile_dbe:
+    GT:
+      value: 0
+      field_ids: [DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, DCGM_FI_DEV_PAGE_RETIRED_PENDING]
+    metadata:
+      system: memory
+      severity: isolate

@@ -58,6 +58,7 @@ use tokio::sync::watch;
 /// a signal (mirroring [`std::process::ExitStatus::code`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildExit {
+    /// Exit code, or `None` if the child was terminated by a signal.
     pub code: Option<i32>,
 }
 
@@ -70,7 +71,9 @@ pub struct ChildExit {
 /// signalling stays safe) until this waiter is dropped, at which point the wait
 /// thread reaps it.
 pub struct ChildWaiter {
+    /// PID of the waited-on child; stays reserved while the zombie is unreaped.
     pid: libc::pid_t,
+    /// Receives the child's exit outcome once the wait thread observes it.
     exit: watch::Receiver<Option<ChildExit>>,
     /// Dropping this sender releases the wait thread to reap the child once it
     /// has exited. Held only for that drop side effect; never read directly.

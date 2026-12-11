@@ -14,24 +14,32 @@
  * limitations under the License.
  */
 
-#include <DcgmGPUHardwareLimits.h>
+#include <DcgmErrorThresholds.hpp>
 #include <DcgmHealthResponse.h>
 #include <DcgmHealthWatch.h>
 #include <DcgmImexManager.h>
 #include <DcgmStringHelpers.h>
 #include <MockFileHandle.h>
 #include <UniquePtrUtil.h>
+#include <algorithm>
 #include <array>
 #include <catch2/catch_all.hpp>
+#include <cstring>
 #include <dcgm_core_communication.h>
 #include <dcgm_core_structs.h>
 #include <dcgm_structs.h>
+#include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 const char *EntityToString(dcgm_field_entity_group_t entityGroupId);
+
+namespace ErrorThresholds = DcgmNs::ErrorThresholds;
 
 /**
  * Mock cache context for simulating DcgmCacheManager responses
@@ -42,8 +50,11 @@ struct MockGetLatestSampleContext
     std::unordered_map<unsigned short, dcgmcm_sample_t> fieldSamples;  //!< Configured sample data per field ID
     std::string managedString;                                         //!< Managed string to ensure char* validity
     std::vector<unsigned int> gpuIds;                                  //!< GPU IDs to return from GetGpuIds
-    bool hasNvLinks      = false;                                      //!< Whether GPUs report having NVLinks
-    unsigned int groupId = 1;                                          //!< Group ID for GetGroupEntities mock
+    bool hasNvLinks              = false;                              //!< Whether GPUs report having NVLinks
+    unsigned int groupId         = 1;                                  //!< Group ID for GetGroupEntities mock
+    DcgmEntityStatus_t gpuStatus = DcgmEntityStatusOk;                 //!< GPU status to return from GetGpuStatus
+    //! Return codes for one entity's field, used before fieldReturnCodes
+    std::map<std::pair<dcgm_field_eid_t, unsigned short>, dcgmReturn_t> entityFieldReturnCodes;
 
     /**
      * Configures a field to return specific data when queried via GetLatestSample.
@@ -59,6 +70,18 @@ struct MockGetLatestSampleContext
         {
             fieldSamples[fieldId] = sample;
         }
+    }
+
+    /**
+     * Configures one entity's field to return a specific code, overriding SetFieldSample for that entity.
+     *
+     * @param entityId Entity whose queries use this code
+     * @param fieldId Field identifier to configure
+     * @param retCode Return code for that entity's field query
+     */
+    void SetEntityFieldReturnCode(dcgm_field_eid_t entityId, unsigned short fieldId, dcgmReturn_t retCode)
+    {
+        entityFieldReturnCodes[{ entityId, fieldId }] = retCode;
     }
 
     /**
@@ -136,6 +159,13 @@ static dcgmReturn_t MockCoreCallbackGetLatestSample(dcgm_module_command_header_t
         // Check if we have a configured response for this field
         if (context)
         {
+            auto entityRetIt = context->entityFieldReturnCodes.find({ gls->request.entityId, fieldId });
+            if (entityRetIt != context->entityFieldReturnCodes.end())
+            {
+                gls->response.ret = entityRetIt->second;
+                return DCGM_ST_OK;
+            }
+
             auto retIt = context->fieldReturnCodes.find(fieldId);
             if (retIt != context->fieldReturnCodes.end())
             {
@@ -187,6 +217,14 @@ static dcgmReturn_t MockCoreCallbackGetLatestSample(dcgm_module_command_header_t
             cgg->response.ret      = DCGM_ST_OK;
             cgg->response.gpuCount = 0;
         }
+        return DCGM_ST_OK;
+    }
+
+    // Handle GetGpuStatus requests
+    if (header->subCommand == DcgmCoreReqIdGetGpuStatus)
+    {
+        auto *ggs   = reinterpret_cast<dcgmCoreGetGpuStatus_t *>(header);
+        ggs->status = context ? context->gpuStatus : DcgmEntityStatusOk;
         return DCGM_ST_OK;
     }
 
@@ -495,6 +533,8 @@ struct RecordingWatchContext
 {
     std::vector<RecordedFieldWatch> fieldWatches;
     std::vector<dcgmGroupEntityPair_t> groupEntities;
+    //! Return codes for one entity group's field watches, used before addFieldWatchRet
+    std::map<dcgm_field_entity_group_t, dcgmReturn_t> addFieldWatchRetByEntityGroup;
     dcgmReturn_t addFieldWatchRet     = DCGM_ST_OK;
     dcgmReturn_t getGroupEntitiesRet  = DCGM_ST_OK;
     dcgmReturn_t updateAllFieldsRet   = DCGM_ST_OK;
@@ -537,7 +577,9 @@ static dcgmReturn_t RecordingWatchCoreCallback(dcgm_module_command_header_t *hea
                                                                  afw->request.monitorFreqUsec,
                                                                  afw->request.maxSampleAge,
                                                                  afw->request.connectionId });
-            afw->ret = context->addFieldWatchRet;
+            auto const retIt = context->addFieldWatchRetByEntityGroup.find(afw->request.entityGroupId);
+            afw->ret
+                = retIt != context->addFieldWatchRetByEntityGroup.end() ? retIt->second : context->addFieldWatchRet;
             return DCGM_ST_OK;
         }
         case DcgmCoreReqIdGMGetGroupEntities:
@@ -560,9 +602,9 @@ static dcgmReturn_t RecordingWatchCoreCallback(dcgm_module_command_header_t *hea
         }
         case DcgmCoreReqIdCMUpdateAllFields:
         {
-            auto *update = reinterpret_cast<dcgm_core_msg_update_all_fields_v1 *>(header);
+            auto *update = reinterpret_cast<dcgmCoreGetGpuCount_t *>(header);
             context->updateAllFieldsCalls++;
-            update->uf.cmdRet = context->updateAllFieldsRet;
+            update->response.ret = context->updateAllFieldsRet;
             return DCGM_ST_OK;
         }
         default:
@@ -953,6 +995,52 @@ public:
     }
 };
 
+/**
+ * Thresholds the DCGM error-threshold YAML file declares.
+ *
+ * @return Every threshold the file declares.
+ */
+std::vector<DcgmNs::ErrorThresholds::Threshold> const &GetThresholds()
+{
+    static std::vector<DcgmNs::ErrorThresholds::Threshold> thresholds;
+
+    if (thresholds.empty())
+    {
+        auto const filePath
+            = std::string(DEFAULT_THRESHOLDS_YAML_DIR) + "/" + std::string(DcgmNs::ErrorThresholds::c_defaultFileName);
+
+        DcgmNs::ErrorThresholds::Loader loader;
+        if (loader.Load(filePath) != DCGM_ST_OK)
+        {
+            FAIL("Failed to load the DCGM error-threshold YAML file " << filePath);
+        }
+        thresholds = loader.GetAllThresholds();
+    }
+
+    return thresholds;
+}
+
+/**
+ * Value the DCGM error-threshold YAML file declares for a threshold.
+ *
+ * @param[in] name   Name of the threshold.
+ *
+ * @return The threshold's value.
+ */
+double GetThresholdValue(std::string_view name)
+{
+    auto const &thresholds = GetThresholds();
+
+    auto const it = std::ranges::find(thresholds, name, &DcgmNs::ErrorThresholds::Threshold::name);
+    if (it == thresholds.end())
+    {
+        FAIL("The DCGM error-threshold YAML file declares no " << name << " threshold");
+        return 0.0;
+    }
+
+    return it->value;
+}
+
 // Test fixture class for common setup
 class DcgmHealthWatchFixture
 {
@@ -967,7 +1055,7 @@ public:
 
     DcgmHealthWatchFixture()
         : callbacks(createCallbacks())
-        , healthWatch(callbacks)
+        , healthWatch(callbacks, GetThresholds())
     {
         // Clear any previous state and reset response
         DcgmHealthWatchTestHelper::ClearXidHistoryForTesting(healthWatch);
@@ -995,7 +1083,7 @@ public:
 
     DcgmHealthWatchRecordingFixture()
         : callbacks(createCallbacks())
-        , healthWatch(callbacks)
+        , healthWatch(callbacks, GetThresholds())
     {}
 
 private:
@@ -1025,7 +1113,7 @@ public:
 
     DcgmHealthWatchGetSamplesFixture()
         : callbacks(createCallbacks())
-        , healthWatch(callbacks)
+        , healthWatch(callbacks, GetThresholds())
     {
         DcgmHealthWatchTestHelper::ClearXidHistoryForTesting(healthWatch);
         response = DcgmHealthResponse();
@@ -1100,7 +1188,7 @@ public:
 
     DcgmHealthWatchNvSwitchFixture()
         : callbacks(createCallbacks())
-        , healthWatch(callbacks)
+        , healthWatch(callbacks, GetThresholds())
     {
         DcgmHealthWatchTestHelper::ClearXidHistoryForTesting(healthWatch);
         response = DcgmHealthResponse();
@@ -1131,7 +1219,7 @@ public:
 
     DcgmHealthWatchMemRetiredPagesFixture()
         : callbacks(createCallbacks())
-        , healthWatch(callbacks)
+        , healthWatch(callbacks, GetThresholds())
     {
         DcgmHealthWatchTestHelper::ClearXidHistoryForTesting(healthWatch);
         response = DcgmHealthResponse();
@@ -1214,7 +1302,7 @@ public:
 
     DcgmHealthWatchGpuNvLinkFixture()
         : callbacks(createCallbacks())
-        , healthWatch(callbacks)
+        , healthWatch(callbacks, GetThresholds())
     {
         DcgmHealthWatchTestHelper::ClearXidHistoryForTesting(healthWatch);
         response = DcgmHealthResponse();
@@ -1291,6 +1379,7 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorDevastatingXid
         // All incidents should be failures for the same GPU.
         for (unsigned int i = 0; i < healthResponse.incidentCount; i++)
         {
+            REQUIRE(healthResponse.incidents[i].system == DCGM_HEALTH_WATCH_MEM);
             REQUIRE(healthResponse.incidents[i].health == DCGM_HEALTH_RESULT_FAIL);
             REQUIRE(healthResponse.incidents[i].entityInfo.entityGroupId == testEntityGroupId);
             REQUIRE(healthResponse.incidents[i].entityInfo.entityId == testGpuId);
@@ -1503,6 +1592,119 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::XID 64 Row Remap Fail
         REQUIRE(healthResponse.incidents[0].error.code == DCGM_FR_ROW_REMAP_FAILURE);
         REQUIRE(healthResponse.incidents[0].entityInfo.entityGroupId == testEntityGroupId);
         REQUIRE(healthResponse.incidents[0].entityInfo.entityId == testGpuId);
+    }
+}
+
+TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::ClearXidHistory")
+{
+    const dcgm_field_eid_t otherGpuId = testGpuId + 1;
+
+    SECTION("Clearing a devastating XID removes the FAIL")
+    {
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, testGpuId); // Uncontained Error
+
+        healthWatch.ClearXidHistory(testGpuId);
+
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, testGpuId, response);
+        response.PopulateHealthResponse(healthResponse);
+
+        REQUIRE(healthResponse.incidentCount == 0);
+        REQUIRE(healthResponse.overallHealth == DCGM_HEALTH_RESULT_PASS);
+    }
+
+    SECTION("Clearing a subsystem XID removes the WARN")
+    {
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 31, testGpuId); // MMU Error, MEM subsystem
+
+        healthWatch.ClearXidHistory(testGpuId);
+
+        DcgmHealthWatchTestHelper::MonitorSubsystemXids(
+            healthWatch, testEntityGroupId, testGpuId, DCGM_HEALTH_WATCH_MEM, response);
+        response.PopulateHealthResponse(healthResponse);
+
+        REQUIRE(healthResponse.incidentCount == 0);
+        REQUIRE(healthResponse.overallHealth == DCGM_HEALTH_RESULT_PASS);
+    }
+
+    SECTION("Clearing one GPU's history does not affect another GPU's history")
+    {
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, testGpuId);  // Uncontained Error
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, otherGpuId); // Uncontained Error
+
+        healthWatch.ClearXidHistory(testGpuId);
+
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, testGpuId, response);
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, otherGpuId, response);
+        response.PopulateHealthResponse(healthResponse);
+
+        REQUIRE(healthResponse.incidentCount == 1);
+        REQUIRE(healthResponse.incidents[0].entityInfo.entityId == otherGpuId);
+    }
+
+    SECTION("Clearing several GPUs at once clears each of them, and only them")
+    {
+        const dcgm_field_eid_t thirdGpuId = testGpuId + 2;
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, testGpuId);  // Uncontained Error
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 31, testGpuId);  // MMU Error, MEM subsystem
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, otherGpuId); // Uncontained Error
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, thirdGpuId); // Uncontained Error
+
+        std::array<dcgm_field_eid_t, 2> const toClear { testGpuId, otherGpuId };
+        healthWatch.ClearXidHistory(toClear);
+
+        for (auto const gpuId : { testGpuId, otherGpuId, thirdGpuId })
+        {
+            DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, gpuId, response);
+        }
+        DcgmHealthWatchTestHelper::MonitorSubsystemXids(
+            healthWatch, testEntityGroupId, testGpuId, DCGM_HEALTH_WATCH_MEM, response);
+        response.PopulateHealthResponse(healthResponse);
+
+        REQUIRE(healthResponse.incidentCount == 1);
+        REQUIRE(healthResponse.incidents[0].entityInfo.entityId == thirdGpuId);
+    }
+
+    SECTION("Unknown and repeated GPU ids are ignored, and the known ones are still cleared")
+    {
+        const dcgm_field_eid_t unknownGpuId = std::numeric_limits<dcgm_field_eid_t>::max();
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, testGpuId);  // Uncontained Error
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, otherGpuId); // Uncontained Error
+
+        std::array<dcgm_field_eid_t, 4> const toClear { unknownGpuId, testGpuId, unknownGpuId, testGpuId };
+        healthWatch.ClearXidHistory(toClear);
+
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, testGpuId, response);
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, otherGpuId, response);
+        response.PopulateHealthResponse(healthResponse);
+
+        REQUIRE(healthResponse.incidentCount == 1);
+        REQUIRE(healthResponse.incidents[0].entityInfo.entityId == otherGpuId);
+    }
+
+    SECTION("Clearing no GPUs is a no-op")
+    {
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, testGpuId); // Uncontained Error
+
+        healthWatch.ClearXidHistory(std::span<dcgm_field_eid_t const>());
+
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, testGpuId, response);
+        response.PopulateHealthResponse(healthResponse);
+
+        REQUIRE(healthResponse.incidentCount == 1);
+    }
+
+    SECTION("Clearing a GPU with no recorded history is a no-op")
+    {
+        DcgmHealthWatchTestHelper::InjectXidForTesting(healthWatch, 95, otherGpuId); // Uncontained Error
+
+        healthWatch.ClearXidHistory(testGpuId);
+
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, testGpuId, response);
+        DcgmHealthWatchTestHelper::MonitorDevastatingXids(healthWatch, testEntityGroupId, otherGpuId, response);
+        response.PopulateHealthResponse(healthResponse);
+
+        REQUIRE(healthResponse.incidentCount == 1);
+        REQUIRE(healthResponse.incidents[0].entityInfo.entityId == otherGpuId);
     }
 }
 
@@ -2065,7 +2267,6 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorNVLinkErrorFie
 
         // All new recovery event counts are zero
         sample.val.i64 = 0;
-        mockLatestSample.SetFieldSample(DCGM_FI_DEV_NVLINK_RECOVERY_SUCCESSFUL_TOTAL, DCGM_ST_OK, sample);
         mockLatestSample.SetFieldSample(DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL, DCGM_ST_OK, sample);
         mockLatestSample.SetFieldSample(DCGM_FI_DEV_NVLINK_RECOVERY_EVENT_TOTAL, DCGM_ST_OK, sample);
 
@@ -2149,7 +2350,7 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorNVLinkErrorFie
         REQUIRE(healthResponse.incidentCount == 3);
     }
 
-    SECTION("Link recovery successful events - warning")
+    SECTION("Link recovery successful events - ignored")
     {
         dcgmcm_sample_t sample = {};
 
@@ -2165,9 +2366,7 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorNVLinkErrorFie
 
         REQUIRE(ret == DCGM_ST_OK);
         response.PopulateHealthResponse(healthResponse);
-        REQUIRE(healthResponse.incidentCount == 1);
-        REQUIRE(healthResponse.incidents[0].health == DCGM_HEALTH_RESULT_WARN);
-        REQUIRE(healthResponse.incidents[0].system == DCGM_HEALTH_WATCH_NVLINK);
+        REQUIRE(healthResponse.incidentCount == 0);
     }
 
     SECTION("Link recovery failed events - failure")
@@ -2191,7 +2390,7 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorNVLinkErrorFie
         REQUIRE(healthResponse.incidents[0].system == DCGM_HEALTH_WATCH_NVLINK);
     }
 
-    SECTION("Multiple new recovery fields - multiple incidents")
+    SECTION("Successful and failed recovery fields - only failed reported")
     {
         dcgmcm_sample_t sample = {};
 
@@ -2212,7 +2411,8 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorNVLinkErrorFie
 
         REQUIRE(ret == DCGM_ST_OK);
         response.PopulateHealthResponse(healthResponse);
-        REQUIRE(healthResponse.incidentCount == 2); // 1 warning + 1 failure
+        REQUIRE(healthResponse.incidentCount == 1);
+        REQUIRE(healthResponse.incidents[0].health == DCGM_HEALTH_RESULT_FAIL);
     }
 
     SECTION("Pre-Blackwell GPU only checks old fields")
@@ -2603,8 +2803,9 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorFabricFields")
  *   - DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL     (always FAIL if >= 1)
  *   - DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL   (always FAIL if >= 1)
  *
- * Error is only counted when delta (|start - end|) >= DCGM_LIMIT_MAX_NVLINK_ERROR (1).
- * CRC fields additionally use per-second rate vs DCGM_LIMIT_MAX_NVLINK_CRC_ERROR (100/s):
+ * Error is only counted when delta (|start - end|) >=
+ * the max_nvlink4_error YAML threshold (1). CRC fields additionally use
+ * per-second rate vs the max_nvlink_crc_error_rate YAML threshold (100/s):
  *   - rate >= 100/s  → FAIL  (DCGM_FR_NVLINK_CRC_ERROR_THRESHOLD)
  *   - delta >= 1 but rate < 100/s → WARN (DCGM_FR_NVLINK_ERROR_THRESHOLD)
  * Replay / Recovery fields: delta >= 1 → FAIL (DCGM_FR_NVLINK_ERROR_CRITICAL).
@@ -2674,8 +2875,10 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("Replay errors >= 1 - failure")
     {
         setNoDataForAllFields();
-        // delta = DCGM_LIMIT_MAX_NVLINK_ERROR → FAIL
-        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
+        // delta = the max_nvlink4_error YAML threshold → FAIL
+        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
             healthWatch, testEntityGroupId, testGpuId, startTime, endTime, response);
@@ -2693,8 +2896,10 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("Recovery errors >= 1 - failure")
     {
         setNoDataForAllFields();
-        // delta = DCGM_LIMIT_MAX_NVLINK_ERROR → FAIL
-        setField(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
+        // delta = the max_nvlink4_error YAML threshold → FAIL
+        setField(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
             healthWatch, testEntityGroupId, testGpuId, startTime, endTime, response);
@@ -2710,8 +2915,11 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("CRC flit errors below rate threshold - warning")
     {
         setNoDataForAllFields();
-        // delta = DCGM_LIMIT_MAX_NVLINK_ERROR, rate = delta/60s << DCGM_LIMIT_MAX_NVLINK_CRC_ERROR → WARN
-        setField(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
+        // delta = the max_nvlink4_error YAML threshold, rate = delta/60s <<
+        // the max_nvlink_crc_error_rate YAML threshold → WARN
+        setField(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
             healthWatch, testEntityGroupId, testGpuId, startTime, endTime, response);
@@ -2727,9 +2935,10 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("CRC flit errors above rate threshold - failure")
     {
         setNoDataForAllFields();
-        // delta / windowSec > DCGM_LIMIT_MAX_NVLINK_CRC_ERROR → FAIL
-        double const windowSec       = (endTime - startTime) / 1000000.0;
-        int64_t const aboveRateDelta = static_cast<int64_t>(DCGM_LIMIT_MAX_NVLINK_CRC_ERROR * windowSec) + 1;
+        // delta / windowSec > the max_nvlink_crc_error_rate YAML threshold → FAIL
+        double const windowSec = (endTime - startTime) / 1000000.0;
+        int64_t const aboveRateDelta
+            = static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLinkCrcErrorRate) * windowSec) + 1;
         setField(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL, 0, aboveRateDelta);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
@@ -2746,8 +2955,11 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("CRC data errors below rate threshold - warning")
     {
         setNoDataForAllFields();
-        // delta = DCGM_LIMIT_MAX_NVLINK_ERROR, rate << DCGM_LIMIT_MAX_NVLINK_CRC_ERROR → WARN
-        setField(DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
+        // delta = the max_nvlink4_error YAML threshold, rate <<
+        // the max_nvlink_crc_error_rate YAML threshold → WARN
+        setField(DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
             healthWatch, testEntityGroupId, testGpuId, startTime, endTime, response);
@@ -2763,9 +2975,10 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("CRC data errors above rate threshold - failure")
     {
         setNoDataForAllFields();
-        // delta / windowSec > DCGM_LIMIT_MAX_NVLINK_CRC_ERROR → FAIL
-        double const windowSec       = (endTime - startTime) / 1000000.0;
-        int64_t const aboveRateDelta = static_cast<int64_t>(DCGM_LIMIT_MAX_NVLINK_CRC_ERROR * windowSec) + 1;
+        // delta / windowSec > the max_nvlink_crc_error_rate YAML threshold → FAIL
+        double const windowSec = (endTime - startTime) / 1000000.0;
+        int64_t const aboveRateDelta
+            = static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLinkCrcErrorRate) * windowSec) + 1;
         setField(DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL, 0, aboveRateDelta);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
@@ -2782,8 +2995,11 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("Delta computed correctly when start > end (counter wrap)")
     {
         setNoDataForAllFields();
-        // start > end → delta = start - end = DCGM_LIMIT_MAX_NVLINK_ERROR → replay FAIL
-        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, DCGM_LIMIT_MAX_NVLINK_ERROR, 0);
+        // start > end → delta = start - end =
+        // the max_nvlink4_error YAML threshold → replay FAIL
+        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)),
+                 0);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
             healthWatch, testEntityGroupId, testGpuId, startTime, endTime, response);
@@ -2902,7 +3118,7 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     {
         setNoDataForAllFields();
         dcgmcm_sample_t s = {};
-        s.val.i64         = DCGM_LIMIT_MAX_NVLINK_ERROR;
+        s.val.i64         = static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error));
         mockGetSamples.SetGetSamplesResult(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, DCGM_ORDER_ASCENDING, DCGM_ST_OK, s);
         s.val.i64 = DCGM_INT64_BLANK;
         mockGetSamples.SetGetSamplesResult(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, DCGM_ORDER_DESCENDING, DCGM_ST_OK, s);
@@ -2918,7 +3134,9 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("Blank startTime (0) - replaced with now - 60s, errors still detected")
     {
         setNoDataForAllFields();
-        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
+        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
 
         // startTime=0 triggers: startTime = now - oneMinuteInUsec inside the function
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
@@ -2938,7 +3156,9 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
         // Use 2x the threshold delta to tolerate timing variance up to one additional minute.
         long long const blankEndStartTime = static_cast<long long>(timelib_usecSince1970()) - 60000000LL;
         double const approxWindowSec      = 60.0;
-        int64_t const aboveRateDelta = static_cast<int64_t>(DCGM_LIMIT_MAX_NVLINK_CRC_ERROR * approxWindowSec * 2) + 1;
+        int64_t const aboveRateDelta
+            = static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLinkCrcErrorRate) * approxWindowSec * 2)
+              + 1;
         setField(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL, 0, aboveRateDelta);
 
         // endTime=0 triggers: timeDiffInSec = (now - startTime) / 1e6
@@ -2955,12 +3175,19 @@ TEST_CASE_METHOD(DcgmHealthWatchGetSamplesFixture, "DcgmHealthWatch::MonitorNVLi
     SECTION("Multiple fields with errors - one incident per field")
     {
         setNoDataForAllFields();
-        // CRC flit: delta = DCGM_LIMIT_MAX_NVLINK_ERROR, 60s window → below rate threshold → WARN
-        setField(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
-        // Replay: delta = DCGM_LIMIT_MAX_NVLINK_ERROR → FAIL
-        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
-        // Recovery: delta = DCGM_LIMIT_MAX_NVLINK_ERROR → FAIL
-        setField(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL, 0, DCGM_LIMIT_MAX_NVLINK_ERROR);
+        // CRC flit: delta = the max_nvlink4_error YAML threshold, 60s window
+        // → below rate threshold → WARN
+        setField(DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
+        // Replay: delta = the max_nvlink4_error YAML threshold → FAIL
+        setField(DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
+        // Recovery: delta = the max_nvlink4_error YAML threshold → FAIL
+        setField(DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL,
+                 0,
+                 static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxNvLink4Error)));
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorNVLink4Fields(
             healthWatch, testEntityGroupId, testGpuId, startTime, endTime, response);
@@ -3223,7 +3450,7 @@ TEST_CASE_METHOD(DcgmHealthWatchMemRetiredPagesFixture, "DcgmHealthWatch::Monito
 
     SECTION("SBE + DBE combined below limit: PASS")
     {
-        // 30 + 30 = 60 < DCGM_LIMIT_MAX_RETIRED_PAGES (63)
+        // 30 + 30 = 60 < the max_retired_pages YAML threshold (63)
         SetDbeAndSbe(30, 30);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorMemSbeDbeRetiredPages(
@@ -3236,7 +3463,7 @@ TEST_CASE_METHOD(DcgmHealthWatchMemRetiredPagesFixture, "DcgmHealthWatch::Monito
 
     SECTION("SBE + DBE combined equals limit: FAIL with DCGM_FR_RETIRED_PAGES_LIMIT")
     {
-        // 30 + 33 = 63 == DCGM_LIMIT_MAX_RETIRED_PAGES
+        // 30 + 33 = 63 == the max_retired_pages YAML threshold
         SetDbeAndSbe(33, 30);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorMemSbeDbeRetiredPages(
@@ -3252,7 +3479,7 @@ TEST_CASE_METHOD(DcgmHealthWatchMemRetiredPagesFixture, "DcgmHealthWatch::Monito
 
     SECTION("SBE + DBE combined exceeds limit: FAIL with DCGM_FR_RETIRED_PAGES_LIMIT")
     {
-        // 40 + 30 = 70 > DCGM_LIMIT_MAX_RETIRED_PAGES (63)
+        // 40 + 30 = 70 > the max_retired_pages YAML threshold (63)
         SetDbeAndSbe(40, 30);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorMemSbeDbeRetiredPages(
@@ -3327,8 +3554,8 @@ TEST_CASE_METHOD(DcgmHealthWatchMemRetiredPagesFixture, "DcgmHealthWatch::Monito
 
     SECTION("DBE above soft limit, rate > 1 per week: FAIL with DCGM_FR_RETIRED_PAGES_DBE_LIMIT")
     {
-        // DBE = 20 > DCGM_LIMIT_MAX_RETIRED_PAGES_SOFT_LIMIT (15), total = 20 < 63
-        // Week-ago DBE = 5, delta = 20 - 5 = 15 > 1 → FAIL
+        // DBE = 20 > the max_dbe_retired_pages_soft_limit YAML threshold (15),
+        // total = 20 < 63 Week-ago DBE = 5, delta = 20 - 5 = 15 > 1 → FAIL
         dcgmcm_sample_t dbeCurrent = {};
         dbeCurrent.val.i64         = 20;
         mockGetSamples.Enqueue(DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL, DCGM_ORDER_DESCENDING, DCGM_ST_OK, dbeCurrent);
@@ -3400,7 +3627,8 @@ TEST_CASE_METHOD(DcgmHealthWatchMemRetiredPagesFixture, "DcgmHealthWatch::Monito
 
     SECTION("DBE at or below soft limit: week-ago query is not made")
     {
-        // DBE = 15 == DCGM_LIMIT_MAX_RETIRED_PAGES_SOFT_LIMIT, not > 15, so no week-ago check
+        // DBE = 15 == the max_dbe_retired_pages_soft_limit YAML threshold, not
+        // > 15, so no week-ago check
         SetDbeAndSbe(15, 0);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorMemSbeDbeRetiredPages(
@@ -3750,7 +3978,7 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorMemRowRemapUnc
     SECTION("Pre-Ampere architecture returns OK with no incident")
     {
         setComputeCapability(DcgmHealthWatchTestHelper::GetComputeCapabilityAmpere() - 1);
-        setField(DCGM_ST_OK, DCGM_LIMIT_MAX_ROW_REMAP_UNCORRECTABLE + 1);
+        setField(DCGM_ST_OK, static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxRowRemapUncorrectable)) + 1);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorMemRowRemapUncorrectable(
             healthWatch, testEntityGroupId, testGpuId, response);
@@ -3762,7 +3990,7 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorMemRowRemapUnc
 
     SECTION("Under threshold returns OK with no incident")
     {
-        setField(DCGM_ST_OK, DCGM_LIMIT_MAX_ROW_REMAP_UNCORRECTABLE - 1);
+        setField(DCGM_ST_OK, static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxRowRemapUncorrectable)) - 1);
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorMemRowRemapUncorrectable(
             healthWatch, testEntityGroupId, testGpuId, response);
@@ -3774,7 +4002,7 @@ TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch::MonitorMemRowRemapUnc
 
     SECTION("At or above threshold reports WARN")
     {
-        setField(DCGM_ST_OK, DCGM_LIMIT_MAX_ROW_REMAP_UNCORRECTABLE);
+        setField(DCGM_ST_OK, static_cast<int64_t>(GetThresholdValue(ErrorThresholds::c_maxRowRemapUncorrectable)));
 
         dcgmReturn_t ret = DcgmHealthWatchTestHelper::MonitorMemRowRemapUncorrectable(
             healthWatch, testEntityGroupId, testGpuId, response);
@@ -4984,16 +5212,17 @@ TEST_CASE("DcgmHealthWatch string helpers")
     }
 }
 
-SCENARIO("DcgmHealthWatch public watch-table operations expose configured state", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchFixture,
+                "DcgmHealthWatch: public watch-table operations expose configured state",
+                "[health]")
 {
     GIVEN("a group with no configured health watches")
     {
-        DcgmHealthWatchFixture fixture;
         dcgmHealthSystems_t systems = DCGM_HEALTH_WATCH_ALL;
 
         WHEN("the public watch query is made")
         {
-            auto const ret = fixture.healthWatch.GetWatches(1, &systems);
+            auto const ret = healthWatch.GetWatches(1, &systems);
 
             THEN("the query succeeds and reports an empty watch mask")
             {
@@ -5005,17 +5234,16 @@ SCENARIO("DcgmHealthWatch public watch-table operations expose configured state"
 
     GIVEN("a group with watch state installed through the existing test helper seam")
     {
-        DcgmHealthWatchFixture fixture;
         DcgmHealthWatchTestHelper::SetGroupWatchState(
-            fixture.healthWatch, 1, static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_PCIE | DCGM_HEALTH_WATCH_MEM));
+            healthWatch, 1, static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_PCIE | DCGM_HEALTH_WATCH_MEM));
         dcgmHealthSystems_t systems = static_cast<dcgmHealthSystems_t>(0);
 
         WHEN("the group is queried and then removed through the public API")
         {
-            auto const beforeRemove = fixture.healthWatch.GetWatches(1, &systems);
-            fixture.healthWatch.OnGroupRemove(1);
+            auto const beforeRemove = healthWatch.GetWatches(1, &systems);
+            healthWatch.OnGroupRemove(1);
             dcgmHealthSystems_t afterSystems = DCGM_HEALTH_WATCH_ALL;
-            auto const afterRemove           = fixture.healthWatch.GetWatches(1, &afterSystems);
+            auto const afterRemove           = healthWatch.GetWatches(1, &afterSystems);
 
             THEN("the configured mask is visible before removal and cleared after removal")
             {
@@ -5029,11 +5257,9 @@ SCENARIO("DcgmHealthWatch public watch-table operations expose configured state"
 
     GIVEN("the all-GPU group has no stored watch state")
     {
-        DcgmHealthWatchFixture fixture;
-
         WHEN("AttachGpus refreshes watches")
         {
-            auto const ret = fixture.healthWatch.AttachGpus();
+            auto const ret = healthWatch.AttachGpus();
 
             THEN("the no-op refresh succeeds")
             {
@@ -5044,52 +5270,49 @@ SCENARIO("DcgmHealthWatch public watch-table operations expose configured state"
 }
 
 
-SCENARIO("DcgmHealthWatch public GPU monitoring aggregates subsystem outcomes", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchGetSamplesFixture,
+                "DcgmHealthWatch: public GPU monitoring aggregates subsystem outcomes",
+                "[health]")
 {
     GIVEN("mocked PCIe replay samples above threshold and a volatile DBE memory sample")
     {
-        DcgmHealthWatchGetSamplesFixture fixture;
-
         dcgmcm_sample_t sample = {};
         sample.val.i64         = 0;
-        fixture.mockGetSamples.SetGetSamplesResult(
-            DCGM_FI_DEV_PCIE_REPLAY_TOTAL, DCGM_ORDER_ASCENDING, DCGM_ST_OK, sample);
+        mockGetSamples.SetGetSamplesResult(DCGM_FI_DEV_PCIE_REPLAY_TOTAL, DCGM_ORDER_ASCENDING, DCGM_ST_OK, sample);
         sample.val.i64 = 100;
-        fixture.mockGetSamples.SetGetSamplesResult(
-            DCGM_FI_DEV_PCIE_REPLAY_TOTAL, DCGM_ORDER_DESCENDING, DCGM_ST_OK, sample);
+        mockGetSamples.SetGetSamplesResult(DCGM_FI_DEV_PCIE_REPLAY_TOTAL, DCGM_ORDER_DESCENDING, DCGM_ST_OK, sample);
 
         sample.val.i64 = 4;
-        fixture.mockLatestSample.SetFieldSample(DCGM_FI_DEV_PCIE_LINK_GEN, DCGM_ST_OK, sample);
+        mockLatestSample.SetFieldSample(DCGM_FI_DEV_PCIE_LINK_GEN, DCGM_ST_OK, sample);
         sample.val.i64 = 16;
-        fixture.mockLatestSample.SetFieldSample(DCGM_FI_DEV_PCIE_LINK_WIDTH, DCGM_ST_OK, sample);
+        mockLatestSample.SetFieldSample(DCGM_FI_DEV_PCIE_LINK_WIDTH, DCGM_ST_OK, sample);
 
         sample.val.i64 = 1;
-        fixture.mockGetSamples.SetGetSamplesResult(
-            DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, DCGM_ORDER_DESCENDING, DCGM_ST_OK, sample);
+        mockGetSamples.SetGetSamplesResult(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, DCGM_ORDER_DESCENDING, DCGM_ST_OK, sample);
 
         WHEN("the public per-GPU monitor runs both watched subsystems")
         {
-            auto const ret = fixture.healthWatch.MonitorWatchesForGpu(
-                fixture.testGpuId,
+            auto const ret = healthWatch.MonitorWatchesForGpu(
+                testGpuId,
                 1,
                 2,
                 static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_PCIE | DCGM_HEALTH_WATCH_MEM),
-                fixture.response);
-            fixture.response.PopulateHealthResponse(fixture.healthResponse);
+                response);
+            response.PopulateHealthResponse(healthResponse);
 
             THEN("successful collection reports both incidents and FAIL wins overall aggregation")
             {
                 REQUIRE(ret == DCGM_ST_OK);
-                REQUIRE(fixture.healthResponse.incidentCount == 2);
-                CHECK(fixture.healthResponse.overallHealth == DCGM_HEALTH_RESULT_FAIL);
+                REQUIRE(healthResponse.incidentCount == 2);
+                CHECK(healthResponse.overallHealth == DCGM_HEALTH_RESULT_FAIL);
 
                 bool sawPcieWarn = false;
                 bool sawMemFail  = false;
-                for (unsigned int i = 0; i < fixture.healthResponse.incidentCount; ++i)
+                for (unsigned int i = 0; i < healthResponse.incidentCount; ++i)
                 {
-                    auto const &incident = fixture.healthResponse.incidents[i];
+                    auto const &incident = healthResponse.incidents[i];
                     CHECK(incident.entityInfo.entityGroupId == DCGM_FE_GPU);
-                    CHECK(incident.entityInfo.entityId == fixture.testGpuId);
+                    CHECK(incident.entityInfo.entityId == testGpuId);
                     sawPcieWarn
                         = sawPcieWarn
                           || (incident.system == DCGM_HEALTH_WATCH_PCIE && incident.health == DCGM_HEALTH_RESULT_WARN);
@@ -5212,19 +5435,20 @@ SCENARIO_METHOD(DcgmHealthWatchRecordingFixture, "DcgmHealthWatch legacy set kee
     }
 }
 
-SCENARIO("DcgmHealthWatch public watch state follows SetWatches and GetWatches", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchFixture,
+                "DcgmHealthWatch: public watch state follows SetWatches and GetWatches",
+                "[health]")
 {
     GIVEN("a mock group containing one GPU and a PCIe plus memory watch mask")
     {
-        DcgmHealthWatchFixture fixture;
-        fixture.mockLatestSample.SetupGpuNvLinks(1, false);
+        mockLatestSample.SetupGpuNvLinks(1, false);
         auto const expectedSystems = static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_PCIE | DCGM_HEALTH_WATCH_MEM);
         dcgmHealthSystems_t queriedSystems = static_cast<dcgmHealthSystems_t>(0);
 
         WHEN("the watches are set through the public API and then queried")
         {
-            auto const setRet = fixture.healthWatch.SetWatches(1, expectedSystems, 7, 1000000, 60.0);
-            auto const getRet = fixture.healthWatch.GetWatches(1, &queriedSystems);
+            auto const setRet = healthWatch.SetWatches(1, expectedSystems, 7, 1000000, 60.0);
+            auto const getRet = healthWatch.GetWatches(1, &queriedSystems);
 
             THEN("the configured mask is returned without requiring hardware or NVML access")
             {
@@ -5236,143 +5460,160 @@ SCENARIO("DcgmHealthWatch public watch state follows SetWatches and GetWatches",
     }
 }
 
-SCENARIO("DcgmHealthWatch public per-GPU monitoring rejects invalid GPU inputs", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchFixture,
+                "DcgmHealthWatch: public per-GPU monitoring rejects invalid GPU inputs",
+                "[health]")
 {
     GIVEN("a health watch with mocked core callbacks")
     {
-        DcgmHealthWatchFixture fixture;
-
         WHEN("the GPU id is outside the public DCGM range")
         {
-            auto const ret = fixture.healthWatch.MonitorWatchesForGpu(
-                DCGM_MAX_NUM_DEVICES, 0, 0, DCGM_HEALTH_WATCH_MEM, fixture.response);
-            fixture.response.PopulateHealthResponse(fixture.healthResponse);
+            auto const ret
+                = healthWatch.MonitorWatchesForGpu(DCGM_MAX_NUM_DEVICES, 0, 0, DCGM_HEALTH_WATCH_MEM, response);
+            response.PopulateHealthResponse(healthResponse);
 
             THEN("the call returns BADPARAM and leaves the response healthy")
             {
                 CHECK(ret == DCGM_ST_BADPARAM);
-                CHECK(fixture.healthResponse.incidentCount == 0);
-                CHECK(fixture.healthResponse.overallHealth == DCGM_HEALTH_RESULT_PASS);
+                CHECK(healthResponse.incidentCount == 0);
+                CHECK(healthResponse.overallHealth == DCGM_HEALTH_RESULT_PASS);
+            }
+        }
+    }
+
+    GIVEN("a mocked detached GPU")
+    {
+        mockLatestSample.gpuStatus = DcgmEntityStatusDetached;
+
+        WHEN("the public per-GPU monitor is invoked")
+        {
+            auto const ret = healthWatch.MonitorWatchesForGpu(testGpuId, 0, 0, DCGM_HEALTH_WATCH_MEM, response);
+            response.PopulateHealthResponse(healthResponse);
+
+            THEN("the lost-GPU status is returned without fabricating health incidents")
+            {
+                CHECK(ret == DCGM_ST_GPU_IS_LOST);
+                CHECK(healthResponse.incidentCount == 0);
+                CHECK(healthResponse.overallHealth == DCGM_HEALTH_RESULT_PASS);
             }
         }
     }
 }
 
-SCENARIO("DcgmHealthWatch helper watch setters register expected fields", "[health]")
+
+SCENARIO_METHOD(DcgmHealthWatchRecordingFixture,
+                "DcgmHealthWatch: helper watch setters register expected fields",
+                "[health]")
 {
     GIVEN("a recording core callback and a health watcher")
     {
-        DcgmHealthWatchRecordingFixture fixture;
         DcgmWatcher watcher(DcgmWatcherTypeHealthWatch, 42);
 
         WHEN("CPU thermal watches are enabled below the minimum sample interval")
         {
-            auto const ret = DcgmHealthWatchTestHelper::SetCpuThermal(
-                fixture.healthWatch, DCGM_FE_CPU, 3, true, watcher, 1, 123.0);
+            auto const ret
+                = DcgmHealthWatchTestHelper::SetCpuThermal(healthWatch, DCGM_FE_CPU, 3, true, watcher, 1, 123.0);
 
             THEN("the CPU temperature fields are watched at the health-watch minimum interval")
             {
                 CHECK(ret == DCGM_ST_OK);
-                REQUIRE(fixture.recordingContext.fieldWatches.size() == 3);
-                CHECK(ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_CPU, 3, DCGM_FI_DEV_CPU_TEMP_CELSIUS));
-                CHECK(ContainsRecordedWatch(
-                    fixture.recordingContext, DCGM_FE_CPU, 3, DCGM_FI_DEV_CPU_TEMP_WARNING_CELSIUS));
-                CHECK(ContainsRecordedWatch(
-                    fixture.recordingContext, DCGM_FE_CPU, 3, DCGM_FI_DEV_CPU_TEMP_CRITICAL_CELSIUS));
-                CHECK(fixture.recordingContext.fieldWatches[0].monitorFreqUsec == 30000000LL);
-                CHECK(fixture.recordingContext.fieldWatches[0].maxSampleAge == 123.0);
-                CHECK(fixture.recordingContext.fieldWatches[0].connectionId == 42);
+                REQUIRE(recordingContext.fieldWatches.size() == 3);
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CPU, 3, DCGM_FI_DEV_CPU_TEMP_CELSIUS));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CPU, 3, DCGM_FI_DEV_CPU_TEMP_WARNING_CELSIUS));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CPU, 3, DCGM_FI_DEV_CPU_TEMP_CRITICAL_CELSIUS));
+                CHECK(recordingContext.fieldWatches[0].monitorFreqUsec == 30000000LL);
+                CHECK(recordingContext.fieldWatches[0].maxSampleAge == 123.0);
+                CHECK(recordingContext.fieldWatches[0].connectionId == 42);
             }
         }
 
         WHEN("CPU power watches are enabled")
         {
-            auto const ret = DcgmHealthWatchTestHelper::SetCpuPower(
-                fixture.healthWatch, DCGM_FE_CPU, 4, true, watcher, 30000000LL, 456.0);
+            auto const ret
+                = DcgmHealthWatchTestHelper::SetCpuPower(healthWatch, DCGM_FE_CPU, 4, true, watcher, 30000000LL, 456.0);
 
             THEN("the CPU power and limit fields are watched")
             {
                 CHECK(ret == DCGM_ST_OK);
-                REQUIRE(fixture.recordingContext.fieldWatches.size() == 2);
-                CHECK(ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_CPU, 4, DCGM_FI_DEV_CPU_POWER_WATTS));
-                CHECK(
-                    ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_CPU, 4, DCGM_FI_DEV_CPU_POWER_LIMIT_WATTS));
+                REQUIRE(recordingContext.fieldWatches.size() == 2);
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CPU, 4, DCGM_FI_DEV_CPU_POWER_WATTS));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CPU, 4, DCGM_FI_DEV_CPU_POWER_LIMIT_WATTS));
             }
         }
 
         WHEN("ConnectX watches are enabled")
         {
             auto const ret = DcgmHealthWatchTestHelper::SetConnectX(
-                fixture.healthWatch, DCGM_FE_CONNECTX, 7, true, watcher, 5000000LL, 60.0);
+                healthWatch, DCGM_FE_CONNECTX, 7, true, watcher, 5000000LL, 60.0);
 
             THEN("the ConnectX health and uncorrectable error fields are watched")
             {
                 CHECK(ret == DCGM_ST_OK);
-                REQUIRE(fixture.recordingContext.fieldWatches.size() == 3);
-                CHECK(
-                    ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_CONNECTX, 7, DCGM_FI_DEV_CONNECTX_HEALTH));
+                REQUIRE(recordingContext.fieldWatches.size() == 3);
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CONNECTX, 7, DCGM_FI_DEV_CONNECTX_HEALTH));
                 CHECK(ContainsRecordedWatch(
-                    fixture.recordingContext, DCGM_FE_CONNECTX, 7, DCGM_FI_DEV_CONNECTX_UNCORRECTABLE_ERROR_STATUS));
+                    recordingContext, DCGM_FE_CONNECTX, 7, DCGM_FI_DEV_CONNECTX_UNCORRECTABLE_ERROR_STATUS));
                 CHECK(ContainsRecordedWatch(
-                    fixture.recordingContext, DCGM_FE_CONNECTX, 7, DCGM_FI_DEV_CONNECTX_UNCORRECTABLE_ERROR_SEVERITY));
-                CHECK(fixture.recordingContext.fieldWatches[0].monitorFreqUsec == 5000000LL);
+                    recordingContext, DCGM_FE_CONNECTX, 7, DCGM_FI_DEV_CONNECTX_UNCORRECTABLE_ERROR_SEVERITY));
+                CHECK(recordingContext.fieldWatches[0].monitorFreqUsec == 5000000LL);
             }
         }
     }
 }
 
-SCENARIO("DcgmHealthWatch helper watch setters handle disabled and failing collaborators", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchRecordingFixture,
+                "DcgmHealthWatch: helper watch setters handle disabled and failing collaborators",
+                "[health]")
 {
     GIVEN("a recording core callback and disabled helper invocations")
     {
-        DcgmHealthWatchRecordingFixture fixture;
         DcgmWatcher watcher(DcgmWatcherTypeHealthWatch, 19);
 
         WHEN("CPU and ConnectX helpers are asked to disable watches")
         {
             auto const thermalRet
-                = DcgmHealthWatchTestHelper::SetCpuThermal(fixture.healthWatch, DCGM_FE_CPU, 1, false, watcher, 1, 1.0);
+                = DcgmHealthWatchTestHelper::SetCpuThermal(healthWatch, DCGM_FE_CPU, 1, false, watcher, 1, 1.0);
             auto const powerRet
-                = DcgmHealthWatchTestHelper::SetCpuPower(fixture.healthWatch, DCGM_FE_CPU, 1, false, watcher, 1, 1.0);
-            auto const connectXRet = DcgmHealthWatchTestHelper::SetConnectX(
-                fixture.healthWatch, DCGM_FE_CONNECTX, 1, false, watcher, 1, 1.0);
+                = DcgmHealthWatchTestHelper::SetCpuPower(healthWatch, DCGM_FE_CPU, 1, false, watcher, 1, 1.0);
+            auto const connectXRet
+                = DcgmHealthWatchTestHelper::SetConnectX(healthWatch, DCGM_FE_CONNECTX, 1, false, watcher, 1, 1.0);
 
             THEN("they succeed without adding field watches")
             {
                 CHECK(thermalRet == DCGM_ST_OK);
                 CHECK(powerRet == DCGM_ST_OK);
                 CHECK(connectXRet == DCGM_ST_OK);
-                CHECK(fixture.recordingContext.fieldWatches.empty());
+                CHECK(recordingContext.fieldWatches.empty());
             }
         }
     }
 
     GIVEN("a recording core callback that rejects field watches")
     {
-        DcgmHealthWatchRecordingFixture fixture;
-        fixture.recordingContext.addFieldWatchRet = DCGM_ST_GENERIC_ERROR;
+        recordingContext.addFieldWatchRet = DCGM_ST_GENERIC_ERROR;
         DcgmWatcher watcher(DcgmWatcherTypeHealthWatch, 20);
 
         WHEN("CPU thermal helper tries to add its first field watch")
         {
             auto const ret
-                = DcgmHealthWatchTestHelper::SetCpuThermal(fixture.healthWatch, DCGM_FE_CPU, 2, true, watcher, 1, 1.0);
+                = DcgmHealthWatchTestHelper::SetCpuThermal(healthWatch, DCGM_FE_CPU, 2, true, watcher, 1, 1.0);
 
             THEN("the collaborator error is returned and no later CPU thermal fields are attempted")
             {
                 CHECK(ret == DCGM_ST_GENERIC_ERROR);
-                REQUIRE(fixture.recordingContext.fieldWatches.size() == 1);
-                CHECK(fixture.recordingContext.fieldWatches[0].fieldId == DCGM_FI_DEV_CPU_TEMP_CELSIUS);
+                REQUIRE(recordingContext.fieldWatches.size() == 1);
+                CHECK(recordingContext.fieldWatches[0].fieldId == DCGM_FI_DEV_CPU_TEMP_CELSIUS);
             }
         }
     }
 }
 
-SCENARIO("DcgmHealthWatch NvSwitch watch helper records fatal and nonfatal fields", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchRecordingFixture,
+                "DcgmHealthWatch: NvSwitch watch helper records fatal and nonfatal fields",
+                "[health]")
 {
     GIVEN("two switch IDs and both NvSwitch health systems enabled")
     {
-        DcgmHealthWatchRecordingFixture fixture;
         DcgmWatcher watcher(DcgmWatcherTypeHealthWatch, 77);
         std::vector<unsigned int> switchIds { 5, 6 };
         auto const systems
@@ -5381,36 +5622,32 @@ SCENARIO("DcgmHealthWatch NvSwitch watch helper records fatal and nonfatal field
         WHEN("the NvSwitch watches are set through the helper seam")
         {
             auto const ret = DcgmHealthWatchTestHelper::SetNvSwitchWatches(
-                fixture.healthWatch, switchIds, systems, watcher, 9000000LL, 90.0);
+                healthWatch, switchIds, systems, watcher, 9000000LL, 90.0);
 
             THEN("each switch receives both SXID watch fields")
             {
                 CHECK(ret == DCGM_ST_OK);
-                REQUIRE(fixture.recordingContext.fieldWatches.size() == 4);
-                CHECK(ContainsRecordedWatch(
-                    fixture.recordingContext, DCGM_FE_SWITCH, 5, DCGM_FI_DEV_SXID_NON_FATAL_ERROR));
-                CHECK(ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_SWITCH, 5, DCGM_FI_DEV_SXID_FATAL_ERROR));
-                CHECK(ContainsRecordedWatch(
-                    fixture.recordingContext, DCGM_FE_SWITCH, 6, DCGM_FI_DEV_SXID_NON_FATAL_ERROR));
-                CHECK(ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_SWITCH, 6, DCGM_FI_DEV_SXID_FATAL_ERROR));
+                REQUIRE(recordingContext.fieldWatches.size() == 4);
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_SWITCH, 5, DCGM_FI_DEV_SXID_NON_FATAL_ERROR));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_SWITCH, 5, DCGM_FI_DEV_SXID_FATAL_ERROR));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_SWITCH, 6, DCGM_FI_DEV_SXID_NON_FATAL_ERROR));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_SWITCH, 6, DCGM_FI_DEV_SXID_FATAL_ERROR));
             }
         }
     }
 }
 
-SCENARIO("DcgmHealthWatch memory field labels are stable", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchRecordingFixture, "DcgmHealthWatch: memory field labels are stable", "[health]")
 {
     GIVEN("a health watch with recording callbacks")
     {
-        DcgmHealthWatchRecordingFixture fixture;
-
         WHEN("known and unknown memory fields are formatted")
         {
             auto const sbeLabel
-                = DcgmHealthWatchTestHelper::MemFieldToString(fixture.healthWatch, DCGM_FI_DEV_ECC_SBE_VOL_TOTAL);
+                = DcgmHealthWatchTestHelper::MemFieldToString(healthWatch, DCGM_FI_DEV_ECC_SBE_VOL_TOTAL);
             auto const dbeLabel
-                = DcgmHealthWatchTestHelper::MemFieldToString(fixture.healthWatch, DCGM_FI_DEV_ECC_DBE_VOL_TOTAL);
-            auto const unknownLabel = DcgmHealthWatchTestHelper::MemFieldToString(fixture.healthWatch, 0);
+                = DcgmHealthWatchTestHelper::MemFieldToString(healthWatch, DCGM_FI_DEV_ECC_DBE_VOL_TOTAL);
+            auto const unknownLabel = DcgmHealthWatchTestHelper::MemFieldToString(healthWatch, 0);
 
             THEN("the public diagnostic strings distinguish SBE, DBE, and unknown fields")
             {
@@ -5422,12 +5659,13 @@ SCENARIO("DcgmHealthWatch memory field labels are stable", "[health]")
     }
 }
 
-SCENARIO("DcgmHealthWatch SetWatches routes safe non-GPU entity combinations", "[health]")
+SCENARIO_METHOD(DcgmHealthWatchRecordingFixture,
+                "DcgmHealthWatch: SetWatches routes safe non-GPU entity combinations",
+                "[health]")
 {
     GIVEN("a recording group containing CPU, ConnectX, NvSwitch, and ignored link entities")
     {
-        DcgmHealthWatchRecordingFixture fixture;
-        fixture.recordingContext.groupEntities
+        recordingContext.groupEntities
             = { { DCGM_FE_CPU, 2 }, { DCGM_FE_CONNECTX, 3 }, { DCGM_FE_SWITCH, 4 }, { DCGM_FE_LINK, 5 } };
         auto const systems = static_cast<dcgmHealthSystems_t>(
             DCGM_HEALTH_WATCH_THERMAL | DCGM_HEALTH_WATCH_POWER | DCGM_HEALTH_WATCH_CONNECTX
@@ -5436,43 +5674,246 @@ SCENARIO("DcgmHealthWatch SetWatches routes safe non-GPU entity combinations", "
 
         WHEN("SetWatches is invoked through the public API")
         {
-            auto const setRet = fixture.healthWatch.SetWatches(12, systems, 88, 1, 600.0);
-            auto const getRet = fixture.healthWatch.GetWatches(12, &queriedSystems);
+            auto const setRet = healthWatch.SetWatches(12, systems, 88, 1, 600.0);
+            auto const getRet = healthWatch.GetWatches(12, &queriedSystems);
 
             THEN("the safe entity-specific fields are recorded and the configured watch mask is queryable")
             {
                 CHECK(setRet == DCGM_ST_OK);
                 CHECK(getRet == DCGM_ST_OK);
                 CHECK(queriedSystems == systems);
-                CHECK(fixture.recordingContext.updateAllFieldsCalls == 1);
-                REQUIRE(fixture.recordingContext.fieldWatches.size() == 10);
-                CHECK(ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_CPU, 2, DCGM_FI_DEV_CPU_TEMP_CELSIUS));
-                CHECK(
-                    ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_CPU, 2, DCGM_FI_DEV_CPU_POWER_LIMIT_WATTS));
-                CHECK(
-                    ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_CONNECTX, 3, DCGM_FI_DEV_CONNECTX_HEALTH));
-                CHECK(ContainsRecordedWatch(
-                    fixture.recordingContext, DCGM_FE_SWITCH, 4, DCGM_FI_DEV_SXID_NON_FATAL_ERROR));
-                CHECK(ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_SWITCH, 4, DCGM_FI_DEV_SXID_FATAL_ERROR));
-                CHECK(!ContainsRecordedWatch(fixture.recordingContext, DCGM_FE_LINK, 5, DCGM_FI_DEV_SXID_FATAL_ERROR));
+                CHECK(recordingContext.updateAllFieldsCalls == 1);
+                REQUIRE(recordingContext.fieldWatches.size() == 10);
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CPU, 2, DCGM_FI_DEV_CPU_TEMP_CELSIUS));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CPU, 2, DCGM_FI_DEV_CPU_POWER_LIMIT_WATTS));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_CONNECTX, 3, DCGM_FI_DEV_CONNECTX_HEALTH));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_SWITCH, 4, DCGM_FI_DEV_SXID_NON_FATAL_ERROR));
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_SWITCH, 4, DCGM_FI_DEV_SXID_FATAL_ERROR));
+                CHECK(!ContainsRecordedWatch(recordingContext, DCGM_FE_LINK, 5, DCGM_FI_DEV_SXID_FATAL_ERROR));
             }
         }
     }
 
     GIVEN("a recording group lookup that fails")
     {
-        DcgmHealthWatchRecordingFixture fixture;
-        fixture.recordingContext.getGroupEntitiesRet = DCGM_ST_BADPARAM;
+        recordingContext.getGroupEntitiesRet = DCGM_ST_BADPARAM;
 
         WHEN("SetWatches cannot resolve the group entities")
         {
-            auto const ret = fixture.healthWatch.SetWatches(13, DCGM_HEALTH_WATCH_POWER, 0, 1, 1.0);
+            auto const ret = healthWatch.SetWatches(13, DCGM_HEALTH_WATCH_POWER, 0, 1, 1.0);
 
             THEN("the lookup failure is returned without recording field watches or updating fields")
             {
                 CHECK(ret == DCGM_ST_BADPARAM);
-                CHECK(fixture.recordingContext.fieldWatches.empty());
-                CHECK(fixture.recordingContext.updateAllFieldsCalls == 0);
+                CHECK(recordingContext.fieldWatches.empty());
+                CHECK(recordingContext.updateAllFieldsCalls == 0);
+            }
+        }
+    }
+}
+
+SCENARIO("DcgmHealthWatch: every threshold fits the core transport")
+{
+    auto const &thresholds = GetThresholds();
+
+    GIVEN("the thresholds the DCGM error-threshold YAML file declares")
+    {
+        THEN("the response the core proxy carries can hold all of them")
+        {
+            CHECK(thresholds.size() <= DCGM_CORE_MAX_THRESHOLDS);
+
+            for (auto const &threshold : thresholds)
+            {
+                CAPTURE(threshold.name);
+                CHECK(threshold.fieldIds.size() <= DCGM_CORE_THRESHOLD_MAX_FIELD_IDS);
+                CHECK(threshold.name.size() < DCGM_CORE_THRESHOLD_NAME_LEN);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(DcgmHealthWatchFixture,
+                "DcgmHealthWatch: construction tolerates unknown thresholds and requires known ones")
+{
+    auto thresholds = GetThresholds();
+
+    GIVEN("thresholds that also declare an entry the health watches never read")
+    {
+        DcgmNs::ErrorThresholds::Threshold extra {};
+        extra.name  = "a_threshold_only_nvvs_reads";
+        extra.value = 7.0;
+        thresholds.push_back(extra);
+
+        WHEN("a health watch is constructed with them")
+        {
+            THEN("the entry is tolerated and construction succeeds")
+            {
+                CHECK_NOTHROW(DcgmHealthWatch(callbacks, thresholds));
+            }
+        }
+    }
+
+    GIVEN("thresholds missing an entry the health watches require")
+    {
+        std::erase_if(thresholds,
+                      [](auto const &threshold) { return threshold.name == ErrorThresholds::c_maxRetiredPages; });
+
+        WHEN("a health watch is constructed with them")
+        {
+            THEN("construction fails")
+            {
+                CHECK_THROWS_AS(DcgmHealthWatch(callbacks, thresholds), std::runtime_error);
+            }
+        }
+    }
+}
+
+TEST_CASE_METHOD(DcgmHealthWatchFixture, "DcgmHealthWatch: a health check returns the first error it hits", "[health]")
+{
+    struct TestCase
+    {
+        std::string_view name;
+        unsigned int numGpus;
+        dcgmHealthSystems_t systems;
+        // Read result for the IMEX domain status field (global check)
+        dcgmReturn_t imexRet;
+        // Read result for the InfoROM valid field, on every GPU
+        dcgmReturn_t inforomRet;
+        // Read result for the InfoROM valid field on GPU 0 only; DCGM_ST_OK means not set
+        dcgmReturn_t gpu0InforomRet;
+        // Read result for the GPU recovery action field, on every GPU
+        dcgmReturn_t driverRet;
+        dcgmReturn_t expected;
+    };
+
+    // Global checks such as IMEX run before the per-entity checks, which run in bit order (INFOROM before DRIVER).
+    // A field read that returns DCGM_ST_NO_DATA gives the check no sample, so the check passes.
+    constexpr auto imexAndDriver = static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_IMEX | DCGM_HEALTH_WATCH_DRIVER);
+    constexpr auto inforomAndDriver
+        = static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_INFOROM | DCGM_HEALTH_WATCH_DRIVER);
+    auto const test = GENERATE_COPY(TestCase { "the IMEX check fails before the driver check passes",
+                                               1,
+                                               imexAndDriver,
+                                               DCGM_ST_GENERIC_ERROR,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_OK,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_GENERIC_ERROR },
+                                    TestCase { "the inforom check fails before the driver check passes",
+                                               1,
+                                               inforomAndDriver,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_GENERIC_ERROR,
+                                               DCGM_ST_OK,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_GENERIC_ERROR },
+                                    TestCase { "the inforom and driver checks both fail",
+                                               1,
+                                               inforomAndDriver,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_GENERIC_ERROR,
+                                               DCGM_ST_OK,
+                                               DCGM_ST_NVML_ERROR,
+                                               DCGM_ST_GENERIC_ERROR },
+                                    TestCase { "only the last check fails",
+                                               1,
+                                               inforomAndDriver,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_OK,
+                                               DCGM_ST_NVML_ERROR,
+                                               DCGM_ST_NVML_ERROR },
+                                    TestCase { "every check passes",
+                                               1,
+                                               inforomAndDriver,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_OK,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_OK },
+                                    TestCase { "the first GPU fails the inforom check that the second GPU passes",
+                                               2,
+                                               DCGM_HEALTH_WATCH_INFOROM,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_GENERIC_ERROR,
+                                               DCGM_ST_NO_DATA,
+                                               DCGM_ST_GENERIC_ERROR });
+
+    DYNAMIC_SECTION(test.name)
+    {
+        mockLatestSample.SetupGpuNvLinks(test.numGpus, true);
+        mockLatestSample.SetFieldSample(DCGM_FI_IMEX_DOMAIN_STATUS, test.imexRet);
+        mockLatestSample.SetFieldSample(DCGM_FI_DEV_INFOROM_VALID, test.inforomRet);
+        mockLatestSample.SetFieldSample(DCGM_FI_DEV_GPU_RECOVERY_ACTION, test.driverRet);
+        if (test.gpu0InforomRet != DCGM_ST_OK)
+        {
+            mockLatestSample.SetEntityFieldReturnCode(0, DCGM_FI_DEV_INFOROM_VALID, test.gpu0InforomRet);
+        }
+
+        unsigned int const groupId = mockLatestSample.groupId;
+        DcgmHealthWatchTestHelper::SetGroupWatchState(healthWatch, groupId, test.systems);
+
+        // The first error is returned, or DCGM_ST_OK when every check passes
+        CHECK(DcgmHealthWatchTestHelper::MonitorWatches(healthWatch, groupId, response) == test.expected);
+    }
+}
+
+SCENARIO_METHOD(DcgmHealthWatchRecordingFixture,
+                "DcgmHealthWatch: setting watches on a group with switches keeps a global watch error",
+                "[health]")
+{
+    GIVEN("a group with a switch, where adding a field watch fails")
+    {
+        recordingContext.groupEntities    = { { DCGM_FE_SWITCH, 0 } };
+        recordingContext.addFieldWatchRet = DCGM_ST_GENERIC_ERROR;
+
+        WHEN("IMEX health is set, so the global IMEX watches fail and no switch watch is needed")
+        {
+            auto const ret = healthWatch.SetWatches(14, DCGM_HEALTH_WATCH_IMEX, 0, 1000000, 60.0);
+
+            THEN("the global watch error is returned")
+            {
+                CHECK(ret == DCGM_ST_GENERIC_ERROR);
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_NONE, 0, DCGM_FI_IMEX_DOMAIN_STATUS));
+            }
+        }
+    }
+
+    GIVEN("a group with a switch, where the global and the switch field watches fail differently")
+    {
+        recordingContext.groupEntities                                 = { { DCGM_FE_SWITCH, 0 } };
+        recordingContext.addFieldWatchRetByEntityGroup[DCGM_FE_NONE]   = DCGM_ST_GENERIC_ERROR;
+        recordingContext.addFieldWatchRetByEntityGroup[DCGM_FE_SWITCH] = DCGM_ST_BADPARAM;
+
+        WHEN("IMEX and NvSwitch fatal health are set")
+        {
+            auto const systems
+                = static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_IMEX | DCGM_HEALTH_WATCH_NVSWITCH_FATAL);
+            auto const ret = healthWatch.SetWatches(14, systems, 0, 1000000, 60.0);
+
+            THEN("the global watch error, which came first, is returned")
+            {
+                CHECK(ret == DCGM_ST_GENERIC_ERROR);
+                CHECK(ContainsRecordedWatch(recordingContext, DCGM_FE_SWITCH, 0, DCGM_FI_DEV_SXID_FATAL_ERROR));
+            }
+        }
+    }
+
+    GIVEN("a group with a switch, where the global field watches and the field update fail differently")
+    {
+        recordingContext.groupEntities                               = { { DCGM_FE_SWITCH, 0 } };
+        recordingContext.addFieldWatchRetByEntityGroup[DCGM_FE_NONE] = DCGM_ST_GENERIC_ERROR;
+        recordingContext.updateAllFieldsRet                          = DCGM_ST_TIMEOUT;
+
+        WHEN("IMEX health is set")
+        {
+            auto const ret = healthWatch.SetWatches(14, DCGM_HEALTH_WATCH_IMEX, 0, 1000000, 60.0);
+
+            THEN("the global watch error, which came first, is returned")
+            {
+                CHECK(ret == DCGM_ST_GENERIC_ERROR);
+                CHECK(recordingContext.updateAllFieldsCalls == 1);
             }
         }
     }

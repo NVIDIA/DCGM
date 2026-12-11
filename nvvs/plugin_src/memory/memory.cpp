@@ -17,6 +17,7 @@
 #include "memory_plugin.h"
 #include "memtest_kernel_ptx_string.h"
 #include <CudaCommon.h>
+#include <NvvsCommon.h>
 #include <PluginCommon.h>
 #include <assert.h>
 #include <cuda.h>
@@ -26,6 +27,8 @@
 #include <utility>
 
 #include <fmt/format.h>
+
+namespace Thresholds = DcgmNs::ErrorThresholds;
 
 #define PCIE_ONE_BW   250.0f  /* PCIe 1.0 - 250 MB/s per lane */
 #define PCIE_TWO_BW   500.0f  /* PCIe 2.x - 500 MB/s per lane */
@@ -75,11 +78,11 @@ typedef enum testResult
 mem_globals_t::mem_globals_t(Memory &memory,
                              TestParameters *testParameters,
                              dcgmHandle_t handle,
-                             DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                             DcgmNs::DcgmOpsAnyRef dcgmOps,
                              unsigned int dcgmGpuIndex,
-                             CudaOpsAnyPtr cudaOps,
-                             CudaCommonAnyPtr cudaCommon,
-                             NvvsCommon *nvvsCommon)
+                             CudaOpsAnyRef cudaOps,
+                             CudaCommonAnyRef cudaCommon,
+                             NvvsCommon &nvvsCommon)
     : testParameters(testParameters)
     , memory(&memory)
     , handle(handle)
@@ -119,23 +122,23 @@ nvvsPluginResult_t runTestDeviceMemory(mem_globals_p memGlobals)
         minAllocationFraction = DEFAULT_MIN_ALLOCATION_PERCENTAGE / 100.0;
     }
 
-    cuRes = memGlobals->cudaOps->cuModuleLoadData(&mod, memtest_kernel_ptx_string);
+    cuRes = memGlobals->cudaOps.cuModuleLoadData(&mod, memtest_kernel_ptx_string);
     if (CUDA_SUCCESS != cuRes)
         goto error_no_cleanup;
 
-    cuRes = memGlobals->cudaOps->cuModuleGetGlobal_v2(&errors, NULL, mod, "errors");
+    cuRes = memGlobals->cudaOps.cuModuleGetGlobal_v2(&errors, NULL, mod, "errors");
     if (CUDA_SUCCESS != cuRes)
         goto error_no_cleanup;
 
-    cuRes = memGlobals->cudaOps->cuModuleGetFunction(&memsetval, mod, memsetval_func_name);
+    cuRes = memGlobals->cudaOps.cuModuleGetFunction(&memsetval, mod, memsetval_func_name);
     if (CUDA_SUCCESS != cuRes)
         goto error_no_cleanup;
 
-    cuRes = memGlobals->cudaOps->cuModuleGetFunction(&memcheckval, mod, memcheckval_func_name);
+    cuRes = memGlobals->cudaOps.cuModuleGetFunction(&memcheckval, mod, memcheckval_func_name);
     if (CUDA_SUCCESS != cuRes)
         goto error_no_cleanup;
 
-    cuRes = memGlobals->cudaOps->cuMemGetInfo_v2(&freeMem, &totalMem);
+    cuRes = memGlobals->cudaOps.cuMemGetInfo_v2(&freeMem, &totalMem);
     if (CUDA_SUCCESS != cuRes)
         goto error_no_cleanup;
 
@@ -195,7 +198,7 @@ nvvsPluginResult_t runTestDeviceMemory(mem_globals_p memGlobals)
             log_error(d.GetMessage());
             return NVVS_RESULT_FAIL;
         }
-        cuRes = memGlobals->cudaOps->cuMemAlloc_v2(&alloc, size);
+        cuRes = memGlobals->cudaOps.cuMemAlloc_v2(&alloc, size);
     } while (CUDA_ERROR_OUT_OF_MEMORY == cuRes);
 
 
@@ -230,18 +233,33 @@ nvvsPluginResult_t runTestDeviceMemory(mem_globals_p memGlobals)
         void *params[3] = { 0 };
         for (int j = 0; j < static_cast<int>(NUMELMS(testVals)); ++j)
         {
+            if (main_should_stop && !DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature))
+            {
+                goto cleanup;
+            }
+            if (memGlobals->memory->CheckGpuTemperature(
+                    memGlobals->memory->GetMemoryTestName(), *memGlobals->m_dcgmRecorder, memGlobals->dcgmGpuIndex))
+            {
+                goto cleanup;
+            }
+
+            if (main_should_stop)
+            {
+                goto cleanup;
+            }
+
             ptr = (void *)alloc;
 
             params[0] = &ptr;
             params[1] = &size;
             params[2] = &testVals[j];
 
-            cuRes = memGlobals->cudaOps->cuLaunchKernel(
+            cuRes = memGlobals->cudaOps.cuLaunchKernel(
                 memsetval, gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z, 0, 0, params, 0);
             if (CUDA_SUCCESS != cuRes)
                 goto cleanup;
 
-            cuRes = memGlobals->cudaOps->cuCtxSynchronize();
+            cuRes = memGlobals->cudaOps.cuCtxSynchronize();
             if (CUDA_SUCCESS != cuRes)
                 goto cleanup;
 
@@ -251,16 +269,16 @@ nvvsPluginResult_t runTestDeviceMemory(mem_globals_p memGlobals)
             params[1] = &size;
             params[2] = &testVals[j];
 
-            cuRes = memGlobals->cudaOps->cuLaunchKernel(
+            cuRes = memGlobals->cudaOps.cuLaunchKernel(
                 memcheckval, gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z, 0, 0, params, 0);
             if (CUDA_SUCCESS != cuRes)
                 goto cleanup;
 
-            cuRes = memGlobals->cudaOps->cuCtxSynchronize();
+            cuRes = memGlobals->cudaOps.cuCtxSynchronize();
             if (CUDA_SUCCESS != cuRes)
                 goto cleanup;
 
-            cuRes = memGlobals->cudaOps->cuMemcpyDtoH_v2(&error_h, errors, sizeof(unsigned int));
+            cuRes = memGlobals->cudaOps.cuMemcpyDtoH_v2(&error_h, errors, sizeof(unsigned int));
             if (CUDA_SUCCESS != cuRes)
                 goto cleanup;
 
@@ -281,7 +299,7 @@ nvvsPluginResult_t runTestDeviceMemory(mem_globals_p memGlobals)
 
 cleanup:
     // Release resources
-    if (CUDA_ERROR_ECC_UNCORRECTABLE == memGlobals->cudaOps->cuMemFree_v2(alloc))
+    if (CUDA_ERROR_ECC_UNCORRECTABLE == memGlobals->cudaOps.cuMemFree_v2(alloc))
     {
         //
         // Ignore other errors, outside the scope of the memory test
@@ -348,7 +366,7 @@ nvvsPluginResult_t combine_results(nvvsPluginResult_t mainResult, nvvsPluginResu
 testResult_t testUtilGetCuDevice(const dcgmDiagPluginEntityInfo_v1 &entityInfo,
                                  CUdevice *cuDevice,
                                  std::stringstream &error,
-                                 CudaOpsAnyPtr cudaOps)
+                                 CudaOpsAnyRef cudaOps)
 {
     CUresult cuRes;
 
@@ -358,7 +376,7 @@ testResult_t testUtilGetCuDevice(const dcgmDiagPluginEntityInfo_v1 &entityInfo,
         return TEST_RESULT_SKIPPED;
     }
 
-    cuRes = cudaOps->cuDeviceGetByPCIBusId(cuDevice, entityInfo.auxField.gpu.attributes.identifiers.pciBusId);
+    cuRes = cudaOps.cuDeviceGetByPCIBusId(cuDevice, entityInfo.auxField.gpu.attributes.identifiers.pciBusId);
     if (CUDA_SUCCESS != cuRes)
     {
         //
@@ -367,7 +385,7 @@ testResult_t testUtilGetCuDevice(const dcgmDiagPluginEntityInfo_v1 &entityInfo,
         //
         //        PRINT_DEBUG_TRACE("cuDeviceGetByPCIBusId -> %d", cuRes);
         const char *errorStr;
-        cudaOps->cuGetErrorString(cuRes, &errorStr);
+        cudaOps.cuGetErrorString(cuRes, &errorStr);
         if (errorStr != NULL)
         {
             error << "cuDeviceGetByPCIBusId failed: '" << errorStr << "'.";
@@ -405,7 +423,7 @@ void mem_cleanup(mem_globals_p memGlobals)
 
     if (memGlobals->cuCtxCreated)
     {
-        cuRes = memGlobals->cudaOps->cuCtxDestroy_v2(memGlobals->cuCtx);
+        cuRes = memGlobals->cudaOps.cuCtxDestroy_v2(memGlobals->cuCtx);
         if (CUDA_SUCCESS != cuRes)
         {
             LOG_CUDA_ERROR_FOR_PLUGIN(memGlobals->cudaCommon,
@@ -438,14 +456,14 @@ int mem_init(mem_globals_p memGlobals, const dcgmDiagPluginEntityInfo_v1 &entity
 
     memGlobals->dcgmGpuIndex = entityInfo.entity.entityId;
 
-    cuRes = memGlobals->cudaOps->cuInit(0);
+    cuRes = memGlobals->cudaOps.cuInit(0);
     if (CUDA_SUCCESS != cuRes)
     {
         DcgmError d { memGlobals->dcgmGpuIndex };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cuInit");
-        std::string error = memGlobals->cudaCommon->AppendCudaDriverError("Unable to initialize CUDA library", cuRes);
+        std::string error = memGlobals->cudaCommon.AppendCudaDriverError("Unable to initialize CUDA library", cuRes);
         d.AddDetail(fmt::format(
-            "{} {}. {}", error, memGlobals->cudaCommon->GetAdditionalCuInitDetail(cuRes), RUN_CUDA_KERNEL_REC));
+            "{} {}. {}", error, memGlobals->cudaCommon.GetAdditionalCuInitDetail(cuRes), RUN_CUDA_KERNEL_REC));
         memGlobals->memory->AddError(memGlobals->memory->GetMemoryTestName(), d);
         return 1;
     }
@@ -484,7 +502,7 @@ int mem_init(mem_globals_p memGlobals, const dcgmDiagPluginEntityInfo_v1 &entity
     int cudaDeviceOrdinal = static_cast<int>(memGlobals->cuDevice);
 
     // Clean up resources before context creation
-    cudaError_t cudaResult = memGlobals->cudaOps->cudaSetDevice(cudaDeviceOrdinal);
+    cudaError_t cudaResult = memGlobals->cudaOps.cudaSetDevice(cudaDeviceOrdinal);
     if (cudaResult != cudaSuccess)
     {
         LOG_CUDA_ERROR_FOR_PLUGIN(memGlobals->cudaCommon,
@@ -496,7 +514,7 @@ int mem_init(mem_globals_p memGlobals, const dcgmDiagPluginEntityInfo_v1 &entity
         return 1;
     }
 
-    cudaResult = memGlobals->cudaOps->cudaDeviceReset();
+    cudaResult = memGlobals->cudaOps.cudaDeviceReset();
     if (cudaResult != cudaSuccess)
     {
         LOG_CUDA_ERROR_FOR_PLUGIN(memGlobals->cudaCommon,
@@ -508,7 +526,7 @@ int mem_init(mem_globals_p memGlobals, const dcgmDiagPluginEntityInfo_v1 &entity
         return 1;
     }
 
-    cuRes = memGlobals->cudaOps->cuCtxCreate_v2(&memGlobals->cuCtx, 0, memGlobals->cuDevice);
+    cuRes = memGlobals->cudaOps.cuCtxCreate_v2(&memGlobals->cuCtx, 0, memGlobals->cuDevice);
     if (CUDA_SUCCESS != cuRes)
     {
         LOG_CUDA_ERROR_FOR_PLUGIN(memGlobals->cudaCommon,
@@ -529,10 +547,10 @@ int main_entry(const dcgmDiagPluginEntityInfo_v1 &entityInfo,
                Memory *memory,
                TestParameters *tp,
                dcgmHandle_t handle,
-               DcgmNs::DcgmOpsAnyPtr dcgmOps,
-               CudaOpsAnyPtr cudaOps,
-               CudaCommonAnyPtr cudaCommon,
-               NvvsCommon *nvvsCommon)
+               DcgmNs::DcgmOpsAnyRef dcgmOps,
+               CudaOpsAnyRef cudaOps,
+               CudaCommonAnyRef cudaCommon,
+               NvvsCommon &nvvsCommon)
 {
     nvvsPluginResult_t result;
     int st;
@@ -585,7 +603,7 @@ int main_entry(const dcgmDiagPluginEntityInfo_v1 &entityInfo,
         return 1;
     }
 
-    if (eccCurrentVal.value.i64 == 0)
+    if (static_cast<double>(eccCurrentVal.value.i64) == ErrorThresholdValue(nvvsCommon, Thresholds::c_eccMode))
     {
         std::stringstream ss;
         DcgmError d { memGlobals->dcgmGpuIndex };
@@ -644,7 +662,7 @@ int main_entry(const dcgmDiagPluginEntityInfo_v1 &entityInfo,
 
     if (main_should_stop)
     {
-        memGlobals->memory->SetResult(memGlobals->memory->GetMemoryTestName(), NVVS_RESULT_SKIP);
+        memGlobals->memory->SetResultForStop(memGlobals->memory->GetMemoryTestName());
     }
     else
     {

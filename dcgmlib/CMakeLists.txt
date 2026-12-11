@@ -24,6 +24,7 @@ target_compile_definitions(dcgm_interface INTERFACE
 )
 
 target_link_libraries(dcgm_interface INTERFACE $<BUILD_INTERFACE:sdk_nvml_interface>)
+target_link_libraries(dcgm_interface INTERFACE $<BUILD_INTERFACE:error_thresholds>)
 
 install(
     FILES

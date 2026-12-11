@@ -64,9 +64,9 @@ bool WaitForPublishedLoad(MockFieldWorkerDutyCycleSync &sync, CudaWorkerThread &
 struct CudaWorkerThreadFixture
 {
     MockCudaOps cudaOps;
-    std::unique_ptr<MockFieldWorkerFactory> mockFactory = std::make_unique<MockFieldWorkerFactory>(&cudaOps);
+    std::unique_ptr<MockFieldWorkerFactory> mockFactory = std::make_unique<MockFieldWorkerFactory>(cudaOps);
     MockFieldWorkerFactory *factoryPtr { mockFactory.get() };
-    std::unique_ptr<CudaWorkerThread> worker = std::make_unique<CudaWorkerThread>(&cudaOps, std::move(mockFactory));
+    std::unique_ptr<CudaWorkerThread> worker = std::make_unique<CudaWorkerThread>(cudaOps, std::move(mockFactory));
 };
 } // namespace
 
@@ -113,6 +113,19 @@ SCENARIO_METHOD(CudaWorkerThreadFixture, "CudaWorkerThread manages active worklo
                 CAPTURE(worker->GetCurrentAchievedLoad());
                 REQUIRE(WaitForPublishedLoad(factoryPtr->m_dutyCycleSync, *worker, 0.4));
                 CHECK_THAT(worker->GetCurrentAchievedLoad(), WithinAbs(0.4, 0.000001));
+            }
+        }
+
+        WHEN("an NVLink peer is selected")
+        {
+            worker->SetPeerByBusId("0000:65:00.0");
+            worker->SetWorkloadAndTarget(DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, 0.5, true);
+
+            THEN("the factory receives the selected peer")
+            {
+                REQUIRE(factoryPtr->m_createCalls.size() == 1);
+                CHECK(factoryPtr->m_createCalls.back().fieldId == DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND);
+                CHECK(factoryPtr->m_createCalls.back().cudaPeerBusId == "0000:65:00.0");
             }
         }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -176,17 +176,17 @@ int main(int /* argc */, char ** /* argv */)
     {
         std::cout << "PID Info\n";
         std::cout << "Start Time timestamp: "
-                  << (DCGM_INT64_IS_BLANK(pidInfo.summary.startTime) ? -1 : pidInfo.summary.startTime) << std::endl;
+                  << (DCGM_FP64_IS_BLANK(pidInfo.summary.startTime) ? -1 : pidInfo.summary.startTime) << std::endl;
         std::cout << "End Time timestamp: "
-                  << (DCGM_INT64_IS_BLANK(pidInfo.summary.endTime) ? -1 : pidInfo.summary.endTime) << std::endl;
+                  << (DCGM_FP64_IS_BLANK(pidInfo.summary.endTime) ? -1 : pidInfo.summary.endTime) << std::endl;
         std::cout << "Energy Consumed: "
-                  << (DCGM_INT64_IS_BLANK(pidInfo.summary.energyConsumed) ? -1 : pidInfo.summary.energyConsumed)
+                  << (DCGM_FP64_IS_BLANK(pidInfo.summary.energyConsumed) ? -1 : pidInfo.summary.energyConsumed)
                   << std::endl;
         std::cout << "Max GPU Memory Used: "
                   << (DCGM_INT64_IS_BLANK(pidInfo.summary.maxGpuMemoryUsed) ? -1 : pidInfo.summary.maxGpuMemoryUsed)
                   << std::endl;
         std::cout << "Average Memory Utilization: "
-                  << (DCGM_INT32_IS_BLANK(pidInfo.summary.memoryUtilization.average)
+                  << (DCGM_FP64_IS_BLANK(pidInfo.summary.memoryUtilization.average)
                           ? -1
                           : pidInfo.summary.memoryUtilization.average)
                   << std::endl;

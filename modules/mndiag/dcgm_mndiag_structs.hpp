@@ -37,6 +37,7 @@ constexpr std::string_view ENV_MNNVBANDWIDTH_PATH = "DCGM_MNDIAG_MNNVBANDWIDTH_P
 constexpr std::string_view ENV_SUPPORTED_SKUS     = "DCGM_MNDIAG_SUPPORTED_SKUS";
 constexpr std::string_view ENV_ALLOW_RUN_AS_ROOT  = "DCGM_MPIRUN_ALLOW_RUN_AS_ROOT";
 constexpr std::string_view ENV_NVLOOM_PATH        = "DCGM_MNDIAG_NVLOOM_PATH";
+constexpr std::string_view ENV_UBERGEMM2_PATH     = "DCGM_MNDIAG_UBERGEMM2_PATH";
 
 //! Default paths
 constexpr std::string_view DEFAULT_MPIRUN_PATH             = "/usr/bin/mpirun";
@@ -44,6 +45,7 @@ constexpr std::array<std::string_view, 3> TRUSTED_IP_PATHS = { "/sbin/ip", "/usr
 constexpr std::string_view DEFAULT_MNUBERGEMM_BIN          = "mnubergemm";
 constexpr std::string_view DEFAULT_NVLOOM_BIN              = "nvloom_cli";
 constexpr std::string_view DEFAULT_NVBANDWIDTH_BINARY      = "mnnvbandwidth";
+constexpr std::string_view DEFAULT_UBERGEMM2_BIN           = "ubergemm2";
 
 //! Default CUDA versions
 constexpr std::array<int, 2> CUDA_VERSIONS_SUPPORTED = { 13, 12 };
@@ -177,10 +179,20 @@ struct dcgm_mndiag_msg_run_params_v2
     dcgm_module_command_header_t header; //!< Command header
     dcgmMultinodeRunParams_v2 runParams;
 };
-using dcgm_mndiag_msg_run_params_t = dcgm_mndiag_msg_run_params_v2;
+
+/**
+ * Message structure for parameter broadcasting commands with the session UID and workload file.
+ */
+struct dcgm_mndiag_msg_run_params_v3
+{
+    dcgm_module_command_header_t header; //!< Command header
+    dcgmMultinodeRunParams_v3 runParams;
+};
+using dcgm_mndiag_msg_run_params_t = dcgm_mndiag_msg_run_params_v3;
 #define dcgm_mndiag_msg_run_params_version1 MAKE_DCGM_VERSION(dcgm_mndiag_msg_run_params_v1, 1)
 #define dcgm_mndiag_msg_run_params_version2 MAKE_DCGM_VERSION(dcgm_mndiag_msg_run_params_v2, 2)
-#define dcgm_mndiag_msg_run_params_version  dcgm_mndiag_msg_run_params_version2
+#define dcgm_mndiag_msg_run_params_version3 MAKE_DCGM_VERSION(dcgm_mndiag_msg_run_params_v3, 3)
+#define dcgm_mndiag_msg_run_params_version  dcgm_mndiag_msg_run_params_version3
 
 /**
  * @brief Message structure for node info command
@@ -199,9 +211,18 @@ struct dcgm_mndiag_msg_node_info_v2
     dcgm_module_command_header_t header; //!< Command header
     dcgmMultinodeNodeInfo_v2 nodeInfo;
 };
-using dcgm_mndiag_msg_node_info_t = dcgm_mndiag_msg_node_info_v2;
+/**
+ * Message structure for node info command with the host's self-reported hostname.
+ */
+struct dcgm_mndiag_msg_node_info_v3
+{
+    dcgm_module_command_header_t header; //!< Command header
+    dcgmMultinodeNodeInfo_v3 nodeInfo;
+};
+using dcgm_mndiag_msg_node_info_t = dcgm_mndiag_msg_node_info_v3;
 #define dcgm_mndiag_msg_node_info_version1 MAKE_DCGM_VERSION(dcgm_mndiag_msg_node_info_v1, 1)
 #define dcgm_mndiag_msg_node_info_version2 MAKE_DCGM_VERSION(dcgm_mndiag_msg_node_info_v2, 2)
-#define dcgm_mndiag_msg_node_info_version  dcgm_mndiag_msg_node_info_version2
+#define dcgm_mndiag_msg_node_info_version3 MAKE_DCGM_VERSION(dcgm_mndiag_msg_node_info_v3, 3)
+#define dcgm_mndiag_msg_node_info_version  dcgm_mndiag_msg_node_info_version3
 
 #endif // DCGM_MNDIAG_STRUCTS_HPP

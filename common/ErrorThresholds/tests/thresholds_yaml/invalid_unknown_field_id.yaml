@@ -1,0 +1,10 @@
+spec: dcgm-error-thresholds-v1
+version: "1.0"
+common_thresholds:
+  volatile_dbe:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_NOT_A_FIELD
+    metadata:
+      system: memory
+      severity: isolate

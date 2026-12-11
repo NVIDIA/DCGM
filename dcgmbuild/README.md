@@ -2,6 +2,9 @@
 
 ## Structure
 
+# Building
+Run `build.sh`. See its help text for details.
+
 ### dockerfiles
 Dockerfiles describing how to generate container images related to dcgmbuild
 

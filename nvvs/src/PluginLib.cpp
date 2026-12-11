@@ -15,7 +15,8 @@
  */
 #include "PluginInterface.h"
 #include <DcgmLogging.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
+#include <Defer.hpp>
 #include <HangDetectMonitor.h>
 #include <NvvsCommon.h>
 #include <PluginLib.h>
@@ -23,6 +24,7 @@
 #include <UniquePtrUtil.h>
 
 #include <dlfcn.h>
+#include <string_view>
 
 
 namespace
@@ -51,7 +53,7 @@ std::unique_ptr<dcgmDiagPluginEntityList_v1> PopulateEntityList(
 } //namespace
 
 /*****************************************************************************/
-PluginLib::PluginLib(DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon)
+PluginLib::PluginLib(DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon)
     : m_pluginPtr(nullptr)
     , m_initialized(false)
     , m_getPluginInterfaceVersionCB(nullptr)
@@ -364,7 +366,7 @@ dcgmReturn_t PluginLib::InitializePlugin(dcgmHandle_t handle, int pluginId)
                              GetLoggerSeverity(BASE_LOGGER),
                              DcgmLoggingGetCallback(),
                              &pluginAttr,
-                             m_nvvsCommon,
+                             &m_nvvsCommon,
                              m_coreFunctionality.GetHangDetectMonitor());
 
         if (ret == DCGM_ST_OK)
@@ -497,11 +499,24 @@ std::string PluginLib::SetIgnoreErrorCodesParam(std::vector<dcgmDiagPluginTestPa
     return "";
 }
 
-void PluginLib::RunTest(std::string const &testName,
-                        std::vector<dcgmDiagPluginEntityInfo_v1> const &entityInfos,
-                        unsigned int timeout,
-                        TestParameters *tp)
+dcgmReturn_t PluginLib::RunTest(std::string const &testName,
+                                std::vector<dcgmDiagPluginEntityInfo_v1> const &entityInfos,
+                                unsigned int timeout,
+                                TestParameters *tp)
 {
+    auto const recordError = [this, &testName](DcgmError const &de, std::string_view msg) {
+        dcgmDiagErrorDetail_v2 error {};
+        error.gpuId    = de.GetGpuId();
+        error.code     = de.GetCode();
+        error.category = de.GetCategory();
+        error.severity = de.GetSeverity();
+
+        auto const result = fmt::format_to_n(error.msg, sizeof(error.msg) - 1, "{}", msg);
+        *result.out       = '\0';
+        log_error(msg);
+        m_tests.at(testName).AddError(error);
+    };
+
     std::unique_ptr<dcgmDiagPluginEntityList_v1> pEntityList = PopulateEntityList(entityInfos);
     std::vector<dcgmDiagPluginTestParameter_t> parameters;
     if (tp != nullptr)
@@ -514,25 +529,14 @@ void PluginLib::RunTest(std::string const &testName,
     {
         DcgmError de { DcgmError::GpuIdTag::Unknown };
         de.SetCode(DCGM_FR_DCGM_API);
-
-        dcgmDiagErrorDetail_v2 error;
-        error.gpuId    = de.GetGpuId();
-        error.code     = de.GetCode();
-        error.category = de.GetCategory();
-        error.severity = de.GetSeverity();
-
-        log_error("failed to prepare entity list for testing");
-        std::string errorMsg("DCGM error during entity list preparation");
-        SafeCopyTo(error.msg, errorMsg.c_str());
-        log_error(errorMsg);
-        m_tests.at(testName).AddError(error);
-        return;
+        recordError(de, "DCGM error during entity list preparation");
+        return DCGM_ST_BADPARAM;
     }
 
     dcgmDiagPluginTestParameter_t failEarly;
     dcgmDiagPluginTestParameter_t failCheckInterval;
     SafeCopyTo(failEarly.parameterName, FAIL_EARLY);
-    if (m_nvvsCommon->failEarly)
+    if (m_nvvsCommon.failEarly)
     {
         SafeCopyTo(failEarly.parameterValue, "true");
     }
@@ -544,60 +548,61 @@ void PluginLib::RunTest(std::string const &testName,
     parameters.push_back(failEarly);
 
     SafeCopyTo(failCheckInterval.parameterName, FAIL_CHECK_INTERVAL);
-    SafeCopyTo(failCheckInterval.parameterValue, std::to_string(m_nvvsCommon->failCheckInterval).c_str());
+    SafeCopyTo(failCheckInterval.parameterValue, std::to_string(m_nvvsCommon.failCheckInterval).c_str());
     failCheckInterval.type = DcgmPluginParamFloat;
     parameters.push_back(failCheckInterval);
 
-    gpuIgnoreErrorCodeMap_t parsedIgnoreErrorCodeMap = m_nvvsCommon->parsedIgnoreErrorCodes;
+    gpuIgnoreErrorCodeMap_t parsedIgnoreErrorCodeMap = m_nvvsCommon.parsedIgnoreErrorCodes;
     std::string errStr                               = SetIgnoreErrorCodesParam(
-        parameters, m_nvvsCommon->ignoreErrorCodesString, parsedIgnoreErrorCodeMap, GetGpuIds(entityInfos));
+        parameters, m_nvvsCommon.ignoreErrorCodesString, parsedIgnoreErrorCodeMap, GetGpuIds(entityInfos));
     if (!errStr.empty())
     {
         DcgmError de { DcgmError::GpuIdTag::Unknown };
         de.SetCode(DCGM_FR_BAD_PARAMETER);
-
-        dcgmDiagErrorDetail_v2 errStruct;
-        errStruct.gpuId    = de.GetGpuId();
-        errStruct.code     = de.GetCode();
-        errStruct.category = de.GetCategory();
-        errStruct.severity = de.GetSeverity();
-        SafeCopyTo(errStruct.msg, errStr.c_str());
-        log_error(errStr);
-        m_tests.at(testName).AddError(errStruct);
-        return;
+        recordError(de, errStr);
+        return DCGM_ST_BADPARAM;
     }
     m_coreFunctionality.SetRecorderIgnoreErrorCodes(parsedIgnoreErrorCodeMap);
 
     unsigned int numParameters                 = parameters.size();
     const dcgmDiagPluginTestParameter_t *parms = parameters.data();
 
-    // We don't need to set this up for the software, eud, or cpu_sdc plugin
-    if (m_pluginName != SW_PLUGIN_NAME && m_pluginName != EUD_PLUGIN_NAME && m_pluginName != CPU_SDC_PLUGIN_NAME)
+    // We don't need to set this up for the software, eud, cpu_sdc, or nic_eud plugin
+    if (m_pluginName != SW_PLUGIN_NAME && m_pluginName != EUD_PLUGIN_NAME && m_pluginName != CPU_SDC_PLUGIN_NAME
+        && m_pluginName != NIC_EUD_PLUGIN_NAME)
     {
         dcgmReturn_t dcgmRet = m_coreFunctionality.PluginPreStart(m_statFieldIds, entityInfos, m_pluginName);
         if (dcgmRet != DCGM_ST_OK)
         {
             DcgmError de { DcgmError::GpuIdTag::Unknown };
             de.SetCode(DCGM_FR_DCGM_API);
-
-            dcgmDiagErrorDetail_v2 error;
-            error.gpuId    = de.GetGpuId();
-            error.code     = de.GetCode();
-            error.category = de.GetCategory();
-            error.severity = de.GetSeverity();
-
-            std::string errorMsg(fmt::format("DCGM error during plugin setup: ({}) {}", dcgmRet, errorString(dcgmRet)));
-            snprintf(error.msg, sizeof(error.msg), "%s", errorMsg.c_str());
-            log_error(errorMsg);
-            m_tests.at(testName).AddError(error);
-            return;
+            recordError(de, fmt::format("DCGM error during plugin setup: ({}) {}", dcgmRet, errorString(dcgmRet)));
+            return dcgmRet;
         }
     }
 
-    if (ShouldEnableHangDetection())
+    bool runCompleted = false;
+    DcgmNs::Defer cleanupFailedRun([&] {
+        if (!runCompleted && m_pluginName != SW_PLUGIN_NAME && m_pluginName != EUD_PLUGIN_NAME
+            && m_pluginName != CPU_SDC_PLUGIN_NAME && m_pluginName != NIC_EUD_PLUGIN_NAME)
+        {
+            auto customStats    = m_tests.at(testName).GetCustomStats();
+            auto testParameters = m_tests.at(testName).GetTestParameters();
+            m_coreFunctionality.PluginEnded(GetFullLogFileName(), testParameters, GetResult(testName), customStats);
+        }
+    });
+
+    bool const hangDetectArmed = ShouldEnableHangDetection();
+    if (hangDetectArmed)
     {
         HangDetectRegisterTask();
     }
+    DcgmNs::Defer unregisterHangDetect([this, hangDetectArmed] {
+        if (hangDetectArmed)
+        {
+            HangDetectUnregisterTask();
+        }
+    });
 
     /********************************************************************/
     /*
@@ -605,79 +610,63 @@ void PluginLib::RunTest(std::string const &testName,
      */
     try
     {
-        m_runTestCB(testName.c_str(), timeout, numParameters, parms, pEntityList.get(), m_userData);
-    }
-    catch (std::runtime_error &e)
-    {
-        dcgmDiagErrorDetail_v2 error;
-        error.code  = 1;
-        error.gpuId = -1;
-        snprintf(error.msg, sizeof(error.msg), "Caught an exception while trying to execute the test: %s", e.what());
-        m_tests.at(testName).AddError(error);
-        DCGM_LOG_ERROR << "Caught exception from plugin " << GetName()
-                       << " while attempting to execute the test: " << e.what();
-        return;
+        dcgmReturn_t const ret
+            = m_runTestCB(testName.c_str(), timeout, numParameters, parms, pEntityList.get(), m_userData);
+        if (ret != DCGM_ST_OK)
+        {
+            DcgmError de { DcgmError::GpuIdTag::Unknown };
+            de.SetCode(DCGM_FR_DCGM_API);
+            recordError(de, fmt::format("Plugin RunTest failed: ({}) {}", ret, errorString(ret)));
+            return ret;
+        }
     }
     catch (std::exception const &e)
     {
-        dcgmDiagErrorDetail_v2 error;
-        error.code  = 1;
-        error.gpuId = -1;
-        auto msg    = fmt::format("Caught an exception while trying to execute the test: {}", e.what());
-        SafeCopyTo(error.msg, msg.c_str());
-        m_tests.at(testName).AddError(error);
-        log_error(msg);
-        return;
+        DcgmError de { DcgmError::GpuIdTag::Unknown };
+        de.SetCode(DCGM_FR_INTERNAL);
+        recordError(de, fmt::format("Caught an exception while trying to execute the test: {}", e.what()));
+        return DCGM_ST_PLUGIN_EXCEPTION;
     }
     catch (...)
     {
-        dcgmDiagErrorDetail_v2 error;
-        error.code  = 1;
-        error.gpuId = -1;
-        SafeCopyTo(error.msg, "Caught an unknown exception while trying to execute the test");
-        m_tests.at(testName).AddError(error);
-        DCGM_LOG_ERROR << "Caught unknown exception from plugin " << GetName()
-                       << " while attempting to execute the test";
-        return;
+        DcgmError de { DcgmError::GpuIdTag::Unknown };
+        de.SetCode(DCGM_FR_INTERNAL);
+        recordError(de, "Caught an unknown exception while trying to execute the test");
+        return DCGM_ST_PLUGIN_EXCEPTION;
     }
 
-    if (ShouldEnableHangDetection())
-    {
-        HangDetectUnregisterTask();
-    }
-
+    runCompleted     = true;
+    dcgmReturn_t ret = DCGM_ST_OK;
     try
     {
         std::unique_ptr<dcgmDiagCustomStats_t> pCustomStats = std::make_unique<dcgmDiagCustomStats_t>();
         dcgmDiagCustomStats_t &customStats                  = *pCustomStats;
         do
         {
-            m_retrieveStatsCB(testName.c_str(), &customStats, m_userData);
+            ret = m_retrieveStatsCB(testName.c_str(), &customStats, m_userData);
+            if (ret != DCGM_ST_OK)
+            {
+                DcgmError de { DcgmError::GpuIdTag::Unknown };
+                de.SetCode(DCGM_FR_DCGM_API);
+                recordError(de, fmt::format("Plugin RetrieveCustomStats failed: ({}) {}", ret, errorString(ret)));
+                break;
+            }
             m_tests.at(testName).AddCustomStats(customStats);
         } while (customStats.moreStats != 0);
     }
-    catch (std::runtime_error &e)
+    catch (std::exception const &e)
     {
-        dcgmDiagErrorDetail_v2 error;
-        error.code  = 1;
-        error.gpuId = -1;
-        snprintf(
-            error.msg, sizeof(error.msg), "Caught an exception while trying to retrieve custom stats: %s", e.what());
-        m_tests.at(testName).AddError(error);
-        DCGM_LOG_ERROR << "Caught exception from plugin " << GetName()
-                       << " while attempting to retrieve custom stats: " << e.what();
-        return;
+        DcgmError de { DcgmError::GpuIdTag::Unknown };
+        de.SetCode(DCGM_FR_INTERNAL);
+        recordError(de, fmt::format("Caught an exception while trying to retrieve custom stats: {}", e.what()));
+        ret = DCGM_ST_PLUGIN_EXCEPTION;
     }
     catch (...)
     {
-        DCGM_LOG_ERROR << "Caught unknown exception from plugin " << GetName()
-                       << " while attempting to retrieve custom stats";
-        dcgmDiagErrorDetail_v2 error;
-        error.code  = 1;
-        error.gpuId = -1;
-        snprintf(error.msg, sizeof(error.msg), "Caught an unknown exception while trying to retrieve custom stats.");
-        m_tests.at(testName).AddError(error);
-        return;
+        DcgmError de { DcgmError::GpuIdTag::Unknown };
+        de.SetCode(DCGM_FR_INTERNAL);
+        recordError(de, "Caught an unknown exception while trying to retrieve custom stats.");
+        ret = DCGM_ST_PLUGIN_EXCEPTION;
     }
 
     try
@@ -685,36 +674,47 @@ void PluginLib::RunTest(std::string const &testName,
         auto pEntityResults                     = MakeUniqueZero<dcgmDiagEntityResults_v2>();
         dcgmDiagEntityResults_v2 &entityResults = *(pEntityResults.get());
 
-        m_retrieveResultsCB(testName.c_str(), &entityResults, m_userData);
+        auto const resultsRet = m_retrieveResultsCB(testName.c_str(), &entityResults, m_userData);
+        if (resultsRet != DCGM_ST_OK)
+        {
+            DcgmError de { DcgmError::GpuIdTag::Unknown };
+            de.SetCode(DCGM_FR_DCGM_API);
+            recordError(de, fmt::format("Plugin RetrieveResults failed: ({}) {}", resultsRet, errorString(resultsRet)));
+            if (ret == DCGM_ST_OK)
+            {
+                ret = resultsRet;
+            }
+        }
 
-        m_tests.at(testName).PopulateEntityResults(entityResults);
+        if (ret == DCGM_ST_OK)
+        {
+            m_tests.at(testName).PopulateEntityResults(entityResults);
+        }
     }
-    catch (std::runtime_error &e)
+    catch (std::exception const &e)
     {
-        dcgmDiagErrorDetail_v2 error;
-        error.code  = 1;
-        error.gpuId = -1;
-        snprintf(
-            error.msg, sizeof(error.msg), "Caught an exception while trying to retrieve the results: %s", e.what());
-        m_tests.at(testName).AddError(error);
-        DCGM_LOG_ERROR << "Caught exception from plugin " << GetName()
-                       << " while attempting to retrieve the results: " << e.what();
-        return;
+        DcgmError de { DcgmError::GpuIdTag::Unknown };
+        de.SetCode(DCGM_FR_INTERNAL);
+        recordError(de, fmt::format("Caught an exception while trying to retrieve the results: {}", e.what()));
+        if (ret == DCGM_ST_OK)
+        {
+            ret = DCGM_ST_PLUGIN_EXCEPTION;
+        }
     }
     catch (...)
     {
-        dcgmDiagErrorDetail_v2 error;
-        error.code  = 1;
-        error.gpuId = -1;
-        snprintf(error.msg, sizeof(error.msg), "Caught an unknown exception while trying to retrieve the results.");
-        m_tests.at(testName).AddError(error);
-        DCGM_LOG_ERROR << "Caught unknown exception from plugin " << GetName()
-                       << " while attempting to retrieve the results";
-        return;
+        DcgmError de { DcgmError::GpuIdTag::Unknown };
+        de.SetCode(DCGM_FR_INTERNAL);
+        recordError(de, "Caught an unknown exception while trying to retrieve the results.");
+        if (ret == DCGM_ST_OK)
+        {
+            ret = DCGM_ST_PLUGIN_EXCEPTION;
+        }
     }
 
-    // We don't write a stats file or perform these checks for the software, eud, or cpu_sdc plugin
-    if (m_pluginName != SW_PLUGIN_NAME && m_pluginName != EUD_PLUGIN_NAME && m_pluginName != CPU_SDC_PLUGIN_NAME)
+    // We don't write a stats file or perform these checks for the software, eud, cpu_sdc, or nic_eud plugin
+    if (m_pluginName != SW_PLUGIN_NAME && m_pluginName != EUD_PLUGIN_NAME && m_pluginName != CPU_SDC_PLUGIN_NAME
+        && m_pluginName != NIC_EUD_PLUGIN_NAME)
     {
         auto customStats    = m_tests.at(testName).GetCustomStats();
         auto testParameters = m_tests.at(testName).GetTestParameters();
@@ -757,19 +757,27 @@ void PluginLib::RunTest(std::string const &testName,
             m_tests.at(testName).AddInfo(infoStruct);
         }
     }
+
+    return ret;
 }
 
 /*****************************************************************************/
 std::string PluginLib::GetFullLogFileName() const
 {
-    std::string retStr = m_nvvsCommon->m_statsPath;
+    if (m_nvvsCommon.logFile.find('/') != std::string::npos || m_nvvsCommon.logFile.find('\0') != std::string::npos
+        || m_pluginName.find('/') != std::string::npos)
+    {
+        log_error("Statistics filename and plugin name must not contain path components");
+        return {};
+    }
+    std::string retStr = m_nvvsCommon.m_statsPath;
 
     /* Make sure path ends in a / */
     if (retStr.size() > 0 && retStr.at(retStr.size() - 1) != '/')
         retStr += "/";
 
     /* Add the base filename */
-    retStr += m_nvvsCommon->logFile;
+    retStr += m_nvvsCommon.logFile;
 
     std::string logFileTag = m_pluginName;
 
@@ -779,7 +787,7 @@ std::string PluginLib::GetFullLogFileName() const
         retStr += logFileTag;
     }
 
-    switch (m_nvvsCommon->logFileType)
+    switch (m_nvvsCommon.logFileType)
     {
         default: // Deliberate fall-through
         case NVVS_LOGFILE_TYPE_JSON:
@@ -888,7 +896,7 @@ bool PluginLib::ShouldEnableHangDetection() const
     /* Enable hang detection except for plugins where child processes or
      * worker thread waits could cause false positives. Children and worker
      * threads may be separately monitored for hang detection coverage. */
-    return GetName() != EUD_PLUGIN_NAME && GetName() != CPU_SDC_PLUGIN_NAME;
+    return GetName() != EUD_PLUGIN_NAME && GetName() != CPU_SDC_PLUGIN_NAME && GetName() != NIC_EUD_PLUGIN_NAME;
 }
 
 // Explicit template instantiations

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -319,8 +319,8 @@ int main(int /* argc */, char ** /* argv */)
 
     myGroupConfig.eccMode                         = DCGM_INT32_BLANK;
     myGroupConfig.perfState.syncBoost             = DCGM_INT32_BLANK;
-    myGroupConfig.perfState.targetClocks.memClock = DCGM_INT32_BLANK;
-    myGroupConfig.perfState.targetClocks.smClock  = DCGM_INT32_BLANK;
+    myGroupConfig.perfState.targetClocks.memClock = DCGM_INT64_BLANK;
+    myGroupConfig.perfState.targetClocks.smClock  = DCGM_INT64_BLANK;
     myGroupConfig.powerLimit.val                  = DCGM_INT32_BLANK;
     myGroupConfig.computeMode                     = DCGM_INT32_BLANK;
     myGroupConfig.gpuId                           = DCGM_INT32_BLANK;

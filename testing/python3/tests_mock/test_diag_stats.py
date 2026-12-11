@@ -18,11 +18,11 @@ import test_utils
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_with_nvml_injected_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()

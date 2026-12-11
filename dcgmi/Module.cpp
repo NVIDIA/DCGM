@@ -165,7 +165,7 @@ dcgmReturn_t Module::statusToStr(dcgmModuleStatus_t status, std::string &str)
     return DCGM_ST_BADPARAM;
 }
 
-Module::Module(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Module::Module(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -186,7 +186,7 @@ dcgmReturn_t Module::RunDenylistModule(dcgmHandle_t dcgmHandle, dcgmModuleId_t m
         return st;
     }
 
-    st = m_dcgmOps->dcgmModuleDenylist(dcgmHandle, moduleId);
+    st = m_dcgmOps.dcgmModuleDenylist(dcgmHandle, moduleId);
     if (st)
     {
         out.addHeader(STATUS ": " FAILURE);
@@ -210,7 +210,7 @@ dcgmReturn_t Module::RunListModule(dcgmHandle_t dcgmHandle, DcgmiOutput &out)
 
     memset(&statuses, 0, sizeof(statuses));
     statuses.version = dcgmModuleGetStatuses_version;
-    st               = m_dcgmOps->dcgmModuleGetStatuses(dcgmHandle, &statuses);
+    st               = m_dcgmOps.dcgmModuleGetStatuses(dcgmHandle, &statuses);
 
     if (st)
     {
@@ -244,7 +244,7 @@ dcgmReturn_t Module::RunListModule(dcgmHandle_t dcgmHandle, DcgmiOutput &out)
 DenylistModule::DenylistModule(const std::string &hostname,
                                const std::string &moduleName,
                                bool json,
-                               DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                               DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mModuleObj(dcgmOps)
     , mModuleName(moduleName)
@@ -348,7 +348,7 @@ dcgmReturn_t DenylistModule::DoExecuteConnectionFailure(dcgmReturn_t connectionS
 }
 
 /*****************************************************************************/
-ListModule::ListModule(const std::string &hostname, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+ListModule::ListModule(const std::string &hostname, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mModuleObj(dcgmOps)
 {

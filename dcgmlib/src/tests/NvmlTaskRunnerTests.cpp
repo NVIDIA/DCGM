@@ -448,19 +448,33 @@ TEST_CASE("NvmlTaskRunner: NvmlGpuInstanceGetComputeInstances")
     }
 }
 
-SCENARIO("NvmlTaskRunner: generated methods reject stale safe handles broadly")
+SCENARIO("NvmlTaskRunner: generated safe-handle methods reject unavailable execution")
 {
+    bool const saturatedQueue = GENERATE(false, true);
+    CAPTURE(saturatedQueue);
+
     TestNvmlTaskRunner tr;
-    tr.Start();
-    GIVEN("safe wrapper values from a future generation")
+    if (saturatedQueue)
     {
-        auto const staleGeneration = tr.GetGeneration() + 1;
-        SafeNvmlHandle device { reinterpret_cast<nvmlDevice_t>(0x1), 0, staleGeneration };
-        SafeNvmlHandle device2 { reinterpret_cast<nvmlDevice_t>(0x2), 1, staleGeneration };
-        SafeGpuInstance gpuInstance { reinterpret_cast<nvmlGpuInstance_t>(0x3), staleGeneration };
-        SafeComputeInstance computeInstance { reinterpret_cast<nvmlComputeInstance_t>(0x4), staleGeneration };
-        SafeVgpuInstance vgpuInstance { 5, staleGeneration };
-        SafeVgpuTypeId vgpuTypeId { 6, staleGeneration };
+        tr.SetQueueCapacity(1);
+        auto pendingTask
+            = tr.Enqueue(DcgmNs::make_task("held safe-handle queue saturation task", [] { return NVML_SUCCESS; }));
+        REQUIRE(pendingTask.has_value());
+    }
+    else
+    {
+        tr.Start();
+    }
+
+    GIVEN("safe wrapper values for the unavailable execution mode")
+    {
+        auto const generation = tr.GetGeneration() + (saturatedQueue ? 0 : 1);
+        SafeNvmlHandle device { reinterpret_cast<nvmlDevice_t>(0x1), 0, generation };
+        SafeNvmlHandle device2 { reinterpret_cast<nvmlDevice_t>(0x2), 1, generation };
+        SafeGpuInstance gpuInstance { reinterpret_cast<nvmlGpuInstance_t>(0x3), generation };
+        SafeComputeInstance computeInstance { reinterpret_cast<nvmlComputeInstance_t>(0x4), generation };
+        SafeVgpuInstance vgpuInstance { 5, generation };
+        SafeVgpuTypeId vgpuTypeId { 6, generation };
 
         unsigned int uintValue        = 0;
         unsigned int uintValue2       = 0;
@@ -550,7 +564,7 @@ SCENARIO("NvmlTaskRunner: generated methods reject stale safe handles broadly")
 
         WHEN("generated safe-handle methods are called")
         {
-            THEN("each stale-generation call rejects the handle before invoking real NVML")
+            THEN("each call rejects unavailable execution before invoking real NVML")
             {
                 check(
                     "NvmlDeviceGetClockInfo",

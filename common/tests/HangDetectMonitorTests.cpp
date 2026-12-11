@@ -22,12 +22,16 @@
 
 #include <atomic>
 #include <catch2/catch_all.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <expected>
 #include <mutex>
 #include <optional>
 #include <sys/types.h>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -249,6 +253,26 @@ public:
         : HangDetectMonitor(detector, std::chrono::milliseconds(50), std::chrono::minutes(5))
     {}
 
+    using HangDetectMonitor::CollectTaskUpdates;
+    using HangDetectMonitor::HangDetectMonitor;
+
+    /**
+     * Save watch snapshots so the next CollectTaskUpdates call sees them.
+     *
+     * Matches how CheckTasks writes watches back after a check.
+     *
+     * @param[in] updates Watch snapshots keyed by process and optional thread.
+     * @note Takes m_mutex.
+     */
+    void StoreTaskWatches(std::vector<std::pair<PidTidPair, HangDetectMonitor::TaskWatch>> const &updates)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto const &[key, watch] : updates)
+        {
+            m_taskWatches[key] = watch;
+        }
+    }
+
     HangDetectHandler *GetHandler() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -258,7 +282,6 @@ public:
     using HangDetectMonitor::m_checkExecutionCount;
 
 private:
-    using HangDetectMonitor::HangDetectMonitor;
     using HangDetectMonitor::m_handler;
 };
 
@@ -674,5 +697,131 @@ TEST_CASE("HangDetectMonitor::Userspace Hang Reporting")
         REQUIRE_FALSE(noAdditionalReports);
 
         monitor.StopMonitoring();
+    }
+}
+
+class HangDetectMonitorCollectTaskUpdatesTestFixture
+{
+protected:
+    static constexpr auto checkInterval = std::chrono::milliseconds(1);
+    static constexpr auto expiryTime    = std::chrono::milliseconds(250);
+    pid_t const pid { 4242 };
+
+    HangDetectMonitorCollectTaskUpdatesTestFixture()
+        : monitor(detector, checkInterval, expiryTime)
+    {}
+
+    std::unordered_map<pid_t, std::unordered_set<pid_t>> MonitoredTasks(std::optional<pid_t> tid) const
+    {
+        std::unordered_map<pid_t, std::unordered_set<pid_t>> tasks;
+        if (tid.has_value())
+        {
+            tasks[pid].insert(*tid);
+        }
+        else
+        {
+            tasks.emplace(pid, std::unordered_set<pid_t> {});
+        }
+        return tasks;
+    }
+
+    HangDetectMonitor::TaskWatch Step(std::optional<pid_t> tid, std::chrono::steady_clock::time_point now)
+    {
+        auto updates = monitor.CollectTaskUpdates(MonitoredTasks(tid), now);
+        CAPTURE(now, updates.size());
+        REQUIRE(updates.size() == 1);
+        monitor.StoreTaskWatches(updates);
+        REQUIRE(updates.front().first.pid == pid);
+        REQUIRE(updates.front().first.tid == tid);
+        return updates.front().second;
+    }
+
+    MockHangDetect detector;
+    MockHangDetectMonitor monitor;
+};
+
+SCENARIO_METHOD(HangDetectMonitorCollectTaskUpdatesTestFixture,
+                "HangDetectMonitor: CollectTaskUpdates pause-resume-pause does not report threshold duration")
+{
+    auto const useThread           = GENERATE(false, true);
+    std::optional<pid_t> const tid = useThread ? std::optional<pid_t> { 5678 } : std::nullopt;
+    auto const t0                  = std::chrono::steady_clock::time_point(std::chrono::seconds(1000));
+    CAPTURE(useThread, tid, expiryTime);
+
+    GIVEN("a registered task whose hang checks are driven with an injected clock")
+    {
+        REQUIRE(detector.AddMonitoredTask(pid, tid) == DCGM_ST_OK);
+
+        WHEN("fingerprints match, then change before expiry, then match again")
+        {
+            detector.SetHungState(pid, tid, true);
+            auto const started = Step(tid, t0);
+
+            detector.SetHungState(pid, tid, false);
+            auto const resumed = Step(tid, t0 + 100ms);
+
+            detector.SetHungState(pid, tid, true);
+            auto const secondPause = Step(tid, t0 + 150ms);
+
+            auto const afterOriginalExpiry = Step(tid, t0 + 300ms);
+
+            THEN("a second pause shorter than expiry does not mark the task hung")
+            {
+                CHECK_FALSE(started.isHung);
+                CHECK_FALSE(resumed.isHung);
+                CHECK_FALSE(secondPause.isHung);
+                CHECK_FALSE(afterOriginalExpiry.isHung);
+            }
+
+            AND_WHEN("the second pause itself reaches expiry")
+            {
+                CHECK_FALSE(afterOriginalExpiry.isHung);
+                auto const secondPauseExpired = Step(tid, t0 + 150ms + expiryTime);
+
+                THEN("the production update marks the task hung so a report can be emitted")
+                {
+                    CHECK(secondPauseExpired.isHung);
+                    CHECK_FALSE(secondPauseExpired.hasReported);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(HangDetectMonitorCollectTaskUpdatesTestFixture,
+                "HangDetectMonitor: CollectTaskUpdates reports after a continuous stall reaches expiry")
+{
+    auto const useThread           = GENERATE(false, true);
+    std::optional<pid_t> const tid = useThread ? std::optional<pid_t> { 5678 } : std::nullopt;
+    auto const t0                  = std::chrono::steady_clock::time_point(std::chrono::seconds(2000));
+    CAPTURE(useThread, tid, expiryTime);
+
+    GIVEN("a registered task that stays fingerprint-static")
+    {
+        REQUIRE(detector.AddMonitoredTask(pid, tid) == DCGM_ST_OK);
+        detector.SetHungState(pid, tid, true);
+
+        WHEN("the injected clock advances without a fingerprint change")
+        {
+            auto const started   = Step(tid, t0);
+            auto const justBelow = Step(tid, t0 + expiryTime - std::chrono::milliseconds(1));
+
+            THEN("the task is not hung before expiry")
+            {
+                CHECK_FALSE(started.isHung);
+                CHECK_FALSE(justBelow.isHung);
+            }
+
+            AND_WHEN("the clock reaches expiry")
+            {
+                auto const expired = Step(tid, t0 + expiryTime);
+
+                THEN("the production update marks the task hung so a report can be emitted")
+                {
+                    CHECK(expired.isHung);
+                    CHECK_FALSE(expired.hasReported);
+                }
+            }
+        }
     }
 }

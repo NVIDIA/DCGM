@@ -1,0 +1,3 @@
+spec: dcgm-error-thresholds-v1
+version: [1, 2]
+common_thresholds: {}

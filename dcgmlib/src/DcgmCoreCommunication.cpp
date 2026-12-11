@@ -19,6 +19,7 @@
 #include <thread>
 #include <utility>
 
+#include <DcgmErrorThresholds.hpp>
 #include <DcgmStringHelpers.h>
 #include <dcgm_module_structs.h>
 
@@ -1172,30 +1173,6 @@ dcgmReturn_t DcgmCoreCommunication::ProcessGetServiceAccount(dcgm_module_command
     return DCGM_ST_OK;
 }
 
-dcgmReturn_t DcgmCoreCommunication::ProcessGetConfiguredLogFilePath(dcgm_module_command_header_t *header)
-{
-    if (header == nullptr || header->length != sizeof(dcgmCoreGetConfiguredLogFilePath_v1))
-    {
-        return DCGM_ST_BADPARAM;
-    }
-    if (auto const ret = DcgmModule::CheckVersion(header, dcgmCoreGetConfiguredLogFilePath_version1); ret != DCGM_ST_OK)
-    {
-        return ret;
-    }
-
-    dcgmCoreGetConfiguredLogFilePath_v1 query {};
-    auto const logFile = GetConfiguredLogFilePath();
-    if (logFile.empty() || logFile.size() >= sizeof(query.logFile))
-    {
-        return DCGM_ST_BADPARAM;
-    }
-
-    memcpy(&query, header, sizeof(query));
-    SafeCopyTo(query.logFile, logFile.c_str());
-    memcpy(header, &query, sizeof(query));
-    return DCGM_ST_OK;
-}
-
 dcgmReturn_t DcgmCoreCommunication::ProcessGetGpuInstanceHierarchy(dcgm_module_command_header_t *header)
 {
     if (header == nullptr || header->length != sizeof(dcgmCoreGetGpuInstanceHierarchy_t))
@@ -1482,6 +1459,92 @@ dcgmReturn_t DcgmCoreCommunication::ProcessChildProcessManagerReset(dcgm_module_
     query.ret = DcgmHostEngineHandler::Instance()->ChildProcessManagerReset();
 
     memcpy(header, &query, sizeof(query));
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t DcgmCoreCommunication::ProcessGetErrorThresholds(dcgm_module_command_header_t *header)
+{
+    if (header == nullptr)
+    {
+        return DCGM_ST_BADPARAM;
+    }
+
+    if (auto const ret = DcgmModule::CheckVersion(header, dcgmCoreGetErrorThresholds_version1); ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
+    /* Only the header comes from the request. Copying the response region back would let a caller's
+       response.count decide where the first threshold is written. The response may carry up to
+       DCGM_CORE_MAX_THRESHOLDS entries, which is too large for the stack, hence heap allocated. */
+    auto query    = std::make_unique<dcgmCoreGetErrorThresholds_t>();
+    query->header = *header;
+
+    auto const &thresholds = DcgmHostEngineHandler::Instance()->GetErrorThresholds().GetAllThresholds();
+    if (thresholds.size() > DCGM_CORE_MAX_THRESHOLDS)
+    {
+        log_error("The DCGM error-threshold YAML file holds {} threshold(s); at most {} can be provided to modules.",
+                  thresholds.size(),
+                  DCGM_CORE_MAX_THRESHOLDS);
+        return DCGM_ST_INSUFFICIENT_SIZE;
+    }
+
+    for (auto const &threshold : thresholds)
+    {
+        if (threshold.fieldIds.size() > DCGM_CORE_THRESHOLD_MAX_FIELD_IDS)
+        {
+            log_error("Threshold '{}' references {} field id(s); at most {} can be provided to modules.",
+                      threshold.name,
+                      threshold.fieldIds.size(),
+                      DCGM_CORE_THRESHOLD_MAX_FIELD_IDS);
+            return DCGM_ST_INSUFFICIENT_SIZE;
+        }
+        if (threshold.name.size() >= DCGM_CORE_THRESHOLD_NAME_LEN)
+        {
+            log_error("Threshold name '{}' is {} character(s); at most {} can be provided to modules.",
+                      threshold.name,
+                      threshold.name.size(),
+                      DCGM_CORE_THRESHOLD_NAME_LEN - 1);
+            return DCGM_ST_INSUFFICIENT_SIZE;
+        }
+
+        auto &entry = query->response.thresholds[query->response.count];
+        SafeCopyTo(entry.name, threshold.name.c_str());
+        entry.value        = threshold.value;
+        entry.fieldIdCount = static_cast<unsigned int>(threshold.fieldIds.size());
+        std::copy(threshold.fieldIds.begin(), threshold.fieldIds.end(), entry.fieldIds);
+        entry.comparison = static_cast<unsigned int>(threshold.comparison);
+        entry.system     = static_cast<unsigned int>(threshold.system);
+        entry.severity   = static_cast<unsigned int>(threshold.severity);
+        query->response.count++;
+    }
+
+    memcpy(header, query.get(), sizeof(*query));
+
+    return DCGM_ST_OK;
+}
+
+static_assert(DCGM_CORE_THRESHOLD_CHECKSUM_LEN == DcgmNs::ErrorThresholds::c_checksumLength + 1,
+              "The checksum field must hold the error-threshold's checksum plus a NUL.");
+
+dcgmReturn_t DcgmCoreCommunication::ProcessGetErrorThresholdsChecksum(dcgm_module_command_header_t *header)
+{
+    if (header == nullptr)
+    {
+        return DCGM_ST_BADPARAM;
+    }
+
+    dcgmReturn_t ret = DcgmModule::CheckVersion(header, dcgmCoreGetErrorThresholdsChecksum_version1);
+    if (ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
+    auto const &checksum = DcgmHostEngineHandler::Instance()->GetErrorThresholds().GetChecksum();
+    auto *query          = reinterpret_cast<dcgmCoreGetErrorThresholdsChecksum_t *>(header);
+
+    SafeCopyTo(query->response.checksum, checksum.c_str());
+
     return DCGM_ST_OK;
 }
 
@@ -1777,10 +1840,46 @@ dcgmReturn_t DcgmCoreCommunication::ProcessRequestInCore(dcgm_module_command_hea
             break;
         }
 
+        case DcgmCoreReqIdGetErrorThresholds:
+        {
+            ret = ProcessGetErrorThresholds(header);
+            break;
+        }
+
+        case DcgmCoreReqIdGetErrorThresholdsChecksum:
+        {
+            ret = ProcessGetErrorThresholdsChecksum(header);
+            break;
+        }
+
         default:
             DCGM_LOG_DEBUG << "Unhandled sub command " << header->subCommand << " received and ignored.";
             break;
     }
 
     return ret;
+}
+
+dcgmReturn_t DcgmCoreCommunication::ProcessGetConfiguredLogFilePath(dcgm_module_command_header_t *header)
+{
+    if (header == nullptr || header->length != sizeof(dcgmCoreGetConfiguredLogFilePath_v1))
+    {
+        return DCGM_ST_BADPARAM;
+    }
+    if (auto const ret = DcgmModule::CheckVersion(header, dcgmCoreGetConfiguredLogFilePath_version1); ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
+    dcgmCoreGetConfiguredLogFilePath_v1 query {};
+    auto const logFile = GetConfiguredLogFilePath();
+    if (logFile.empty() || logFile.size() >= sizeof(query.logFile))
+    {
+        return DCGM_ST_BADPARAM;
+    }
+
+    memcpy(&query, header, sizeof(query));
+    SafeCopyTo(query.logFile, logFile.c_str());
+    memcpy(header, &query, sizeof(query));
+    return DCGM_ST_OK;
 }

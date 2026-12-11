@@ -19,6 +19,7 @@
 
 #include "DcgmHostEngineHandler.h"
 
+#include "DcgmCMUtils.h"
 #include "DcgmCacheManagerAnyPtr.hpp"
 #include "DcgmCoreCommunication.h"
 #include "DcgmGroupManager.h"
@@ -51,12 +52,16 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <dlfcn.h> //dlopen, dlsym..etc
 #include <iostream>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
 
 
 #ifdef INJECTION_LIBRARY_AVAILABLE
@@ -66,6 +71,36 @@
 
 namespace
 {
+template <typename Enum>
+std::underlying_type_t<Enum> RawEnumValue(Enum const &value)
+{
+    std::underlying_type_t<Enum> rawValue;
+    std::memcpy(&rawValue, &value, sizeof(rawValue));
+    return rawValue;
+}
+
+dcgmReturn_t ValidateWatchPredefinedType(dcgmWatchPredefinedType_t const &watchPredefType,
+                                         dcgmWatchPredefinedType_t &validatedWatchPredefType)
+{
+    switch (RawEnumValue(watchPredefType))
+    {
+        case static_cast<std::underlying_type_t<dcgmWatchPredefinedType_t>>(DCGM_WATCH_PREDEF_INVALID):
+            validatedWatchPredefType = DCGM_WATCH_PREDEF_INVALID;
+            return DCGM_ST_OK;
+
+        case static_cast<std::underlying_type_t<dcgmWatchPredefinedType_t>>(DCGM_WATCH_PREDEF_PID):
+            validatedWatchPredefType = DCGM_WATCH_PREDEF_PID;
+            return DCGM_ST_OK;
+
+        case static_cast<std::underlying_type_t<dcgmWatchPredefinedType_t>>(DCGM_WATCH_PREDEF_JOB):
+            validatedWatchPredefType = DCGM_WATCH_PREDEF_JOB;
+            return DCGM_ST_OK;
+
+        default:
+            return DCGM_ST_BADPARAM;
+    }
+}
+
 auto const DCGM_HANGDETECT_DISABLE           = "DCGM_HANGDETECT_DISABLE";
 auto const DCGM_HANGDETECT_TERMINATE         = "DCGM_HANGDETECT_TERMINATE";
 auto const DCGM_HANGDETECT_EXPIRY_SEC        = "DCGM_HANGDETECT_EXPIRY_SEC";
@@ -464,7 +499,14 @@ dcgmReturn_t DcgmHostEngineHandler::HelperWatchPredefined(dcgmWatchPredefined_t 
         return ret;
     }
 
-    switch (watchPredef->watchPredefType)
+    dcgmWatchPredefinedType_t watchPredefType;
+    if (ValidateWatchPredefinedType(watchPredef->watchPredefType, watchPredefType) != DCGM_ST_OK)
+    {
+        DCGM_LOG_ERROR << "Invalid watchPredefType " << RawEnumValue(watchPredef->watchPredefType);
+        return DCGM_ST_BADPARAM;
+    }
+
+    switch (watchPredefType)
     {
         case DCGM_WATCH_PREDEF_PID: /* Intentional fall-through */
         case DCGM_WATCH_PREDEF_JOB:
@@ -472,8 +514,7 @@ dcgmReturn_t DcgmHostEngineHandler::HelperWatchPredefined(dcgmWatchPredefined_t 
             break;
 
         case DCGM_WATCH_PREDEF_INVALID:
-        default:
-            DCGM_LOG_ERROR << "Invalid watchPredefType " << watchPredef->watchPredefType;
+            DCGM_LOG_ERROR << "Invalid watchPredefType " << RawEnumValue(watchPredef->watchPredefType);
             return DCGM_ST_BADPARAM;
     }
 
@@ -1481,11 +1522,72 @@ std::optional<dcgm_link_t> ParseLinkEntityId(dcgm_field_eid_t entityId) noexcept
     }
 }
 
-bool DcgmHostEngineHandler::IsCoreModuleSubcommandDenied(const dcgm_module_command_header_t *moduleCommand)
+DcgmHostEngineHandler::InjectionApiState DcgmHostEngineHandler::GetInjectionApiState()
 {
-    static std::array<unsigned int, 2> constexpr DENY_LIST = { DCGM_CORE_SR_ATTACH_GPUS, DCGM_CORE_SR_DETACH_GPUS };
-    return moduleCommand->moduleId == DcgmModuleIdCore
-           && std::ranges::find(DENY_LIST, moduleCommand->subCommand) != DENY_LIST.end();
+    char const *value = std::getenv(INJECTION_APIS_ENV_VAR);
+    if (value == nullptr)
+    {
+        return InjectionApiState::Disabled;
+    }
+
+    if (std::string_view { value } == "1")
+    {
+        return InjectionApiState::Enabled;
+    }
+
+    log_warning("Invalid {} value '{}'. Expected '1'; injection APIs remain disabled.", INJECTION_APIS_ENV_VAR, value);
+    return InjectionApiState::Invalid;
+}
+
+bool DcgmHostEngineHandler::IsModuleCommandApproved(const dcgm_module_command_header_t *moduleCommand) const
+{
+    bool isInjectionApi = false;
+    switch (moduleCommand->moduleId)
+    {
+        case DcgmModuleIdCore:
+            switch (moduleCommand->subCommand)
+            {
+                case DCGM_CORE_SR_ATTACH_GPUS:
+                case DCGM_CORE_SR_DETACH_GPUS:
+                    return false;
+                case DCGM_CORE_SR_INJECT_FIELD_VALUE:
+                case DCGM_CORE_SR_SET_ENTITY_LINK_STATE:
+                case DCGM_CORE_SR_CREATE_FAKE_ENTITIES:
+                    isInjectionApi = true;
+                    break;
+                default:
+                    break;
+            }
+            break;
+
+        case DcgmModuleIdNvSwitch:
+            switch (moduleCommand->subCommand)
+            {
+                case DCGM_NVSWITCH_SR_CREATE_FAKE_SWITCH:
+                case DCGM_NVSWITCH_SR_SET_LINK_STATE:
+                    isInjectionApi = true;
+                    break;
+                default:
+                    break;
+            }
+            break;
+
+        case DcgmModuleIdSysmon:
+            switch (moduleCommand->subCommand)
+            {
+                case DCGM_SYSMON_SR_CREATE_FAKE_ENTITIES:
+                    isInjectionApi = true;
+                    break;
+                default:
+                    break;
+            }
+            break;
+
+        default:
+            break;
+    }
+
+    return !isInjectionApi || GetInjectionApiState() == InjectionApiState::Enabled;
 }
 
 dcgmReturn_t DcgmHostEngineHandler::ProcessModuleCommandMsg(dcgm_connection_id_t connectionId,
@@ -1516,13 +1618,6 @@ dcgmReturn_t DcgmHostEngineHandler::ProcessModuleCommandMsg(dcgm_connection_id_t
 
     auto moduleCommand = (dcgm_module_command_header_t *)msgBytes->data();
 
-    if (IsCoreModuleSubcommandDenied(moduleCommand))
-    {
-        log_debug("Rejecting client module command: subCommand {} is not available via public interfaces",
-                  moduleCommand->subCommand);
-        return DCGM_ST_NOT_SUPPORTED;
-    }
-
     /* Verify that we didn't get a malicious moduleCommand->length. This also implicitly
        checks that our message isn't larger than DCGM_PROTO_MAX_MESSAGE_SIZE
        since DcgmIpc checks that when it assembles messages from the socket stream. */
@@ -1550,6 +1645,21 @@ dcgmReturn_t DcgmHostEngineHandler::ProcessModuleCommandMsg(dcgm_connection_id_t
         return SendMessageViaIpc(connectionId, std::move(message));
     }
     moduleCommand = (dcgm_module_command_header_t *)msgBytes->data();
+
+    if (!IsModuleCommandApproved(moduleCommand))
+    {
+        log_debug("Rejecting client module command: moduleId {}, subCommand {} is not available via public interfaces",
+                  moduleCommand->moduleId,
+                  moduleCommand->subCommand);
+        if (moduleCommand->requestId == DCGM_REQUEST_ID_NONE)
+        {
+            moduleCommand->requestId = msgHeader->requestId;
+        }
+        moduleCommand->connectionId = connectionId;
+        message->UpdateMsgHdr(
+            DCGM_MSG_MODULE_COMMAND, moduleCommand->requestId, DCGM_ST_NOT_SUPPORTED, moduleCommand->length);
+        return SendMessageViaIpc(connectionId, std::move(message));
+    }
 
     if (moduleCommand->requestId == DCGM_REQUEST_ID_NONE)
         moduleCommand->requestId = msgHeader->requestId;
@@ -1680,7 +1790,7 @@ dcgmReturn_t DcgmHostEngineHandler::WatchHostEngineFields()
     fieldIds.push_back(DCGM_FI_DEV_SM_CLOCK);
     fieldIds.push_back(DCGM_FI_DEV_MEM_CLOCK);
     fieldIds.push_back(DCGM_FI_DEV_XID_ERROR);
-    fieldIds.push_back(DCGM_FI_DEV_COMPUTE_PIDS);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_COMPUTE_PIDS);
     fieldIds.push_back(DCGM_FI_DEV_GRAPHICS_PIDS);
     fieldIds.push_back(DCGM_FI_DEV_POWER_VIOLATION);
     fieldIds.push_back(DCGM_FI_DEV_THERMAL_VIOLATION);
@@ -1708,6 +1818,20 @@ dcgmReturn_t DcgmHostEngineHandler::WatchHostEngineFields()
     // reliability violation time
     // board violation time
     // low utilization time
+
+    /* PID statistics use base units. Keep legacy fields for job statistics. */
+    fieldIds.push_back(DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO);
+    fieldIds.push_back(DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_UTIL_RATIO);
+    fieldIds.push_back(DCGM_FI_DEV_MEMORY_UTIL_RATIO);
+    fieldIds.push_back(DCGM_FI_DEV_SM_CLOCK_HERTZ);
+    fieldIds.push_back(DCGM_FI_DEV_MEMORY_CLOCK_HERTZ);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_POWER_THROTTLE_SECONDS_TOTAL);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_LIMIT_THROTTLE_SECONDS_TOTAL);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_LOW_UTIL_THROTTLE_SECONDS_TOTAL);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_RELIABILITY_THROTTLE_SECONDS_TOTAL);
+    fieldIds.push_back(DCGM_FI_DEV_GPU_SYNC_BOOST_THROTTLE_SECONDS_TOTAL);
 
     dcgmReturn = mpFieldGroupManager->AddFieldGroup("DCGM_INTERNAL_JOB", fieldIds, &mFieldGroupPidAndJobStats, watcher);
     if (dcgmReturn != DCGM_ST_OK)
@@ -2417,6 +2541,13 @@ DcgmHostEngineHandler::DcgmHostEngineHandler(dcgmStartEmbeddedV2Params_v1 params
         throw std::runtime_error("Failed to apply module denylist.");
     }
 
+    auto const thresholdsPath = m_errorThresholds.GetThresholdsFilePath();
+    if (!thresholdsPath.has_value() || m_errorThresholds.Load(*thresholdsPath) != DCGM_ST_OK)
+    {
+        throw std::runtime_error(fmt::format("Failed to load the DCGM error-threshold YAML file: {}",
+                                             thresholdsPath.value_or("no file found")));
+    }
+
     m_nvmlSystemEventThread = std::make_unique<DcgmNvmlSystemEventThread>(*this);
 
     LoadNvml();
@@ -2457,7 +2588,7 @@ DcgmHostEngineHandler::DcgmHostEngineHandler(dcgmStartEmbeddedV2Params_v1 params
         }
     }
 
-    mpCacheManager                      = std::make_unique<DcgmCacheManager>();
+    mpCacheManager                      = std::make_unique<DcgmCacheManager>(m_usingInjectionNvml);
     DcgmCacheManagerAnyPtr cacheManager = mpCacheManager.AsAnyPtr();
     m_nvmlSystemEventThread->SetCacheManager(&mpCacheManager);
     m_nvmlSystemEventThread->SetHangDetectMonitor(m_monitor.get());
@@ -2755,6 +2886,9 @@ dcgmReturn_t DcgmHostEngineHandler::LoadModule(dcgmModuleId_t moduleId)
         m_modules[moduleId].status = DcgmModuleStatusFailed;
         dlclose(m_modules[moduleId].dlopenPtr);
         m_modules[moduleId].dlopenPtr = nullptr;
+        m_modules[moduleId].allocCB   = nullptr;
+        m_modules[moduleId].freeCB    = nullptr;
+        m_modules[moduleId].msgCB     = nullptr;
         return DCGM_ST_MODULE_NOT_LOADED;
     }
 
@@ -2800,8 +2934,16 @@ dcgmReturn_t DcgmHostEngineHandler::LoadModule(dcgmModuleId_t moduleId)
                 log_error("The module ({}){} will be unloaded", moduleId, moduleName);
 
                 m_modules[moduleId].status = DcgmModuleStatusFailed;
+                if (m_modules[moduleId].freeCB != nullptr && m_modules[moduleId].ptr != nullptr)
+                {
+                    m_modules[moduleId].freeCB(m_modules[moduleId].ptr);
+                }
+                m_modules[moduleId].ptr = nullptr;
                 dlclose(m_modules[moduleId].dlopenPtr);
                 m_modules[moduleId].dlopenPtr = nullptr;
+                m_modules[moduleId].allocCB   = nullptr;
+                m_modules[moduleId].freeCB    = nullptr;
+                m_modules[moduleId].msgCB     = nullptr;
                 return DCGM_ST_MODULE_NOT_LOADED;
             }
         }
@@ -3115,14 +3257,18 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
     dcgmDevicePidAccountingStats_t accountingInfo;
     long long startTime;
     long long endTime;
-    long long i64Val;
+    long long i64Val = DCGM_INT64_BLANK;
     DcgmcmSummaryType_t summaryTypes[DcgmcmSummaryTypeSize];
     int i;
-    double doubleVal;
+    double doubleVal   = DCGM_FP64_BLANK;
     const int Msamples = 10; /* Should match size of samples[] */
     dcgmcm_sample_t samples[Msamples];
-    dcgmStatSummaryInt32_t blankSummary32 = { DCGM_INT32_BLANK, DCGM_INT32_BLANK, DCGM_INT32_BLANK };
-    dcgmStatSummaryInt64_t blankSummary64 = { DCGM_INT64_BLANK, DCGM_INT64_BLANK, DCGM_INT64_BLANK };
+    dcgmStatSummaryFp64_t blankSummaryFp64 = { DCGM_FP64_BLANK, DCGM_FP64_BLANK, DCGM_FP64_BLANK };
+    dcgmStatSummaryInt64_t blankSummary64  = { DCGM_INT64_BLANK, DCGM_INT64_BLANK, DCGM_INT64_BLANK };
+
+    auto toSeconds = [](long long microseconds) {
+        return DCGM_INT64_IS_BLANK(microseconds) ? nvcmvalue_int64_to_double(microseconds) : microseconds / 1e6;
+    };
 
     if (!m_nvmlLoaded.load(std::memory_order_acquire))
     {
@@ -3183,16 +3329,16 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
     /* Initialize summary information */
     pidInfo->summary.pcieRxBandwidth      = blankSummary64;
     pidInfo->summary.pcieTxBandwidth      = blankSummary64;
-    pidInfo->summary.powerViolationTime   = DCGM_INT64_NOT_SUPPORTED;
-    pidInfo->summary.thermalViolationTime = DCGM_INT64_NOT_SUPPORTED;
-    pidInfo->summary.energyConsumed       = DCGM_INT64_BLANK;
+    pidInfo->summary.powerViolationTime   = DCGM_FP64_NOT_SUPPORTED;
+    pidInfo->summary.thermalViolationTime = DCGM_FP64_NOT_SUPPORTED;
+    pidInfo->summary.energyConsumed       = DCGM_FP64_BLANK;
     pidInfo->summary.pcieReplays          = 0;
-    pidInfo->summary.smUtilization        = blankSummary32;
-    pidInfo->summary.memoryUtilization    = blankSummary32;
+    pidInfo->summary.smUtilization        = blankSummaryFp64;
+    pidInfo->summary.memoryUtilization    = blankSummaryFp64;
     pidInfo->summary.eccSingleBit         = DCGM_INT32_BLANK;
     pidInfo->summary.eccDoubleBit         = 0;
-    pidInfo->summary.memoryClock          = blankSummary32;
-    pidInfo->summary.smClock              = blankSummary32;
+    pidInfo->summary.memoryClock          = blankSummary64;
+    pidInfo->summary.smClock              = blankSummary64;
 
     for (gpuIdIt = gpuIds.begin(); gpuIdIt != gpuIds.end(); ++gpuIdIt)
     {
@@ -3216,9 +3362,9 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
         pidInfo->numGpus++;
 
         startTime = (long long)accountingInfo.startTimestamp;
-        if (pidInfo->summary.startTime == 0 || startTime < pidInfo->summary.startTime)
+        if (pidInfo->summary.startTime == 0 || toSeconds(startTime) < pidInfo->summary.startTime)
         {
-            pidInfo->summary.startTime = startTime;
+            pidInfo->summary.startTime = toSeconds(startTime);
         }
 
 
@@ -3230,7 +3376,7 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
         else
         {
             endTime                  = (long long)(accountingInfo.startTimestamp + accountingInfo.activeTimeUsec);
-            pidInfo->summary.endTime = endTime;
+            pidInfo->summary.endTime = toSeconds(endTime);
         }
 
         singleInfo->startTime = pidInfo->summary.startTime;
@@ -3250,7 +3396,8 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
                                             nullptr);
         if (!DCGM_INT64_IS_BLANK(i64Val))
         {
-            singleInfo->energyConsumed = i64Val;
+            // Subtract millijoule counters before converting to preserve fractional joules.
+            singleInfo->energyConsumed = i64Val / 1000.0;
         }
         else
         {
@@ -3269,15 +3416,15 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
                                                nullptr);
             if (!DCGM_FP64_IS_BLANK(doubleVal))
             {
-                doubleVal /= 1000.0; /* convert from usec watts to milliwatt seconds */
+                doubleVal /= 1e6; /* Convert microsecond watts to joules. */
             }
-            singleInfo->energyConsumed = nvcmvalue_double_to_int64(doubleVal);
+            singleInfo->energyConsumed = doubleVal;
         }
 
         /* Update summary value, handling blank case */
-        if (!DCGM_INT64_IS_BLANK(singleInfo->energyConsumed))
+        if (!DCGM_FP64_IS_BLANK(singleInfo->energyConsumed))
         {
-            if (!DCGM_INT64_IS_BLANK(pidInfo->summary.energyConsumed))
+            if (!DCGM_FP64_IS_BLANK(pidInfo->summary.energyConsumed))
             {
                 pidInfo->summary.energyConsumed += singleInfo->energyConsumed;
             }
@@ -3300,6 +3447,19 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
                                   startTime,
                                   endTime);
 
+        // Keep the legacy watches so PID statistics do not require the profiling module.
+        // These fields report KB/s. Convert to bytes/s without changing blank values.
+        for (auto *bandwidth : { &singleInfo->pcieRxBandwidth, &singleInfo->pcieTxBandwidth })
+        {
+            for (auto *value : { &bandwidth->minValue, &bandwidth->maxValue, &bandwidth->average })
+            {
+                if (!DCGM_INT64_IS_BLANK(*value))
+                {
+                    *value = (*value < 0 || *value > (DCGM_INT64_BLANK - 1) / 1000) ? DCGM_INT64_BLANK : *value * 1000;
+                }
+            }
+        }
+
         summaryTypes[0] = DcgmcmSummaryTypeMaximum;
         mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
                                             singleInfo->gpuId,
@@ -3317,14 +3477,25 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
         }
 
 
-        HelperGetInt32StatSummary(
-            DCGM_FE_GPU, singleInfo->gpuId, DCGM_FI_DEV_GPU_UTIL, &singleInfo->smUtilization, startTime, endTime);
-        HelperGetInt32StatSummary(DCGM_FE_GPU,
-                                  singleInfo->gpuId,
-                                  DCGM_FI_DEV_MEM_COPY_UTIL,
-                                  &singleInfo->memoryUtilization,
-                                  startTime,
-                                  endTime);
+        for (auto const &[fieldId, summary] :
+             { std::pair { DCGM_FI_DEV_GPU_UTIL_RATIO, &singleInfo->smUtilization },
+               std::pair { DCGM_FI_DEV_MEMORY_UTIL_RATIO, &singleInfo->memoryUtilization } })
+        {
+            DcgmcmSummaryType_t utilizationSummaryTypes[]
+                = { DcgmcmSummaryTypeMinimum, DcgmcmSummaryTypeMaximum, DcgmcmSummaryTypeAverage };
+            double values[] = { DCGM_FP64_BLANK, DCGM_FP64_BLANK, DCGM_FP64_BLANK };
+            mpCacheManager->GetFp64SummaryData(DCGM_FE_GPU,
+                                               singleInfo->gpuId,
+                                               fieldId,
+                                               3,
+                                               utilizationSummaryTypes,
+                                               values,
+                                               startTime,
+                                               endTime,
+                                               nullptr,
+                                               nullptr);
+            *summary = { values[0], values[1], values[2] };
+        }
 
         summaryTypes[0] = DcgmcmSummaryTypeMaximum;
         mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
@@ -3343,11 +3514,15 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
             pidInfo->summary.eccDoubleBit += singleInfo->eccDoubleBit;
         }
 
-        HelperGetInt32StatSummary(
-            DCGM_FE_GPU, singleInfo->gpuId, DCGM_FI_DEV_SM_CLOCK, &singleInfo->smClock, startTime, endTime);
+        HelperGetInt64StatSummary(
+            DCGM_FE_GPU, singleInfo->gpuId, DCGM_FI_DEV_SM_CLOCK_HERTZ, &singleInfo->smClock, startTime, endTime);
 
-        HelperGetInt32StatSummary(
-            DCGM_FE_GPU, singleInfo->gpuId, DCGM_FI_DEV_MEM_CLOCK, &singleInfo->memoryClock, startTime, endTime);
+        HelperGetInt64StatSummary(DCGM_FE_GPU,
+                                  singleInfo->gpuId,
+                                  DCGM_FI_DEV_MEMORY_CLOCK_HERTZ,
+                                  &singleInfo->memoryClock,
+                                  startTime,
+                                  endTime);
 
         singleInfo->numXidCriticalErrors = Msamples;
         dcgmReturn                       = mpCacheManager->GetSamples(DCGM_FE_GPU,
@@ -3368,10 +3543,11 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
 
         for (i = 0; i < singleInfo->numXidCriticalErrors; i++)
         {
-            singleInfo->xidCriticalErrorsTs[i] = samples[i].timestamp;
+            singleInfo->xidCriticalErrorsTs[i] = toSeconds(samples[i].timestamp);
             if (pidInfo->summary.numXidCriticalErrors < (int)DCGM_ARRAY_CAPACITY(pidInfo->summary.xidCriticalErrorsTs))
             {
-                pidInfo->summary.xidCriticalErrorsTs[pidInfo->summary.numXidCriticalErrors] = samples[i].timestamp;
+                pidInfo->summary.xidCriticalErrorsTs[pidInfo->summary.numXidCriticalErrors]
+                    = toSeconds(samples[i].timestamp);
                 pidInfo->summary.numXidCriticalErrors++;
             }
         }
@@ -3380,7 +3556,7 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
         singleInfo->numOtherComputePids = (int)DCGM_ARRAY_CAPACITY(singleInfo->otherComputePids);
         dcgmReturn = mpCacheManager->GetUniquePidLists(DCGM_FE_GPU,
                                                        singleInfo->gpuId,
-                                                       DCGM_FI_DEV_COMPUTE_PIDS,
+                                                       DCGM_FI_DEV_GPU_COMPUTE_PIDS,
                                                        pidInfo->pid,
                                                        singleInfo->otherComputePids,
                                                        (unsigned int *)&singleInfo->numOtherComputePids,
@@ -3418,22 +3594,22 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
         pidInfo->summary.maxGpuMemoryUsed = (long long)accountingInfo.maxMemoryUsage;
 
         /* Get the unique utilization sample for PIDs from the utilization Sample */
-        dcgmProcessUtilSample_t smUtil[DCGM_MAX_PID_INFO_NUM];
-        unsigned int numUniqueSmSamples = DCGM_MAX_PID_INFO_NUM;
+        dcgmProcessUtilSample_t smUtil[DCGM_MAX_PID_INFO_NUM] = { { DCGM_FP64_BLANK, 0 } };
+        unsigned int numUniqueSmSamples                       = DCGM_MAX_PID_INFO_NUM;
         mpCacheManager->GetUniquePidUtilLists(DCGM_FE_GPU,
                                               singleInfo->gpuId,
-                                              DCGM_FI_DEV_GPU_UTIL_SAMPLES,
+                                              DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO,
                                               pidInfo->pid,
                                               smUtil,
                                               &numUniqueSmSamples,
                                               startTime,
                                               endTime);
 
-        dcgmProcessUtilSample_t memUtil[DCGM_MAX_PID_INFO_NUM];
-        unsigned int numUniqueMemSamples = DCGM_MAX_PID_INFO_NUM;
+        dcgmProcessUtilSample_t memUtil[DCGM_MAX_PID_INFO_NUM] = { { DCGM_FP64_BLANK, 0 } };
+        unsigned int numUniqueMemSamples                       = DCGM_MAX_PID_INFO_NUM;
         mpCacheManager->GetUniquePidUtilLists(DCGM_FE_GPU,
                                               singleInfo->gpuId,
-                                              DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES,
+                                              DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO,
                                               pidInfo->pid,
                                               memUtil,
                                               &numUniqueMemSamples,
@@ -3445,147 +3621,33 @@ dcgmReturn_t DcgmHostEngineHandler::GetProcessInfo(unsigned int groupId, dcgmPid
         singleInfo->processUtilization.smUtil  = smUtil[0].util;
         singleInfo->processUtilization.memUtil = memUtil[0].util;
 
-        summaryTypes[0] = DcgmcmSummaryTypeDifference;
-        mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
-                                            singleInfo->gpuId,
-                                            DCGM_FI_DEV_POWER_VIOLATION,
-                                            1,
-                                            &summaryTypes[0],
-                                            &i64Val,
-                                            startTime,
-                                            endTime,
-                                            nullptr,
-                                            nullptr);
-        singleInfo->powerViolationTime = i64Val;
-        if (!DCGM_INT64_IS_BLANK(i64Val))
+        constexpr std::array throttleFields {
+            std::pair { DCGM_FI_DEV_GPU_POWER_THROTTLE_SECONDS_TOTAL, &dcgmPidSingleInfo_t::powerViolationTime },
+            std::pair { DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL, &dcgmPidSingleInfo_t::thermalViolationTime },
+            std::pair { DCGM_FI_DEV_GPU_LIMIT_THROTTLE_SECONDS_TOTAL, &dcgmPidSingleInfo_t::boardLimitViolationTime },
+            std::pair { DCGM_FI_DEV_GPU_LOW_UTIL_THROTTLE_SECONDS_TOTAL, &dcgmPidSingleInfo_t::lowUtilizationTime },
+            std::pair { DCGM_FI_DEV_GPU_RELIABILITY_THROTTLE_SECONDS_TOTAL,
+                        &dcgmPidSingleInfo_t::reliabilityViolationTime },
+            std::pair { DCGM_FI_DEV_GPU_SYNC_BOOST_THROTTLE_SECONDS_TOTAL, &dcgmPidSingleInfo_t::syncBoostTime }
+        };
+        for (auto const &[fieldId, member] : throttleFields)
         {
-            if (!DCGM_INT64_IS_BLANK(pidInfo->summary.powerViolationTime))
+            summaryTypes[0] = DcgmcmSummaryTypeDifference;
+            mpCacheManager->GetFp64SummaryData(DCGM_FE_GPU,
+                                               singleInfo->gpuId,
+                                               fieldId,
+                                               1,
+                                               &summaryTypes[0],
+                                               &doubleVal,
+                                               startTime,
+                                               endTime,
+                                               nullptr,
+                                               nullptr);
+            singleInfo->*member = doubleVal;
+            if (!DCGM_FP64_IS_BLANK(doubleVal))
             {
-                pidInfo->summary.powerViolationTime += i64Val;
-            }
-            else
-            {
-                pidInfo->summary.powerViolationTime = i64Val;
-            }
-        }
-
-        summaryTypes[0] = DcgmcmSummaryTypeDifference;
-        mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
-                                            singleInfo->gpuId,
-                                            DCGM_FI_DEV_THERMAL_VIOLATION,
-                                            1,
-                                            &summaryTypes[0],
-                                            &i64Val,
-                                            startTime,
-                                            endTime,
-                                            nullptr,
-                                            nullptr);
-        singleInfo->thermalViolationTime = i64Val;
-        if (!DCGM_INT64_IS_BLANK(i64Val))
-        {
-            if (!DCGM_INT64_IS_BLANK(pidInfo->summary.thermalViolationTime))
-            {
-                pidInfo->summary.thermalViolationTime += i64Val;
-            }
-            else
-            {
-                pidInfo->summary.thermalViolationTime = i64Val;
-            }
-        }
-
-        summaryTypes[0] = DcgmcmSummaryTypeDifference;
-        mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
-                                            singleInfo->gpuId,
-                                            DCGM_FI_DEV_BOARD_LIMIT_VIOLATION,
-                                            1,
-                                            &summaryTypes[0],
-                                            &i64Val,
-                                            startTime,
-                                            endTime,
-                                            nullptr,
-                                            nullptr);
-        singleInfo->boardLimitViolationTime = i64Val;
-        if (!DCGM_INT64_IS_BLANK(i64Val))
-        {
-            if (!DCGM_INT64_IS_BLANK(pidInfo->summary.boardLimitViolationTime))
-            {
-                pidInfo->summary.boardLimitViolationTime += i64Val;
-            }
-            else
-            {
-                pidInfo->summary.boardLimitViolationTime = i64Val;
-            }
-        }
-
-        summaryTypes[0] = DcgmcmSummaryTypeDifference;
-        mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
-                                            singleInfo->gpuId,
-                                            DCGM_FI_DEV_LOW_UTIL_VIOLATION,
-                                            1,
-                                            &summaryTypes[0],
-                                            &i64Val,
-                                            startTime,
-                                            endTime,
-                                            nullptr,
-                                            nullptr);
-        singleInfo->lowUtilizationTime = i64Val;
-        if (!DCGM_INT64_IS_BLANK(i64Val))
-        {
-            if (!DCGM_INT64_IS_BLANK(pidInfo->summary.lowUtilizationTime))
-            {
-                pidInfo->summary.lowUtilizationTime += i64Val;
-            }
-            else
-            {
-                pidInfo->summary.lowUtilizationTime = i64Val;
-            }
-        }
-
-        summaryTypes[0] = DcgmcmSummaryTypeDifference;
-        mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
-                                            singleInfo->gpuId,
-                                            DCGM_FI_DEV_RELIABILITY_VIOLATION,
-                                            1,
-                                            &summaryTypes[0],
-                                            &i64Val,
-                                            startTime,
-                                            endTime,
-                                            nullptr,
-                                            nullptr);
-        singleInfo->reliabilityViolationTime = i64Val;
-        if (!DCGM_INT64_IS_BLANK(i64Val))
-        {
-            if (!DCGM_INT64_IS_BLANK(pidInfo->summary.reliabilityViolationTime))
-            {
-                pidInfo->summary.reliabilityViolationTime += i64Val;
-            }
-            else
-            {
-                pidInfo->summary.reliabilityViolationTime = i64Val;
-            }
-        }
-
-        summaryTypes[0] = DcgmcmSummaryTypeDifference;
-        mpCacheManager->GetInt64SummaryData(DCGM_FE_GPU,
-                                            singleInfo->gpuId,
-                                            DCGM_FI_DEV_SYNC_BOOST_VIOLATION,
-                                            1,
-                                            &summaryTypes[0],
-                                            &i64Val,
-                                            startTime,
-                                            endTime,
-                                            nullptr,
-                                            nullptr);
-        singleInfo->syncBoostTime = i64Val;
-        if (!DCGM_INT64_IS_BLANK(i64Val))
-        {
-            if (!DCGM_INT64_IS_BLANK(pidInfo->summary.syncBoostTime))
-            {
-                pidInfo->summary.syncBoostTime += i64Val;
-            }
-            else
-            {
-                pidInfo->summary.syncBoostTime = i64Val;
+                auto &summary = pidInfo->summary.*member;
+                summary       = DCGM_FP64_IS_BLANK(summary) ? doubleVal : summary + doubleVal;
             }
         }
 
@@ -4115,7 +4177,7 @@ dcgmReturn_t DcgmHostEngineHandler::JobGetStats(const std::string &jobId, dcgmJo
         singleInfo->numComputePids = (int)DCGM_ARRAY_CAPACITY(singleInfo->computePidInfo);
         dcgmReturn                 = mpCacheManager->GetUniquePidLists(DCGM_FE_GPU,
                                                                        singleInfo->gpuId,
-                                                                       DCGM_FI_DEV_COMPUTE_PIDS,
+                                                                       DCGM_FI_DEV_GPU_COMPUTE_PIDS,
                                                                        0,
                                                                        singleInfo->computePidInfo,
                                                                        (unsigned int *)&singleInfo->numComputePids,
@@ -4460,11 +4522,6 @@ static void helper_get_prof_field_ids(std::vector<unsigned short> &fieldIds, std
     }
 }
 
-static bool helperIsSysmonField(unsigned short fieldId)
-{
-    return fieldId >= DCGM_FI_SYSMON_FIRST_ID && fieldId <= DCGM_FI_SYSMON_LAST_ID;
-}
-
 static dcgmReturn_t helperFilterSysmonEntitiesAndFields(dcgm_sysmon_msg_watch_fields_t &sysmonMsg,
                                                         std::vector<dcgmGroupEntityPair_t> const &entities,
                                                         std::vector<unsigned short> const &fields,
@@ -4488,7 +4545,7 @@ static dcgmReturn_t helperFilterSysmonEntitiesAndFields(dcgm_sysmon_msg_watch_fi
 
     for (auto field : fields)
     {
-        if (helperIsSysmonField(field))
+        if (DCGM_FIELD_ID_IS_SYSMON_FIELD(field))
         {
             cpuFields.emplace_back(field);
         }
@@ -4569,6 +4626,11 @@ dcgmReturn_t DcgmHostEngineHandler::WatchFieldGroup(unsigned int groupId,
     {
         log_error("Got {} from mpFieldGroupManager->GetFieldGroupFields()", (int)dcgmReturn);
         return dcgmReturn;
+    }
+
+    if (auto ret = DcgmValidateProfFieldWatchFrequency(fieldIds, monitorIntervalUsec); ret != DCGM_ST_OK)
+    {
+        return ret;
     }
 
     // Remove detached entities
@@ -4806,7 +4868,7 @@ dcgmReturn_t DcgmHostEngineHandler::UnwatchFieldGroup(unsigned int groupId,
     // Sysmon watches
     for (auto field : fieldIds)
     {
-        if (helperIsSysmonField(field))
+        if (DCGM_FIELD_ID_IS_SYSMON_FIELD(field))
         {
             sysmonMsg.header.length       = sizeof(sysmonMsg);
             sysmonMsg.header.moduleId     = DcgmModuleIdSysmon;
@@ -4857,6 +4919,10 @@ dcgmReturn_t DcgmHostEngineHandler::WatchFieldGroupAllGpus(dcgmFieldGrp_t fieldG
         return dcgmReturn;
     }
 
+    if (auto ret = DcgmValidateProfFieldWatchFrequency(fieldIds, monitorIntervalUsec); ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
 
     log_debug("Got {} gpus and {} fields", (int)gpuIds.size(), (int)fieldIds.size());
 

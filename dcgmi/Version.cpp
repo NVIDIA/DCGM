@@ -28,7 +28,7 @@
 #include <utility>
 
 
-VersionInfo::VersionInfo(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+VersionInfo::VersionInfo(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
 {
     m_hostName = std::move(hostname);
@@ -53,7 +53,7 @@ dcgmReturn_t VersionInfo::DoExecuteConnected()
     dcgmVersionInfo_t versionInfo = {};
 
     versionInfo.version = dcgmVersionInfo_version;
-    dcgmReturn_t ret    = m_dcgmOps->dcgmHostengineVersionInfo(m_dcgmHandle, &versionInfo);
+    dcgmReturn_t ret    = m_dcgmOps.dcgmHostengineVersionInfo(m_dcgmHandle, &versionInfo);
 
     if (DCGM_ST_OK != ret)
     {

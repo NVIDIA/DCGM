@@ -68,6 +68,16 @@ public:
         return m_mpiRunner->ConstructMpiCommand(params);
     }
 
+    /**
+     * Prepare the workload file using the real MnDiagMpiRunner.
+     *
+     * @see MnDiagMpiRunnerBase::PrepareWorkload
+     */
+    std::expected<std::optional<MnDiagWorkload>, dcgmReturn_t> PrepareWorkload(dcgmRunMnDiag_t const &params) override
+    {
+        return m_mpiRunner->PrepareWorkload(params);
+    }
+
     std::expected<void, dcgmReturn_t> RunBatch(dcgmRunMnDiag_t const &params,
                                                nodeInfoMap_t const &nodeInfo,
                                                dcgmMnDiagResponse_t &response,
@@ -127,6 +137,17 @@ public:
     }
 
     /**
+     * Forward a non-destructive stop request to the adapted runner.
+     *
+     * @return `DCGM_ST_OK` when no process is active or the stop signal was sent.
+     * @return A child-process error when the stop signal could not be sent.
+     */
+    [[nodiscard]] dcgmReturn_t RequestStopMpiProcess() override
+    {
+        return m_mpiRunner->RequestStopMpiProcess();
+    }
+
+    /**
      * @brief Populate the response structure with the MPI process output
      */
     dcgmReturn_t PopulateResponse(void *responseStruct, nodeInfoMap_t const &nodeInfo) override
@@ -137,6 +158,16 @@ public:
     std::expected<std::chrono::milliseconds, dcgmReturn_t> GetTestRunTime(dcgmRunMnDiag_t const &params) const override
     {
         return m_mpiRunner->GetTestRunTime(params);
+    }
+
+    /**
+     * Forward the startup allowance from the adapted runner.
+     *
+     * @see MnDiagMpiRunnerBase::GetStartupAllowance
+     */
+    [[nodiscard]] std::chrono::seconds GetStartupAllowance() const noexcept override
+    {
+        return m_mpiRunner->GetStartupAllowance();
     }
 
     dcgmReturn_t GetTestBinaryPath(std::string &path) const override

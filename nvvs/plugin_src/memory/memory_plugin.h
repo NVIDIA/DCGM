@@ -22,9 +22,9 @@
 #include "Plugin.h"
 #include "PluginStrings.h"
 #include "TestParameters.h"
-#include <CudaCommonAnyPtr.hpp>
+#include <CudaCommonAnyRef.hpp>
 #include <CudaOpsAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <NvvsStructs.h>
 #include <cuda.h>
 
@@ -55,11 +55,11 @@ struct mem_globals_t
     mem_globals_t(Memory &memory,
                   TestParameters *testParameters,
                   dcgmHandle_t handle,
-                  DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                  DcgmNs::DcgmOpsAnyRef dcgmOps,
                   unsigned int dcgmGpuIndex,
-                  CudaOpsAnyPtr cudaOps,
-                  CudaCommonAnyPtr cudaCommon,
-                  NvvsCommon *nvvsCommon);
+                  CudaOpsAnyRef cudaOps,
+                  CudaCommonAnyRef cudaCommon,
+                  NvvsCommon &nvvsCommon);
     mem_globals_t(mem_globals_t const &)            = delete;
     mem_globals_t &operator=(mem_globals_t const &) = delete;
     mem_globals_t(mem_globals_t &&)                 = delete;
@@ -70,10 +70,10 @@ struct mem_globals_t
 
     Memory *memory;                //!< Plugin handle for setting status.
     dcgmHandle_t handle;           //!< DCGM connection handle.
-    DcgmNs::DcgmOpsAnyPtr dcgmOps; //!< DCGM API interface.
-    CudaOpsAnyPtr cudaOps;         //!< CUDA API facade.
-    CudaCommonAnyPtr cudaCommon;   //!< CUDA error/reporting helper.
-    NvvsCommon *nvvsCommon;        //!< Common NVVS state owned by the host.
+    DcgmNs::DcgmOpsAnyRef dcgmOps; //!< DCGM API interface.
+    CudaOpsAnyRef cudaOps;         //!< CUDA API facade.
+    CudaCommonAnyRef cudaCommon;   //!< CUDA error/reporting helper.
+    NvvsCommon &nvvsCommon;        //!< Common NVVS state owned by the host.
 
     int cudaInitialized = 0;   //!< Has cuInit been called yet?
     unsigned int dcgmGpuIndex; //!< DCGM GPU index for the GPU.
@@ -94,10 +94,10 @@ int main_entry(const dcgmDiagPluginEntityInfo_v1 &entity,
                Memory *memObj,
                TestParameters *testParameters,
                dcgmHandle_t handle,
-               DcgmNs::DcgmOpsAnyPtr dcgmOps,
-               CudaOpsAnyPtr cudaOps,
-               CudaCommonAnyPtr cudaCommon,
-               NvvsCommon *nvvsCommon);
+               DcgmNs::DcgmOpsAnyRef dcgmOps,
+               CudaOpsAnyRef cudaOps,
+               CudaCommonAnyRef cudaCommon,
+               NvvsCommon &nvvsCommon);
 
 /*****************************************************************************/
 void mem_cleanup(mem_globals_p memGlobals);

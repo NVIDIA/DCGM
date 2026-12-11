@@ -37,7 +37,6 @@ extern "C" dcgmReturn_t dcgmInjectEntityFieldValueToNvml(dcgmHandle_t pDcgmHandl
                                                          dcgm_field_entity_group_t entityGroupId,
                                                          dcgm_field_eid_t entityId,
                                                          dcgmInjectFieldValue_t *pDcgmInjectFieldValue);
-extern "C" dcgmReturn_t dcgmCreateNvmlInjectionGpu(dcgmHandle_t dcgmHandle, unsigned int index);
 extern "C" dcgmReturn_t dcgmInjectNvmlDevice(dcgmHandle_t dcgmHandle,
                                              unsigned int gpuId,
                                              const char *key,
@@ -404,7 +403,6 @@ SCENARIO("dcgm_stub generated testing and injection wrappers preserve caller sta
             THEN("they reject the calls before mutating caller-owned data")
             {
                 CHECK(dcgmInjectEntityFieldValueToNvml(handle, DCGM_FE_GPU, 1, nullptr) == DCGM_ST_UNINITIALIZED);
-                CHECK(dcgmCreateNvmlInjectionGpu(handle, 1) == DCGM_ST_UNINITIALIZED);
                 CHECK(dcgmInjectNvmlDevice(handle, 1, "key", &extraKey, 1, &injectedReturn) == DCGM_ST_UNINITIALIZED);
                 CHECK(dcgmInjectNvmlDeviceForFollowingCalls(handle, 1, "key", &extraKey, 1, &injectedReturn, 1)
                       == DCGM_ST_UNINITIALIZED);

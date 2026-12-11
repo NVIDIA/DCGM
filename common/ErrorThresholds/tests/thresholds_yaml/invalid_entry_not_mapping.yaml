@@ -1,0 +1,4 @@
+spec: dcgm-error-thresholds-v1
+version: "1.0"
+common_thresholds:
+  volatile_dbe: 0

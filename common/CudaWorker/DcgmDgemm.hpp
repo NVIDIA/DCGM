@@ -14,12 +14,12 @@
  * limitations under the License.
  */
 #pragma once
-#include <CublasOpsAnyPtr.hpp>
+#include <CublasOpsAnyRef.hpp>
 
 
 namespace DcgmNs
 {
-cublasStatus_t DcgmDgemm(CublasOpsAnyPtr cublasOps,
+cublasStatus_t DcgmDgemm(CublasOpsAnyRef cublasOps,
                          cublasLtHandle_t ltHandle,
                          cublasOperation_t transa,
                          cublasOperation_t transb,

@@ -18,7 +18,7 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -27,7 +27,7 @@
 class Nvlink
 {
 public:
-    explicit Nvlink(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Nvlink(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Nvlink();
 
     /***********************************************************************************
@@ -41,7 +41,7 @@ public:
     dcgmReturn_t DisplayNvLinkLinkStatus(dcgmHandle_t dcgmHandle, bool showEntityIds = false);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 };
 
 /*****************************************************************************
@@ -54,7 +54,7 @@ private:
 class GetGpuNvlinkErrorCounts : public Command
 {
 public:
-    GetGpuNvlinkErrorCounts(std::string hostname, unsigned int gpuId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GetGpuNvlinkErrorCounts(std::string hostname, unsigned int gpuId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -74,7 +74,7 @@ private:
 class GetNvLinkLinkStatuses : public Command
 {
 public:
-    GetNvLinkLinkStatuses(std::string hostname, bool showEntityIds, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GetNvLinkLinkStatuses(std::string hostname, bool showEntityIds, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

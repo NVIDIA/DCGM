@@ -23,7 +23,7 @@ dcgmGroup = dcgmSystem.GetDefaultGroup()
 
 # Discover which fieldIds are valid
 g_fieldTags = {}
-for fieldId in range(1, dcgm_fields.DCGM_FI_MAX_FIELDS):
+for fieldId in range(1, dcgm_fields.DCGM_FI_SYSTEM_FIELD_MAX_IDS):
     fieldMeta = dcgm_fields.DcgmFieldGetById(fieldId)
     if fieldMeta is None:
         continue

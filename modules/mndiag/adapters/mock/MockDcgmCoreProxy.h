@@ -20,6 +20,7 @@
 #include <DcgmCoreProxy.h>
 #include <DcgmCoreProxyBase.h>
 #include <algorithm>
+#include <atomic>
 #include <dcgm_module_structs.h>
 #include <dcgm_structs.h>
 #include <dcgm_structs_internal.h>
@@ -166,9 +167,25 @@ public:
         return m_mockDriverVersionResult;
     }
 
+    /**
+     * Record a child-process manager reset.
+     *
+     * @return `DCGM_ST_OK`.
+     */
     dcgmReturn_t ChildProcessManagerReset() override
     {
+        m_childProcessManagerResetCount.fetch_add(1, std::memory_order_relaxed);
         return DCGM_ST_OK;
+    }
+
+    /**
+     * Return the number of child-process manager reset calls.
+     *
+     * @return The current reset-call count.
+     */
+    int GetChildProcessManagerResetCount() const
+    {
+        return m_childProcessManagerResetCount.load(std::memory_order_relaxed);
     }
 
     dcgmReturn_t GetCudaVersion(int &cudaVersion) override
@@ -187,5 +204,6 @@ private:
     bool m_AreAllGpuIdsSameSku;
     std::string m_mockDriverVersion;
     dcgmReturn_t m_mockDriverVersionResult = DCGM_ST_OK;
-    int m_mockCudaVersion                  = 12000; // Default to CUDA 12.0
+    int m_mockCudaVersion                  = 12000;         // Default to CUDA 12.0
+    std::atomic<int> m_childProcessManagerResetCount { 0 }; //!< Number of reset calls received by the mock.
 };

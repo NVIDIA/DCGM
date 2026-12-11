@@ -18,3 +18,19 @@ from test_utils import trampoline  # For introspection.
 
 def test_utils_run_with_standalone_host_engine():
     trampoline()
+
+
+def test_utils_nvlink_state_manager_restores_the_links_a_test_changed_to_their_initial_states():
+    trampoline()
+
+
+def test_utils_nvlink_state_manager_ignores_gpus_that_are_gone_and_works_without_a_handle():
+    trampoline()
+
+
+def test_utils_nvlink_state_manager_restores_the_nvswitch_links_a_test_changed():
+    trampoline()
+
+
+def test_utils_wait_for_pid_to_die_propagates_probe_error():
+    trampoline()

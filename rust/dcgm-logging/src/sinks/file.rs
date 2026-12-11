@@ -30,7 +30,9 @@ use crate::{LevelFilter, Log, Metadata, Record};
 /// record reaches disk before the next one is processed without paying the
 /// cost of a `flush` system call inside the lock.
 pub struct FileSink {
+    /// Line-buffered append-mode file handle, serialized by a mutex.
     inner: Mutex<LineWriter<File>>,
+    /// Records more verbose than this level are dropped.
     max_level: LevelFilter,
 }
 
@@ -55,6 +57,7 @@ impl FileSink {
         self.max_level
     }
 
+    /// Formats `record` as a single line and writes it to the file.
     fn write_line(&self, record: &Record) {
         // SAFETY: `syscall(SYS_gettid)` takes no inputs and returns a small integer
         let tid = unsafe { nix::libc::syscall(nix::libc::SYS_gettid) };

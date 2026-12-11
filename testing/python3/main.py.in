@@ -25,10 +25,8 @@ print('Python version: {}'.format(sys.version))
 
 
 def _version_check():
-    version = sys.version.split()[0]  # Discard compilation information
-    version_tuple = tuple(map(int, version.split('.')))
-    if version_tuple < (3, 5):
-        print('DCGM Testing framework requires Python 3.5+')
+    if sys.version_info < (3, 6):
+        print('DCGM Testing framework requires Python 3.6+')
         sys.exit(1)
 
 
@@ -55,6 +53,7 @@ import logger  # noqa: E402
 import utils  # noqa: E402
 import nvidia_smi_utils  # noqa: E402
 
+import parallel_run  # noqa: E402
 from run_tests import run_tests  # noqa: E402
 from run_tests import print_test_info  # noqa: E402
 
@@ -75,15 +74,32 @@ def is_file_binary(FileName):
         pass
 
 
-def _summarize_tests():
-
+def _get_test_stats():
+    """
+    Returns the counts of tests run by this process.
+    """
     test_root = test_utils.SubTest.get_all_subtests()[0]
-    tests_ok_count = test_root.stats[test_utils.SubTest.SUCCESS]
-    tests_fail_count = test_root.stats[test_utils.SubTest.FAILED]
-    tests_failure_logged_count = test_root.stats[
-        test_utils.SubTest.FAILURE_LOGGED]
+    return {
+        "ok": test_root.stats[test_utils.SubTest.SUCCESS],
+        "failed": test_root.stats[test_utils.SubTest.FAILED],
+        "failureLogged": test_root.stats[test_utils.SubTest.FAILURE_LOGGED],
+        "waived": test_root.stats[test_utils.SubTest.SKIPPED],
+    }
+
+
+def _summarize_tests(stats=None):
+    """
+    Logs the summary of the counts of tests in stats, by default those run by
+    this process, and returns the number that failed.
+    """
+    if stats is None:
+        stats = _get_test_stats()
+
+    tests_ok_count = stats["ok"]
+    tests_fail_count = stats["failed"]
+    tests_failure_logged_count = stats["failureLogged"]
     tests_failed_total = tests_fail_count + tests_failure_logged_count
-    tests_waived_count = test_root.stats[test_utils.SubTest.SKIPPED]
+    tests_waived_count = stats["waived"]
     tests_count = tests_ok_count + tests_failed_total
 
     logger.info("\n========== TEST SUMMARY ==========\n")
@@ -103,7 +119,9 @@ def _summarize_tests():
     logger.info("Score:  %.2f" % (100.0 * tests_completed_ratio))
     logger.info("==================================\n\n")
 
-    warnings_count = logger.messages_level_counts[logger.WARNING]
+    # The warnings of test workers, which are other processes, are in stats.
+    warnings_count = logger.messages_level_counts[logger.WARNING] + stats.get(
+        "warnings", 0)
     if warnings_count > 0:
         logger.warning("Framework encountered %d warning%s" %
                        (warnings_count, utils.plural_s(warnings_count)))
@@ -172,13 +190,33 @@ class TestFrameworkSetup(object):
         # Various setup steps
         option_parser.parse_options()
 
+        if option_parser.options.worker_slot is not None:
+            logger.archive_logs = False
+        # Before anything that would disturb a run in progress, such as
+        # clearing its logs. A worker runs under the parent, which holds the
+        # lock, and what only reports does not run tests.
+        elif not (option_parser.options.test_info
+                  or option_parser.options.capture_nvml_environment_to is not None):
+            if not parallel_run.acquire_single_instance_lock():
+                print(
+                    "Another test framework is running. Only one can at a time, as they would share paths, ports and folders. Lock file: %s" %
+                    parallel_run.single_instance_lock_path())
+                sys.exit(1)
+
+            # Before the checks that a hostengine or nvvs it left running fails.
+            parallel_run.reap_earlier_workers()
+            parallel_run.mark_run()
+
         # The test framework must be run as root. Check after initializing the
         # option_parser
         do_root_check_possibly_exit()
 
         utils.verify_user_file_permissions()
         utils.verify_localhost_dns()
-        if not option_parser.options.use_running_hostengine:
+        # Workers are started after the parent checks, and it would kill the
+        # hostengines of the others.
+        if (not option_parser.options.use_running_hostengine
+                and option_parser.options.worker_slot is None):
             utils.verify_hostengine_port_is_usable()
         utils.verify_dcgm_service_not_active()
         if not test_utils.verify_dcgmi_executible_visible_for_all_users():
@@ -191,11 +229,19 @@ class TestFrameworkSetup(object):
                 'Either run `chmod o+rx <directory>` or move the DCGM Testing framework to another location')
             sys.exit(1)
         utils.verify_nvidia_fabricmanager_service_active_if_needed()
-        utils.verifyEcosystem()
+        # Workers are started after the parent checks. Checking again would find
+        # the other workers, and the load they cause, and fail.
+        if option_parser.options.worker_slot is None:
+            utils.verifyEcosystem()
 
         # Setup logging regardless of if we're going to be logging or not in order to clear out old logs
         # and initialize logger classes.
         logger.setup_environment()
+
+        if option_parser.options.no_hw:
+            os.environ["DCGM_POLICY_CONFIG_PATH"] = os.path.join(
+                logger.log_dir, "policies.yaml")
+            os.environ["DCGM_POLICY_ALLOWED_DIRS"] = logger.log_dir
 
         option_parser.validate()
 
@@ -245,8 +291,12 @@ class TestFrameworkSetup(object):
         test_utils.set_nvvs_bin_path()
 
     def __exit__(self, type, value, traceback):
-        logger.capture_dmesg()
+        # The parent captures it once for the workers, which share the kernel log.
+        if option_parser.options.worker_slot is None:
+            logger.capture_dmesg()
         logger.close()
+        if option_parser.options.worker_slot is None:
+            parallel_run.forget_hostengines()
         del os.environ['__DCGM_TESTING_FRAMEWORK_ACTIVE']
         pass
 
@@ -278,38 +328,63 @@ def main():
                 option_parser.options.capture_nvml_environment_to)
             return
 
+        is_worker = option_parser.options.worker_slot is not None
+
         testdir = os.path.dirname(os.path.realpath(__file__))
 
-        coveragedir = os.path.join(testdir, "_out_runLogs", "coverage", "gcov")
-        shutil.rmtree(coveragedir, ignore_errors=True)
+        # Workers inherit the parent's coverage environment. Setting up the
+        # coverage directory again would remove it from under the others.
+        if not is_worker:
+            coveragedir = os.path.join(
+                testdir, "_out_runLogs", "coverage", "gcov")
+            shutil.rmtree(coveragedir, ignore_errors=True)
 
-        try:
-            shutil.copytree(
-                src=os.path.join(testdir, "coverage", "gcov"),
-                dst=coveragedir,
-                copy_function=os.link)
+            try:
+                shutil.copytree(
+                    src=os.path.join(testdir, "coverage", "gcov"),
+                    dst=coveragedir,
+                    copy_function=os.link)
 
-            os.environ['GCOV_PREFIX'] = os.path.join(
-                testdir,
-                "_out_runLogs",
-                "coverage",
-                "gcov")
+                os.environ['GCOV_PREFIX'] = os.path.join(
+                    testdir,
+                    "_out_runLogs",
+                    "coverage",
+                    "gcov")
 
-            os.environ['GCOV_PREFIX_STRIP'] = '@GCOV_PREFIX_STRIP@'
+                os.environ['GCOV_PREFIX_STRIP'] = '@GCOV_PREFIX_STRIP@'
 
-        except FileNotFoundError:
-            pass
+            except FileNotFoundError:
+                pass
 
-        if test_utils.noLogging:
-            run_tests()
+        failed_workers = []
+
+        if option_parser.options.procs > 1 and not is_worker:
+            stats, failed_workers = parallel_run.run()
+            tests_failed_total = _summarize_tests(stats)
+            for failure in failed_workers:
+                logger.error(f"Test worker failure: {failure}")
         else:
-            logger.run_with_coverage(run_tests())
+            if test_utils.noLogging:
+                run_tests()
+            else:
+                logger.run_with_coverage(run_tests())
 
-        tests_failed_total = _summarize_tests()
+            if is_worker:
+                # The parent summarizes the tests of all workers.
+                stats = _get_test_stats()
+                tests_failed_total = stats["failed"] + stats["failureLogged"]
+                parallel_run.write_worker_result(stats)
+            else:
+                tests_failed_total = _summarize_tests()
 
-        # Runs a single iteration of burn_in_stress test
-        if option_parser.options.burn:
+        # Runs a single iteration of burn_in_stress test, once, in the parent
+        if option_parser.options.burn and not is_worker:
             _run_burn_in_tests()
+
+        if failed_workers:
+            logger.error("Exiting with failure because %d test worker%s failed." %
+                         (len(failed_workers), utils.plural_s(len(failed_workers))))
+            sys.exit(1)
 
         if (option_parser.options.fail_on_test_failure
                 and tests_failed_total > 0):

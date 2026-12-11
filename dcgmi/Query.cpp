@@ -28,18 +28,31 @@
 #include <Defer.hpp>
 #include <EntityListHelpers.h>
 #include <dcgm_agent.h>
+#include <dcgm_fields.h>
 #include <dcgm_structs.h>
 #include <dcgm_structs_internal.h>
 
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <array>
 #include <cassert>
-#include <ctype.h>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <iostream>
+#include <map>
 #include <ranges>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string.h>
 #include <string_view>
+#include <system_error>
+#include <thread>
+#include <unistd.h>
 #include <unordered_map>
 
 
@@ -83,14 +96,16 @@ static const char c_gpuId[] = "GPU ID";
 static const char c_info[]  = "Device Information";
 
 static const char c_switchId[] = "Switch ID";
+static char const c_uuid[]     = "UUID";
 
 static const char c_cxId[] = "ConnectX";
+static char const c_guid[] = "GUID";
 
 static const char c_cpuId[] = "CPU ID";
 
 /*****************************************************************************************/
 
-Query::Query(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Query::Query(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -103,7 +118,7 @@ Query::~Query()
 static std::unordered_map<dcgm_field_eid_t, std::string> HelperGetCpuModels(
     dcgmHandle_t dcgmHandle,
     std::vector<dcgm_field_eid_t> const &entityIds,
-    DcgmNs::DcgmOpsAnyPtr *dcgmOps)
+    DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     std::unordered_map<dcgm_field_eid_t, std::string> cpuModels;
     cpuModels.reserve(entityIds.size());
@@ -120,20 +135,20 @@ static std::unordered_map<dcgm_field_eid_t, std::string> HelperGetCpuModels(
     }
 
     dcgmGpuGrp_t groupId = DCGM_GROUP_NULL;
-    DcgmNs::Defer destroyGroup([&groupId, dcgmHandle, dcgmOps] {
+    DcgmNs::Defer destroyGroup([&dcgmOps, &groupId, dcgmHandle] {
         if (groupId == DCGM_GROUP_NULL)
         {
             return;
         }
 
-        dcgmReturn_t const destroyResult = (*dcgmOps)->dcgmGroupDestroy(dcgmHandle, groupId);
+        dcgmReturn_t const destroyResult = dcgmOps.dcgmGroupDestroy(dcgmHandle, groupId);
         if (destroyResult != DCGM_ST_OK)
         {
             log_warning("Unable to destroy temporary CPU discovery group {}: {}", groupId, errorString(destroyResult));
         }
     });
 
-    dcgmReturn_t result = dcgmi_create_entity_group(dcgmHandle, DCGM_GROUP_EMPTY, &groupId, entities, *dcgmOps);
+    dcgmReturn_t result = dcgmi_create_entity_group(dcgmHandle, DCGM_GROUP_EMPTY, &groupId, entities, dcgmOps);
     if (result != DCGM_ST_OK)
     {
         log_warning("Unable to create temporary CPU discovery group: {}", errorString(result));
@@ -143,15 +158,15 @@ static std::unordered_map<dcgm_field_eid_t, std::string> HelperGetCpuModels(
     unsigned short fieldId = DCGM_FI_DEV_CPU_MODEL;
     std::vector<unsigned short> const fieldIds { fieldId };
     dcgmFieldGrp_t fieldGroupId {};
-    result = dcgmi_create_field_group(dcgmHandle, &fieldGroupId, fieldIds, *dcgmOps);
+    result = dcgmi_create_field_group(dcgmHandle, &fieldGroupId, fieldIds, dcgmOps);
     if (result != DCGM_ST_OK)
     {
         log_warning("Unable to create a temporary CPU model field group: {}", errorString(result));
         return cpuModels;
     }
 
-    DcgmNs::Defer destroyFieldGroup([dcgmHandle, dcgmOps, fieldGroupId] {
-        dcgmReturn_t const destroyResult = (*dcgmOps)->dcgmFieldGroupDestroy(dcgmHandle, fieldGroupId);
+    DcgmNs::Defer destroyFieldGroup([&dcgmOps, dcgmHandle, fieldGroupId] {
+        dcgmReturn_t const destroyResult = dcgmOps.dcgmFieldGroupDestroy(dcgmHandle, fieldGroupId);
         if (destroyResult != DCGM_ST_OK)
         {
             log_warning(
@@ -159,15 +174,15 @@ static std::unordered_map<dcgm_field_eid_t, std::string> HelperGetCpuModels(
         }
     });
 
-    result = (*dcgmOps)->dcgmWatchFields(dcgmHandle, groupId, fieldGroupId, 1000000, 30.0, 1);
+    result = dcgmOps.dcgmWatchFields(dcgmHandle, groupId, fieldGroupId, 1000000, 30.0, 1);
     if (result != DCGM_ST_OK)
     {
         log_warning("Unable to watch the CPU model field: {}", errorString(result));
         return cpuModels;
     }
 
-    DcgmNs::Defer unwatchFields([dcgmHandle, dcgmOps, groupId, fieldGroupId] {
-        dcgmReturn_t const unwatchResult = (*dcgmOps)->dcgmUnwatchFields(dcgmHandle, groupId, fieldGroupId);
+    DcgmNs::Defer unwatchFields([&dcgmOps, dcgmHandle, groupId, fieldGroupId] {
+        dcgmReturn_t const unwatchResult = dcgmOps.dcgmUnwatchFields(dcgmHandle, groupId, fieldGroupId);
         if (unwatchResult != DCGM_ST_OK)
         {
             log_warning("Unable to unwatch the CPU model field: {}", errorString(unwatchResult));
@@ -175,7 +190,7 @@ static std::unordered_map<dcgm_field_eid_t, std::string> HelperGetCpuModels(
     });
 
     // Force the first watched sample and wait for collection to finish before querying it.
-    result = (*dcgmOps)->dcgmUpdateAllFields(dcgmHandle, 1);
+    result = dcgmOps.dcgmUpdateAllFields(dcgmHandle, 1);
     if (result != DCGM_ST_OK)
     {
         log_warning("Unable to update watched fields before retrieving CPU models: {}", errorString(result));
@@ -183,7 +198,7 @@ static std::unordered_map<dcgm_field_eid_t, std::string> HelperGetCpuModels(
     }
 
     std::vector<dcgmFieldValue_v2> values(entityIds.size());
-    result = (*dcgmOps)->dcgmEntitiesGetLatestValues(
+    result = dcgmOps.dcgmEntitiesGetLatestValues(
         dcgmHandle, entities.data(), entities.size(), &fieldId, 1, 0, values.data());
     if (result != DCGM_ST_OK)
     {
@@ -244,7 +259,7 @@ dcgmReturn_t Query::HelperDisplayDiscoveredCpus(dcgmHandle_t dcgmHandle)
     }
     else
     {
-        result = m_dcgmOps->dcgmGetCpuHierarchy_v2(dcgmHandle, &stCpuHierarchy);
+        result = m_dcgmOps.dcgmGetCpuHierarchy_v2(dcgmHandle, &stCpuHierarchy);
         if (result != DCGM_ST_OK)
         {
             SHOW_AND_LOG_ERROR << fmt::format(
@@ -253,7 +268,7 @@ dcgmReturn_t Query::HelperDisplayDiscoveredCpus(dcgmHandle_t dcgmHandle)
         }
     }
 
-    auto const cpuModels = HelperGetCpuModels(dcgmHandle, entityIds, &m_dcgmOps);
+    auto const cpuModels = HelperGetCpuModels(dcgmHandle, entityIds, m_dcgmOps);
 
     std::cout << fmt::format("{} CPU{} found.", entityIds.size(), (entityIds.size() == 1 ? "" : "s")) << std::endl;
     for (auto const &entityId : entityIds)
@@ -285,15 +300,15 @@ dcgmReturn_t Query::HelperDisplayDiscoveredCpus(dcgmHandle_t dcgmHandle)
 auto HelperGetFilteredGpuStatuses(dcgmHandle_t dcgmHandle,
                                   std::vector<dcgm_field_eid_t> const &entityIds,
                                   bool showAll,
-                                  DcgmNs::DcgmOpsAnyPtr *dcgmOps) noexcept
+                                  DcgmNs::DcgmOpsAnyRef &dcgmOps) noexcept
 {
     assert(std::ranges::is_sorted(entityIds));
 
     using StatusPair_t = std::pair<dcgm_field_eid_t, DcgmEntityStatus_t>;
 
-    auto getGpuStatus = [dcgmHandle, dcgmOps](dcgm_field_eid_t entityId) -> StatusPair_t {
+    auto getGpuStatus = [dcgmHandle, dcgmOps](dcgm_field_eid_t entityId) mutable -> StatusPair_t {
         DcgmEntityStatus_t gpuStatus = DcgmEntityStatusUnknown;
-        (*dcgmOps)->dcgmGetGpuStatus(dcgmHandle, entityId, &gpuStatus);
+        dcgmOps.dcgmGetGpuStatus(dcgmHandle, entityId, &gpuStatus);
         return { entityId, gpuStatus };
     };
 
@@ -335,6 +350,228 @@ void HelperPopulateGpuDeviceOutput(DcgmiOutput &out,
 }
 
 /********************************************************************************/
+using FieldValues      = std::map<unsigned short, std::string>;
+using ValuesByEntityId = std::map<dcgm_field_eid_t, FieldValues>;
+using CompletedFields  = std::set<std::pair<dcgm_field_eid_t, unsigned short>>;
+
+constexpr unsigned int c_valueRetryCount = 3;
+constexpr auto c_valueRetryDelay         = std::chrono::milliseconds { 100 };
+
+constexpr std::array<unsigned short, 2> c_connectXInfoFieldIds { DCGM_FI_DEV_CONNECTX_NAME, DCGM_FI_DEV_CONNECTX_GUID };
+constexpr std::array<unsigned short, 2> c_nvSwitchInfoFieldIds { DCGM_FI_DEV_NVSWITCH_NAME, DCGM_FI_DEV_NVSWITCH_UUID };
+
+static void ValidateAndStoreFieldValues(std::span<dcgmFieldValue_v2 const> values,
+                                        dcgm_field_entity_group_t entityGroupId,
+                                        std::span<unsigned short const> fieldIds,
+                                        ValuesByEntityId &fieldValues,
+                                        CompletedFields &completedFields)
+{
+    for (auto const &value : values)
+    {
+        if (value.entityGroupId != entityGroupId
+            || std::ranges::find(fieldIds, static_cast<unsigned short>(value.fieldId)) == fieldIds.end())
+        {
+            continue;
+        }
+
+        if (value.status == DCGM_ST_NOT_SUPPORTED)
+        {
+            completedFields.emplace(value.entityId, value.fieldId);
+            continue;
+        }
+
+        if (value.fieldType != DCGM_FT_STRING || value.status != DCGM_ST_OK)
+        {
+            continue;
+        }
+
+        if (value.value.str[0] == '\0' || DCGM_STR_IS_BLANK(value.value.str))
+        {
+            continue;
+        }
+
+        fieldValues[value.entityId][value.fieldId] = value.value.str;
+        completedFields.emplace(value.entityId, value.fieldId);
+    }
+}
+
+static ValuesByEntityId GetValuesByEntityId(dcgmHandle_t dcgmHandle,
+                                            dcgm_field_entity_group_t entityGroupId,
+                                            std::vector<dcgm_field_eid_t> const &entityIds,
+                                            std::span<unsigned short const> requestedFieldIds,
+                                            DcgmNs::DcgmOpsAnyRef dcgmOps)
+{
+    ValuesByEntityId fieldValues;
+    if (entityIds.empty())
+    {
+        return fieldValues;
+    }
+
+    auto const *entityGroupName = DcgmFieldsGetEntityGroupString(entityGroupId);
+
+    std::vector<dcgmGroupEntityPair_t> entities;
+    entities.reserve(entityIds.size());
+    for (auto const entityId : entityIds)
+    {
+        entities.push_back({ entityGroupId, entityId });
+    }
+
+    static unsigned int requestCount = 0;
+    auto const requestId             = requestCount++;
+    auto const groupName             = fmt::format("dcgmi_{}_{}_{}", entityGroupName, getpid(), requestId);
+    dcgmGpuGrp_t groupId;
+    auto fieldResult = dcgmOps.dcgmGroupCreate(dcgmHandle, DCGM_GROUP_EMPTY, groupName.c_str(), &groupId);
+    if (fieldResult != DCGM_ST_OK)
+    {
+        log_debug("Cannot create an entity group for {} discovery. Return: {}", entityGroupName, fieldResult);
+        return fieldValues;
+    }
+
+    DcgmNs::Defer destroyGroup([&dcgmOps, dcgmHandle, groupId, entityGroupName] {
+        auto const destroyResult = dcgmOps.dcgmGroupDestroy(dcgmHandle, groupId);
+        if (destroyResult != DCGM_ST_OK)
+        {
+            log_debug("Cannot destroy the {} discovery entity group. Return: {}", entityGroupName, destroyResult);
+        }
+    });
+
+    for (auto const entityId : entityIds)
+    {
+        fieldResult = dcgmOps.dcgmGroupAddEntity(dcgmHandle, groupId, entityGroupId, entityId);
+        if (fieldResult != DCGM_ST_OK)
+        {
+            log_debug(
+                "Cannot add {} {} to the discovery entity group. Return: {}", entityGroupName, entityId, fieldResult);
+            return fieldValues;
+        }
+    }
+
+    std::vector<unsigned short> fieldIds(requestedFieldIds.begin(), requestedFieldIds.end());
+    dcgmFieldGrp_t fieldGroupId;
+    auto const fieldGroupName = fmt::format("dcgmi_{}_info_{}_{}", entityGroupName, getpid(), requestId);
+    fieldResult               = dcgmOps.dcgmFieldGroupCreate(
+        dcgmHandle, static_cast<int>(fieldIds.size()), fieldIds.data(), fieldGroupName.c_str(), &fieldGroupId);
+    if (fieldResult != DCGM_ST_OK)
+    {
+        log_debug("Cannot create a field group for {} discovery. Return: {}", entityGroupName, fieldResult);
+        return fieldValues;
+    }
+
+    DcgmNs::Defer destroyFieldGroup([&dcgmOps, dcgmHandle, fieldGroupId, entityGroupName] {
+        auto const destroyResult = dcgmOps.dcgmFieldGroupDestroy(dcgmHandle, fieldGroupId);
+        if (destroyResult != DCGM_ST_OK)
+        {
+            log_debug("Cannot destroy the {} discovery field group. Return: {}", entityGroupName, destroyResult);
+        }
+    });
+
+    fieldResult = dcgmOps.dcgmWatchFields(dcgmHandle, groupId, fieldGroupId, 1000000, 60.0, 1);
+    if (fieldResult != DCGM_ST_OK)
+    {
+        log_debug("Cannot watch {} discovery fields. Return: {}", entityGroupName, fieldResult);
+        return fieldValues;
+    }
+
+    DcgmNs::Defer unwatchFields([&dcgmOps, dcgmHandle, groupId, fieldGroupId, entityGroupName] {
+        auto const unwatchResult = dcgmOps.dcgmUnwatchFields(dcgmHandle, groupId, fieldGroupId);
+        if (unwatchResult != DCGM_ST_OK)
+        {
+            log_debug("Cannot unwatch {} discovery fields. Return: {}", entityGroupName, unwatchResult);
+        }
+    });
+
+    std::vector<dcgmFieldValue_v2> values(entityIds.size() * fieldIds.size());
+    CompletedFields completedFields;
+    for (unsigned int retry = 0; retry <= c_valueRetryCount; ++retry)
+    {
+        values.assign(values.size(), dcgmFieldValue_v2 {});
+        fieldResult = dcgmOps.dcgmEntitiesGetLatestValues(dcgmHandle,
+                                                          entities.data(),
+                                                          static_cast<unsigned int>(entities.size()),
+                                                          fieldIds.data(),
+                                                          static_cast<unsigned int>(fieldIds.size()),
+                                                          0,
+                                                          values.data());
+        if (fieldResult == DCGM_ST_OK)
+        {
+            ValidateAndStoreFieldValues(values, entityGroupId, fieldIds, fieldValues, completedFields);
+
+            auto const hasAllFields = std::ranges::all_of(entityIds, [&](dcgm_field_eid_t entityId) {
+                return std::ranges::all_of(
+                    fieldIds, [&](unsigned short fieldId) { return completedFields.contains({ entityId, fieldId }); });
+            });
+            if (hasAllFields)
+            {
+                break;
+            }
+        }
+        else if (fieldResult != DCGM_ST_NO_DATA)
+        {
+            log_debug("Cannot get {} discovery fields from remote node. Return: {}", entityGroupName, fieldResult);
+            break;
+        }
+
+        if (retry < c_valueRetryCount)
+        {
+            std::this_thread::sleep_for(c_valueRetryDelay);
+        }
+    }
+    return fieldValues;
+}
+
+/**
+ * Returns a printable field value for discovery output.
+ *
+ * @param[in] valuesByEntityId Values returned by GetValuesByEntityId().
+ * @param[in] entityId         Entity whose value is displayed.
+ * @param[in] fieldId          Field whose value is displayed.
+ *
+ * @return The value with non-printable characters replaced by '?', or "N/A" when the value is unavailable.
+ *
+ * @note A value is unavailable when it was not returned, was not supported, or had a non-OK status.
+ */
+[[nodiscard]] static std::string GetDisplayFieldValue(ValuesByEntityId const &valuesByEntityId,
+                                                      dcgm_field_eid_t entityId,
+                                                      unsigned short fieldId)
+{
+    auto const entityIt = valuesByEntityId.find(entityId);
+    if (entityIt == valuesByEntityId.end())
+    {
+        return "N/A";
+    }
+
+    auto const valueIt = entityIt->second.find(fieldId);
+    if (valueIt == entityIt->second.end())
+    {
+        return "N/A";
+    }
+
+    auto fieldValue = valueIt->second;
+    std::ranges::replace_if(fieldValue, [](unsigned char character) { return std::isprint(character) == 0; }, '?');
+    return fieldValue;
+}
+
+/**
+ * Formats an NvSwitch UUID for display, converting a decimal 64-bit value to zero-padded hexadecimal.
+ *
+ * @param[in] value NvSwitch UUID field value.
+ *
+ * @return "0x" followed by 16 hexadecimal digits when @p value is a decimal uint64, otherwise @p value unchanged.
+ */
+[[nodiscard]] static std::string FormatNvSwitchUuid(std::string_view value)
+{
+    std::uint64_t uuid     = 0;
+    auto const *const last = value.data() + value.size();
+    auto const [ptr, ec]   = std::from_chars(value.data(), last, uuid);
+    if (ec != std::errc {} || ptr != last)
+    {
+        return std::string { value };
+    }
+
+    return fmt::format("0x{:016x}", uuid);
+}
+
+/********************************************************************************/
 dcgmReturn_t Query::DisplayDiscoveredDevices(dcgmHandle_t dcgmHandle, bool showAll)
 {
     dcgmReturn_t result;
@@ -372,7 +609,7 @@ dcgmReturn_t Query::DisplayDiscoveredDevices(dcgmHandle_t dcgmHandle, bool showA
         std::ranges::sort(entityIds);
 
         // Get filtered GPU statuses as lazy view
-        auto filteredGpus = HelperGetFilteredGpuStatuses(dcgmHandle, entityIds, showAll, &m_dcgmOps);
+        auto filteredGpus = HelperGetFilteredGpuStatuses(dcgmHandle, entityIds, showAll, m_dcgmOps);
 
         // Iterate and count as we go
         std::size_t filteredCount = 0;
@@ -381,7 +618,7 @@ dcgmReturn_t Query::DisplayDiscoveredDevices(dcgmHandle_t dcgmHandle, bool showA
             ++filteredCount;
 
             stDeviceAttributes.version = dcgmDeviceAttributes_version;
-            result                     = m_dcgmOps->dcgmGetDeviceAttributes(dcgmHandle, gpuId, &stDeviceAttributes);
+            result                     = m_dcgmOps.dcgmGetDeviceAttributes(dcgmHandle, gpuId, &stDeviceAttributes);
 
             if (DCGM_ST_OK != result)
             {
@@ -412,8 +649,12 @@ dcgmReturn_t Query::DisplayDiscoveredDevices(dcgmHandle_t dcgmHandle, bool showA
         DcgmiOutput &out = outColumns;
 
         DcgmiOutputFieldSelector switchIdSelector = DcgmiOutputFieldSelector().child(c_switchId);
+        DcgmiOutputFieldSelector infoSelector     = DcgmiOutputFieldSelector().child(c_info);
+
+        out.setOption(DCGMI_OUTPUT_OPTIONS_SEPARATE_SECTIONS, true);
 
         out.addColumn(11, c_switchId, switchIdSelector);
+        out.addColumn(70, c_info, infoSelector);
         /* display the NvSwitches in the system */
 
         result = HelperGetEntityList(dcgmHandle, DCGM_FE_SWITCH, entityIds);
@@ -426,20 +667,35 @@ dcgmReturn_t Query::DisplayDiscoveredDevices(dcgmHandle_t dcgmHandle, bool showA
         }
 
         std::cout << entityIds.size() << " NvSwitch" << (entityIds.size() == 1 ? "" : "es") << " found." << std::endl;
-        for (unsigned int i = 0; i < entityIds.size(); i++)
+        auto const valuesByEntityId
+            = GetValuesByEntityId(dcgmHandle, DCGM_FE_SWITCH, entityIds, c_nvSwitchInfoFieldIds, m_dcgmOps);
+
+        for (auto const &entityId : entityIds)
         {
-            out[std::to_string(entityIds[i])][c_switchId] = entityIds[i];
+            auto const entityKey       = std::to_string(entityId);
+            out[entityKey][c_switchId] = entityId;
+            out[entityKey][c_info].setOrAppend(fmt::format(
+                "{}: {}", c_name, GetDisplayFieldValue(valuesByEntityId, entityId, DCGM_FI_DEV_NVSWITCH_NAME)));
+            out[entityKey][c_info].setOrAppend(fmt::format(
+                "{}: {}",
+                c_uuid,
+                FormatNvSwitchUuid(GetDisplayFieldValue(valuesByEntityId, entityId, DCGM_FI_DEV_NVSWITCH_UUID))));
         }
         std::cout << out.str();
     }
 
     {
-        DcgmiOutputColumns out;
+        DcgmiOutputColumns outColumns;
+        DcgmiOutput &out = outColumns;
 
         DcgmiOutputFieldSelector ibCxIdSelector = DcgmiOutputFieldSelector().child(c_cxId);
+        DcgmiOutputFieldSelector infoSelector   = DcgmiOutputFieldSelector().child(c_info);
+
+        out.setOption(DCGMI_OUTPUT_OPTIONS_SEPARATE_SECTIONS, true);
 
         out.addColumn(10, c_cxId, ibCxIdSelector);
-        /* display the NvSwitches in the system */
+        out.addColumn(70, c_info, infoSelector);
+        /* Display the ConnectX devices in the system. */
 
         result = HelperGetEntityList(dcgmHandle, DCGM_FE_CONNECTX, entityIds);
         if (DCGM_ST_OK != result && DCGM_ST_NOT_SUPPORTED != result && DCGM_ST_FUNCTION_NOT_FOUND != result)
@@ -451,9 +707,16 @@ dcgmReturn_t Query::DisplayDiscoveredDevices(dcgmHandle_t dcgmHandle, bool showA
         }
 
         std::cout << entityIds.size() << " ConnectX found." << std::endl;
+        auto const valuesByEntityId
+            = GetValuesByEntityId(dcgmHandle, DCGM_FE_CONNECTX, entityIds, c_connectXInfoFieldIds, m_dcgmOps);
+
         for (auto const &entityId : entityIds)
         {
             out[std::to_string(entityId)][c_cxId] = entityId;
+            out[std::to_string(entityId)][c_info].setOrAppend(fmt::format(
+                "{}: {}", c_name, GetDisplayFieldValue(valuesByEntityId, entityId, DCGM_FI_DEV_CONNECTX_NAME)));
+            out[std::to_string(entityId)][c_info].setOrAppend(fmt::format(
+                "{}: {}", c_guid, GetDisplayFieldValue(valuesByEntityId, entityId, DCGM_FI_DEV_CONNECTX_GUID)));
         }
         std::cout << out.str();
     }
@@ -478,7 +741,7 @@ dcgmReturn_t Query::DisplayDeviceInfo(dcgmHandle_t dcgmHandle,
         return result;
     }
 
-    result = m_dcgmOps->dcgmGetDeviceAttributes(dcgmHandle, requestedGpuId, &stDeviceAttributes);
+    result = m_dcgmOps.dcgmGetDeviceAttributes(dcgmHandle, requestedGpuId, &stDeviceAttributes);
 
     if (result != DCGM_ST_OK)
     {
@@ -555,7 +818,7 @@ dcgmReturn_t Query::DisplayCpuInfo(dcgmHandle_t dcgmHandle, unsigned int request
     // Check if input attribute flags are valid
     dcgmReturn_t result = DCGM_ST_OK;
 
-    result = m_dcgmOps->dcgmGetCpuHierarchy_v2(dcgmHandle, &stCpuHierarchy);
+    result = m_dcgmOps.dcgmGetCpuHierarchy_v2(dcgmHandle, &stCpuHierarchy);
     if (result != DCGM_ST_OK)
     {
         SHOW_AND_LOG_ERROR << fmt::format("Unable to get CPU hierarchy. Error: {}: {}", result, errorString(result));
@@ -608,7 +871,7 @@ dcgmReturn_t Query::DisplayGroupInfo(dcgmHandle_t mNvcmHandle,
     std::unique_ptr<dcgmGroupInfo_t> stNvcmGroupInfo = std::make_unique<dcgmGroupInfo_t>();
 
     stNvcmGroupInfo->version = dcgmGroupInfo_version;
-    result = m_dcgmOps->dcgmGroupGetInfo(mNvcmHandle, (dcgmGpuGrp_t)(long long)requestedGroupId, stNvcmGroupInfo.get());
+    result = m_dcgmOps.dcgmGroupGetInfo(mNvcmHandle, (dcgmGpuGrp_t)(long long)requestedGroupId, stNvcmGroupInfo.get());
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -679,7 +942,7 @@ dcgmReturn_t Query::HelperDisplayNonVerboseGroup(dcgmHandle_t mNvcmHandle,
         }
 
         stDeviceAttributes[i].version = dcgmDeviceAttributes_version;
-        result                        = m_dcgmOps->dcgmGetDeviceAttributes(
+        result                        = m_dcgmOps.dcgmGetDeviceAttributes(
             mNvcmHandle, stNvcmGroupInfo.entityList[i].entityId, &stDeviceAttributes[i]);
 
         if (result != DCGM_ST_OK)
@@ -929,7 +1192,7 @@ void Query::HelperDisplayWorkloadPowerProfiles(dcgmHandle_t dcgmHandle, unsigned
     profilesInfo.version  = dcgmWorkloadPowerProfileProfilesInfo_version1;
     profileStatus.version = dcgmDeviceWorkloadPowerProfilesStatus_version1;
 
-    result = m_dcgmOps->dcgmGetDeviceWorkloadPowerProfileInfo(dcgmHandle, gpuId, &profilesInfo, &profileStatus);
+    result = m_dcgmOps.dcgmGetDeviceWorkloadPowerProfileInfo(dcgmHandle, gpuId, &profilesInfo, &profileStatus);
 
     if (result != DCGM_ST_OK)
     {
@@ -1147,7 +1410,7 @@ dcgmReturn_t Query::DisplayHierarchyInfo(dcgmHandle_t handle)
     dcgmMigHierarchy_v2 hierarchy {};
     hierarchy.version = dcgmMigHierarchy_version2;
 
-    dcgmReturn_t ret = m_dcgmOps->dcgmGetGpuInstanceHierarchy(handle, &hierarchy);
+    dcgmReturn_t ret = m_dcgmOps.dcgmGetGpuInstanceHierarchy(handle, &hierarchy);
     if (ret != DCGM_ST_OK)
     {
         std::cout << "Error: Cannot get hierarchy information from the hostengine. Return: " << errorString(ret)
@@ -1174,7 +1437,7 @@ dcgmReturn_t Query::HelperGetEntityList(dcgmHandle_t dcgmHandle,
 
     entityIds.clear();
 
-    result = m_dcgmOps->dcgmGetEntityGroupEntities(dcgmHandle, entityGroup, entities, &numItems, 0);
+    result = m_dcgmOps.dcgmGetEntityGroupEntities(dcgmHandle, entityGroup, entities, &numItems, 0);
     if (DCGM_ST_OK != result)
     {
         if (result != DCGM_ST_MODULE_NOT_LOADED && DCGM_ST_NOT_SUPPORTED != result
@@ -1195,7 +1458,7 @@ dcgmReturn_t Query::HelperGetEntityList(dcgmHandle_t dcgmHandle,
 }
 
 /********************************************************************************/
-std::string Query::HelperFormatClock(dcgmClockSet_t clock)
+std::string Query::HelperFormatClock(dcgmClockSet_v1 clock)
 {
     std::stringstream ss;
 
@@ -1334,7 +1597,7 @@ std::vector<std::pair<uint32_t, uint32_t>> HelperGetCpuRangesFromBitmask(uint64_
 QueryDeviceInfo::QueryDeviceInfo(std::string hostname,
                                  unsigned int device,
                                  std::string attributes,
-                                 DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                 DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , queryObj(dcgmOps)
     , deviceNum(device)
@@ -1359,7 +1622,7 @@ dcgmReturn_t QueryDeviceInfo::DoExecuteConnected()
 QueryCpuInfo::QueryCpuInfo(std::string hostname,
                            unsigned int cpu,
                            std::string attributes,
-                           DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                           DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , queryObj(dcgmOps)
     , cpuNum(cpu)
@@ -1385,7 +1648,7 @@ QueryGroupInfo::QueryGroupInfo(std::string hostname,
                                unsigned int group,
                                std::string attributes,
                                bool verbose,
-                               DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                               DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , queryObj(dcgmOps)
     , groupNum(group)
@@ -1409,7 +1672,7 @@ dcgmReturn_t QueryGroupInfo::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-QueryDeviceList::QueryDeviceList(std::string hostname, bool showAll, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+QueryDeviceList::QueryDeviceList(std::string hostname, bool showAll, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , queryObj(dcgmOps)
     , m_showAll(showAll)
@@ -1430,7 +1693,7 @@ dcgmReturn_t QueryDeviceList::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-QueryHierarchyInfo::QueryHierarchyInfo(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+QueryHierarchyInfo::QueryHierarchyInfo(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , m_queryObj(dcgmOps)
 {

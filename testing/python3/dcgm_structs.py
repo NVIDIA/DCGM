@@ -172,6 +172,7 @@ DCGM_ST_CHILD_SIGNAL_RECEIVED = -64  # A child process received a signal
 DCGM_ST_CALLER_ALREADY_STOPPED = -65  # The caller is already stopped
 DCGM_ST_DIAG_STOPPED = -66  # The DCGM Diagnostic was stopped
 DCGM_ST_GPUS_DETACHED = -67  # The GPUs are detached
+DCGM_ST_WATCH_FREQUENCY = -68  # The requested watch frequency is too high
 
 DCGM_GROUP_DEFAULT = 0  # All the GPUs on the node are added to the group
 DCGM_GROUP_EMPTY = 1  # Creates an empty group
@@ -387,6 +388,7 @@ class DCGMError(Exception):
         DCGM_ST_CALLER_ALREADY_STOPPED: "The caller is already stopped",
         DCGM_ST_DIAG_STOPPED: "The DCGM Diagnostic was stopped",
         DCGM_ST_GPUS_DETACHED: "Cannot perform the requested operation because the GPUs are detached",
+        DCGM_ST_WATCH_FREQUENCY: "Watching this field at high frequencies causes undefined behavior. See log for additional details.",
     }
 
     def __new__(typ, value):
@@ -870,6 +872,20 @@ class c_dcgmClockSet_v1(_PrintableStructure):
         ('smClock', c_uint)  # /* SM Clock */
     ]
 
+
+class c_dcgmClockSet_v2(_PrintableStructure):
+    _fields_ = [
+        ('version', c_uint),
+        ('memClock', c_int64),  # Hertz
+        ('smClock', c_int64),  # Hertz
+    ]
+
+
+dcgmClockSet_version1 = make_dcgm_version(c_dcgmClockSet_v1, 1)
+dcgmClockSet_version2 = make_dcgm_version(c_dcgmClockSet_v2, 2)
+dcgmClockSet_version = dcgmClockSet_version2
+c_dcgmClockSet_t = c_dcgmClockSet_v2
+
 # Represents a entityGroupId + entityId pair to uniquely identify a given entityId inside
 # a group of entities
 # Added in DCGM 1.5.0
@@ -1120,6 +1136,24 @@ class c_dcgmDeviceMemoryUsage_v1(_PrintableStructure):
         ('fbFree', c_uint)
     ]
 
+
+class c_dcgmDeviceMemoryUsage_v2(_PrintableStructure):
+    _fields_ = [
+        ('version', c_uint),
+        ('bar1Total', c_int64),  # Bytes
+        ('fbTotal', c_int64),  # Bytes
+        ('fbUsed', c_int64),  # Bytes
+        ('fbFree', c_int64),  # Bytes
+    ]
+
+
+dcgmDeviceMemoryUsage_version1 = make_dcgm_version(
+    c_dcgmDeviceMemoryUsage_v1, 1)
+dcgmDeviceMemoryUsage_version2 = make_dcgm_version(
+    c_dcgmDeviceMemoryUsage_v2, 2)
+dcgmDeviceMemoryUsage_version = dcgmDeviceMemoryUsage_version2
+c_dcgmDeviceMemoryUsage_t = c_dcgmDeviceMemoryUsage_v2
+
 # /**
 #  * Represents utilization values of vGPUs running on the device
 #  */
@@ -1322,6 +1356,19 @@ class c_dcgmDeviceAttributes_v3(_PrintableStructure):
 
 
 dcgmDeviceAttributes_version3 = make_dcgm_version(c_dcgmDeviceAttributes_v3, 3)
+
+
+class c_dcgmDeviceAttributes_v4(_PrintableStructure):
+    _fields_ = [
+        (name, c_dcgmDeviceMemoryUsage_v2 if name == 'memoryUsage' else field_type)
+        for name, field_type in c_dcgmDeviceAttributes_v3._fields_
+    ]
+
+
+dcgmDeviceAttributes_version4 = make_dcgm_version(c_dcgmDeviceAttributes_v4, 4)
+dcgmDeviceAttributes_version = dcgmDeviceAttributes_version4
+c_dcgmDeviceAttributes_t = c_dcgmDeviceAttributes_v4
+
 
 # /**
 #  * Represents attributes info for a MIG device
@@ -1556,11 +1603,21 @@ DcgmLoggingSeverityDebug = 5
 DcgmLoggingSeverityVerbose = 6
 
 
-class c_dcgmConfigPerfStateSettings_t(_PrintableStructure):
+class c_dcgmConfigPerfStateSettings_v1(_PrintableStructure):
     _fields_ = [
         ('syncBoost', c_uint),
         ('targetClocks', c_dcgmClockSet_v1),
     ]
+
+
+class c_dcgmConfigPerfStateSettings_v2(_PrintableStructure):
+    _fields_ = [
+        ('syncBoost', c_uint),
+        ('targetClocks', c_dcgmClockSet_v2),
+    ]
+
+
+c_dcgmConfigPerfStateSettings_t = c_dcgmConfigPerfStateSettings_v2
 
 
 class c_dcgmWorkloadPowerProfileInfo_v1(_PrintableStructure):
@@ -1614,13 +1671,25 @@ class c_dcgmDeviceConfig_v2(_PrintableStructure):
         ('gpuId', c_uint),
         ('mEccMode', c_uint),
         ('mComputeMode', c_uint),
-        ('mPerfState', c_dcgmConfigPerfStateSettings_t),
+        ('mPerfState', c_dcgmConfigPerfStateSettings_v1),
         ('mPowerLimit', c_dcgmConfigPowerLimit),
         ('mWorkloadPowerProfiles', c_uint * DCGM_WORKLOAD_POWER_PROFILE_ARRAY_SIZE)
     ]
 
 
 dcgmDeviceConfig_version2 = make_dcgm_version(c_dcgmDeviceConfig_v2, 2)
+
+
+class c_dcgmDeviceConfig_v3(_PrintableStructure):
+    _fields_ = [
+        (name, c_dcgmConfigPerfStateSettings_v2 if name == 'mPerfState' else field_type)
+        for name, field_type in c_dcgmDeviceConfig_v2._fields_
+    ]
+
+
+dcgmDeviceConfig_version3 = make_dcgm_version(c_dcgmDeviceConfig_v3, 3)
+dcgmDeviceConfig_version = dcgmDeviceConfig_version3
+c_dcgmDeviceConfig_t = c_dcgmDeviceConfig_v3
 
 # Structure to represent default vGPU configuration for a device
 
@@ -1632,7 +1701,7 @@ class c_dcgmDeviceVgpuConfig_v1(_PrintableStructure):
         ('gpuId', c_uint),
         ('mEccMode', c_uint),
         ('mComputeMode', c_uint),
-        ('mPerfState', c_dcgmConfigPerfStateSettings_t),
+        ('mPerfState', c_dcgmConfigPerfStateSettings_v1),
         ('mPowerLimit', c_dcgmConfigPowerLimit)
     ]
 
@@ -2193,6 +2262,24 @@ class c_dcgmPidSingleInfo_t(_PrintableStructure):
     ]
 
 
+# Preserve the legacy Python alias for existing callers.
+c_dcgmPidSingleInfo_v1 = c_dcgmPidSingleInfo_t
+
+
+class c_dcgmPidSingleInfo_v2(_PrintableStructure):
+    _fields_ = [
+        (name, c_double if name in (
+            'energyConsumed', 'startTime', 'endTime', 'powerViolationTime',
+            'thermalViolationTime', 'reliabilityViolationTime',
+            'boardLimitViolationTime', 'lowUtilizationTime', 'syncBoostTime')
+         else c_double * 10 if name == 'xidCriticalErrorsTs'
+         else c_dcgmStatSummaryFp64_t if name in ('smUtilization', 'memoryUtilization')
+         else c_dcgmStatSummaryInt64_t if name in ('memoryClock', 'smClock')
+         else field_type)
+        for name, field_type in c_dcgmPidSingleInfo_v1._fields_
+    ]
+
+
 class c_dcgmPidInfo_v2(_PrintableStructure):
     _fields_ = [
         ('version', c_uint32),
@@ -2204,7 +2291,19 @@ class c_dcgmPidInfo_v2(_PrintableStructure):
     ]
 
 
+class c_dcgmPidInfo_v3(_PrintableStructure):
+    _fields_ = [
+        (name, c_dcgmPidSingleInfo_v2 if name == 'summary'
+         else c_dcgmPidSingleInfo_v2 * DCGM_MAX_NUM_DEVICES if name == 'gpus'
+         else field_type)
+        for name, field_type in c_dcgmPidInfo_v2._fields_
+    ]
+
+
 dcgmPidInfo_version2 = make_dcgm_version(c_dcgmPidInfo_v2, 2)
+dcgmPidInfo_version3 = make_dcgm_version(c_dcgmPidInfo_v3, 3)
+dcgmPidInfo_version = dcgmPidInfo_version3
+c_dcgmPidInfo_t = c_dcgmPidInfo_v3
 
 
 class c_dcgmRunningProcess_v1(_PrintableStructure):
@@ -2896,6 +2995,14 @@ class c_dcgmRunDiag_v10(_PrintableStructure):
 
 dcgmRunDiag_version10 = make_dcgm_version(c_dcgmRunDiag_v10, 10)
 dcgmRunDiag_version11 = make_dcgm_version(c_dcgmRunDiag_v10, 11)
+
+
+class c_dcgmRunDiag_v12(_PrintableStructure):
+    _fields_ = [('statsPrefix' if name == 'statsPath' else name, fieldType)
+                for name, fieldType in c_dcgmRunDiag_v10._fields_]
+
+
+dcgmRunDiag_version12 = make_dcgm_version(c_dcgmRunDiag_v12, 12)
 
 # Latest c_dcgmRunDiag class
 c_dcgmRunDiag_t = c_dcgmRunDiag_v10

@@ -42,7 +42,7 @@ inline dcgmCoreCallbacks_t MakeResourceReservationCallbacks(ResourceReservationC
                  if (header->subCommand == DcgmCoreReqIdLoggingGetSeverity)
                  {
                      auto *msg     = reinterpret_cast<dcgmCoreGetSeverity_t *>(header);
-                     msg->response = DcgmLoggingSeverityError;
+                     msg->response = DcgmLoggingSeverityNone;
                      return DCGM_ST_OK;
                  }
 

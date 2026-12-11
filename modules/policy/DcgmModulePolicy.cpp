@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <future>
 #include <memory>
@@ -476,10 +477,21 @@ dcgmReturn_t DcgmModulePolicy::ProcessGetAllPolicies(dcgm_policy_msg_get_all_t *
 
 dcgmReturn_t DcgmModulePolicy::ProcessImportPolicies(dcgm_policy_msg_import_t *msg)
 {
-    auto ret = CheckVersion(&msg->header, dcgm_policy_msg_import_version);
-    if (ret != DCGM_ST_OK)
+    bool const hasCountsOut = (msg->header.version == dcgm_policy_msg_import_version2);
+
     {
-        return ret;
+        auto const expectedVersion = hasCountsOut ? dcgm_policy_msg_import_version2 : dcgm_policy_msg_import_version1;
+        auto ret                   = CheckVersion(&msg->header, expectedVersion);
+        if (ret != DCGM_ST_OK)
+        {
+            return ret;
+        }
+    }
+
+    if (hasCountsOut)
+    {
+        msg->parsedCount  = 0;
+        msg->skippedCount = 0;
     }
 
     if (msg->pathLength == 0 || msg->pathLength > DCGM_POLICY_MAX_PATH)
@@ -499,13 +511,20 @@ dcgmReturn_t DcgmModulePolicy::ProcessImportPolicies(dcgm_policy_msg_import_t *m
 
     try
     {
-        auto const pathLength = nulPos == pathEnd ? msg->pathLength : msg->pathLength - 1;
+        size_t const pathLength = nulPos == pathEnd ? msg->pathLength : msg->pathLength - 1;
         std::string path(msg->path, pathLength);
-        return EnqueueSync(
+        DcgmPolicyParseStats parseStats;
+        auto const ret = EnqueueSync(
             "Import field policies",
-            [this, path = std::move(path)] { return mpPolicyManager->ImportPolicies(path); },
+            [this, path = std::move(path), &parseStats] { return mpPolicyManager->ImportPolicies(path, &parseStats); },
             {},
             true);
+        if (hasCountsOut)
+        {
+            msg->parsedCount  = parseStats.parsedCount;
+            msg->skippedCount = parseStats.skippedCount;
+        }
+        return ret;
     }
     catch (std::exception const &e)
     {

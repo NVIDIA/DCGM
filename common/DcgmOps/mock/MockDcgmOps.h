@@ -111,6 +111,7 @@ public:
         int attachCallCount                = 0;
         int detachCallCount                = 0;
         std::function<void()> shutdownCallback;
+        std::function<void(dcgmHandle_t)> disconnectCallback;
         dcgmHandle_t lastVersionHandle                = 0;
         dcgmHandle_t lastEnvironmentHandle            = 0;
         dcgmHandle_t lastDisconnectedHandle           = 0;
@@ -413,6 +414,8 @@ public:
         dcgmReturn_t getOneReturn        = DCGM_ST_OK;
         dcgmReturn_t getAllReturn        = DCGM_ST_OK;
         dcgmReturn_t importReturn        = DCGM_ST_OK;
+        unsigned int importParsedCount   = 0;
+        unsigned int importSkippedCount  = 0;
         dcgmReturn_t getViolationsReturn = DCGM_ST_OK;
         int createCallCount              = 0;
         int modifyCallCount              = 0;
@@ -563,10 +566,17 @@ public:
         dcgmReturn_t actionValidateReturn = DCGM_ST_OK;
         int actionValidateCallCount       = 0;
         dcgmHandle_t lastHandle           = 0;
+        unsigned int lastRunVersion       = 0;
+        unsigned int lastDebugLevel       = 0;
+        std::string lastLogFile;
+        std::string lastStatsPrefix;
     };
 
     struct MnDiagState
     {
+        using RunHandler = std::function<dcgmReturn_t(dcgmHandle_t, dcgmRunMnDiag_v2 const *, dcgmMnDiagResponse_v2 *)>;
+        using StopHandler = std::function<dcgmReturn_t(dcgmHandle_t)>;
+
         dcgmReturn_t runReturn                          = DCGM_ST_OK;
         dcgmReturn_t stopReturn                         = DCGM_ST_OK;
         int runCallCount                                = 0;
@@ -575,6 +585,8 @@ public:
         dcgmHandle_t lastStopHandle                     = 0;
         unsigned int lastRunVersion                     = 0;
         std::unique_ptr<dcgmMnDiagResponse_v2> response = std::make_unique<dcgmMnDiagResponse_v2>();
+        RunHandler runHandler;
+        StopHandler stopHandler;
     };
 
     struct ProfileState
@@ -753,6 +765,10 @@ public:
                                   dcgmPolicyInfo_t *policy);
     dcgmReturn_t dcgmPolicyGetAll(dcgmHandle_t pDcgmHandle, dcgmPolicyInfo_t *policies, unsigned int *count);
     dcgmReturn_t dcgmPolicyImport(dcgmHandle_t pDcgmHandle, const char *path);
+    dcgmReturn_t dcgmPolicyImport_v2(dcgmHandle_t pDcgmHandle,
+                                     char const *path,
+                                     unsigned int *parsedCount,
+                                     unsigned int *skippedCount);
     dcgmReturn_t dcgmPolicyGetViolations(dcgmHandle_t pDcgmHandle,
                                          int64_t sinceTimestamp,
                                          dcgm_policy_violation_t *violations,

@@ -30,7 +30,7 @@ DcgmiSettingsSetLoggingSeverity::DcgmiSettingsSetLoggingSeverity(const std::stri
                                                                  const std::string &targetLogger,
                                                                  const std::string &targetSeverity,
                                                                  const bool outputAsJson,
-                                                                 DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                                 DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
 {
     m_hostName      = hostname;
@@ -61,12 +61,12 @@ dcgmReturn_t DcgmiSettingsSetLoggingSeverity::DoExecuteConnected()
     logging.targetSeverity
         = (DcgmLoggingSeverity_t)LoggingSeverityFromString(mTargetSeverity.c_str(), DcgmLoggingSeverityWarning);
 
-    return m_dcgmOps->dcgmHostengineSetLoggingSeverity(m_dcgmHandle, &logging);
+    return m_dcgmOps.dcgmHostengineSetLoggingSeverity(m_dcgmHandle, &logging);
 }
 
 DcgmiSettingsAttachDetachDriver::DcgmiSettingsAttachDetachDriver(std::string hostname,
                                                                  bool attach,
-                                                                 DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                                 DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
 {
     m_hostName = std::move(hostname);
@@ -77,10 +77,10 @@ dcgmReturn_t DcgmiSettingsAttachDetachDriver::DoExecuteConnected()
 {
     if (m_attach)
     {
-        return m_dcgmOps->dcgmAttachDriver(m_dcgmHandle);
+        return m_dcgmOps.dcgmAttachDriver(m_dcgmHandle);
     }
     else
     {
-        return m_dcgmOps->dcgmDetachDriver(m_dcgmHandle);
+        return m_dcgmOps.dcgmDetachDriver(m_dcgmHandle);
     }
 }

@@ -20,7 +20,6 @@
         nvmlInitWithFlags;
         nvmlErrorString;
         nvmlShutdown;
-        nvmlCreateDevice;
         nvmlDeviceInject;
         nvmlDeviceInjectForFollowingCalls;
         nvmlDeviceReset;

@@ -83,6 +83,12 @@ def createDenylistApp(
         args.append("-r")
         args.append("memory bandwidth")
 
+    # Query the hostengine at its own port, when it is not on the default one.
+    import test_utils
+    hostname = test_utils.hostengine_address('localhost')
+    if hostname != 'localhost':
+        args.extend(['--hostname', hostname])
+
     return AppRunner(sys.executable, args)
 
 

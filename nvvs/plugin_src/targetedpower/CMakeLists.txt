@@ -13,6 +13,14 @@
 # limitations under the License.
 add_subdirectory(tests)
 
+if (BUILD_TESTING)
+    target_sources(targetedpowertests
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/TargetedPower_wrapper.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/TargetedPower_wrapper.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/TargetedPowerPluginInfo.cpp")
+endif()
+
 declare_nvvs_plugin(targetedpower .)
 
 foreach(CUDA_VER IN LISTS SUPPORTED_CUDA_VERSIONS)

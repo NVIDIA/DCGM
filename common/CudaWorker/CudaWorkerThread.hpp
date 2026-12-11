@@ -21,7 +21,7 @@
 
 #include "FieldWorkerFactoryAnyUniquePtr.hpp"
 #include "FieldWorkers.hpp"
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <DcgmTaskRunner.h>
 
 using TimePoint = std::chrono::time_point<std::chrono::system_clock>;
@@ -36,7 +36,7 @@ public:
      * @param[in] cudaOps Borrowed CUDA API interface.
      * @param[in] fieldWorkerFactory Factory used to create profiling-field workers.
      */
-    CudaWorkerThread(CudaOpsAnyPtr cudaOps, FieldWorkerFactoryAnyUniquePtr fieldWorkerFactory);
+    CudaWorkerThread(CudaOpsAnyRef cudaOps, FieldWorkerFactoryAnyUniquePtr fieldWorkerFactory);
 
     /*************************************************************************/
     /**
@@ -191,7 +191,7 @@ private:
 
     std::string m_cudaPeerBusId; /* PCI bus ID of our peer GPU */
 
-    CudaOpsAnyPtr m_cudaOps;                             //!< Borrowed CUDA API interface.
+    CudaOpsAnyRef m_cudaOps;                             //!< Borrowed CUDA API interface.
     FieldWorkerFactoryAnyUniquePtr m_fieldWorkerFactory; //!< Factory used to create profiling-field workers.
     std::unique_ptr<FieldWorkerBase> m_fieldWorker;      /* Currently active per-field worker. */
 

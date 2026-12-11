@@ -50,6 +50,12 @@ ChildProcessBuilder &ChildProcessBuilder::AddArgs(std::vector<std::string> args)
     return *this;
 }
 
+ChildProcessBuilder &ChildProcessBuilder::EnableCommandLineLogging()
+{
+    m_commandLineLoggingEnabled = true;
+    return *this;
+}
+
 ChildProcess ChildProcessBuilder::Build(IoContext &ioContext) const
 {
     ChildProcess cp;
@@ -81,7 +87,8 @@ ChildProcessBase &ChildProcessBuilder::Build(IoContext &ioContext, ChildProcessB
                    m_user.empty() ? std::nullopt : std::optional { m_user },
                    channelFd,
                    ChildProcessEnvironmentMode::Replace,
-                   allowedFds);
+                   allowedFds,
+                   m_commandLineLoggingEnabled);
     for (auto const fd : m_framedChannelFds)
     {
         if (channelFd.has_value() && fd == *channelFd)

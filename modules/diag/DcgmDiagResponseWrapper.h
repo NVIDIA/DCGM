@@ -22,7 +22,9 @@
 #include <DcgmLogging.h>
 #include <DiagResponseUtils.h>
 #include <json/json.h>
+#include <optional>
 #include <string>
+#include <vector>
 
 extern const std::string_view denylistName;
 extern const std::string_view nvmlLibName;
@@ -62,6 +64,17 @@ public:
 
     /*****************************************************************************/
     void RecordSystemError(std::string const &errorStr) const;
+
+    /** Replaces one uniquely matching system error produced through this wrapper.
+     *
+     * @param[in] original Exact current error text to match.
+     * @param[in] replacement New text, shorter than DCGM_ERR_MSG_LENGTH.
+     * @return True on replacement; false for an uninitialized wrapper, no current error, invalid bounds,
+     *         an oversized replacement, or no unique terminated match. Failure leaves the response unchanged.
+     * @note Only errors recorded by this wrapper, received via SetResult, or copied from EUD responses are eligible.
+     *       Error codes and other entries are preserved; caller-supplied errors present at binding are excluded.
+     */
+    bool ReplaceSystemError(std::string const &original, std::string const &replacement) const;
 
     /*****************************************************************************/
 
@@ -114,6 +127,22 @@ public:
     /*****************************************************************************/
     bool HasTest(const std::string &pluginName) const;
 
+    /** Latch the thermal-stop decision received on the internal NVVS channel.
+     * @param[in] stopped True when a GPU exceeded its maximum operating temperature.
+     */
+    void RecordGpuTemperatureStop(bool stopped)
+    {
+        m_gpuTemperatureStop = m_gpuTemperatureStop || stopped;
+    }
+
+    /** Check whether the diagnostic process reported a GPU temperature stop.
+     * @return True after a thermal-stop frame, for every supported response version.
+     */
+    [[nodiscard]] bool HasGpuTemperatureStop() const
+    {
+        return m_gpuTemperatureStop;
+    }
+
     /*****************************************************************************/
     dcgmReturn_t MergeEudResponse(DcgmDiagResponseWrapper &eudResponse);
 
@@ -122,6 +151,14 @@ public:
     bool AddCpuSerials();
 
     std::string GetSystemErr() const;
+    /** Collects bounded system-error strings produced through this wrapper.
+     *
+     * @return Current system-error strings, or an empty vector for an uninitialized wrapper,
+     *         no current errors, invalid counts, or an unterminated current system-error message.
+     * @note Errors must be recorded by this wrapper, received via SetResult, or copied from EUD responses.
+     *       Caller-supplied errors present at binding are excluded; the underlying response is unchanged.
+     */
+    std::vector<std::string> GetSystemErrors() const;
 
     unsigned int GetVersion() const;
 
@@ -162,11 +199,15 @@ protected:
         dcgmDiagResponse_v7 *v7ptr;   //!< Deprecated. A pointer to the version7 struct
     } m_response;
 
-    unsigned int m_version; //!< records the version of our dcgmDiagResponse_t
+    bool m_gpuTemperatureStop = false; //!< Internal run state retained across final response frames.
+    unsigned int m_version;            //!< records the version of our dcgmDiagResponse_t
 
     /*****************************************************************************/
     bool StateIsValid() const;
     friend class DcgmModuleDiag;
+
+private:
+    mutable std::optional<unsigned int> m_firstCurrentError;
 };
 
 #endif

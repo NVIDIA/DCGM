@@ -20,6 +20,7 @@
         dcgmActionValidate_v2;
         dcgmConfigEnforce;
         dcgmConfigGet;
+        dcgmConfigReset;
         dcgmConfigSet;
         dcgmConnect;
         dcgmConnect_v2;
@@ -63,6 +64,7 @@
         dcgmGroupRemoveDevice;
         dcgmGroupRemoveEntity;
         dcgmHealthCheck;
+        dcgmHealthClearXidHistory;
         dcgmHealthGet;
         dcgmHealthGetSupportedSystems;
         dcgmHealthSet;
@@ -93,6 +95,7 @@
         dcgmPolicyGetOne;
         dcgmPolicyGetViolations;
         dcgmPolicyImport;
+        dcgmPolicyImport_v2;
         dcgmPolicyModify;
         dcgmPolicyRegister_v3;
         dcgmPolicyRegister_v2;
@@ -155,7 +158,6 @@
         dcgmErrorGetCategoryByCode;
         dcgmErrorGetFormatMsgByCode;
         dcgmInjectEntityFieldValueToNvml;
-        dcgmCreateNvmlInjectionGpu;
         dcgmInjectNvmlDevice;
         dcgmInjectNvmlDeviceForFollowingCalls;
         dcgmInjectedNvmlDeviceReset;

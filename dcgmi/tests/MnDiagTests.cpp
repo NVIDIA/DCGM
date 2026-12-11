@@ -19,7 +19,12 @@
 #include <CoutCapture.hpp>
 #include <TempFile.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <filesystem>
+#include <future>
+#include <latch>
 #include <memory>
 
 #include <DcgmStringHelpers.h>
@@ -88,12 +93,12 @@ struct MnDiagTestFixture
     MnDiagTestFixture()
         : ownedMockDcgmOps(std::make_unique<DcgmNs::MockDcgmOps>())
         , mockDcgmOps(*ownedMockDcgmOps)
-        , dcgmOps(&mockDcgmOps)
+        , dcgmOps(mockDcgmOps)
     {}
 
     std::unique_ptr<DcgmNs::MockDcgmOps> ownedMockDcgmOps;
     DcgmNs::MockDcgmOps &mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
 };
 
 class TestStartMnDiag : public StartMnDiag
@@ -118,6 +123,79 @@ public:
         m_dcgmHandle = handle;
         return DoExecuteConnected();
     }
+};
+
+class BlockingMnDiagCallState
+{
+public:
+    dcgmReturn_t Run(dcgmMnDiagResponse_v2 *response)
+    {
+        m_response = response;
+        m_runStartedPromise.set_value();
+        m_finishRun.wait();
+
+        if (m_response != nullptr)
+        {
+            m_response->version = dcgmMnDiagResponse_version2;
+        }
+        m_runFinished.store(true);
+        return DCGM_ST_GENERIC_ERROR;
+    }
+
+    dcgmReturn_t Stop(dcgmReturn_t result = DCGM_ST_OK)
+    {
+        m_stopRequestedPromise.set_value();
+        return result;
+    }
+
+    bool WaitForRunStart(std::chrono::milliseconds timeout) const
+    {
+        return m_runStarted.wait_for(timeout) == std::future_status::ready;
+    }
+
+    bool WaitForStopRequest(std::chrono::milliseconds timeout) const
+    {
+        return m_stopRequested.wait_for(timeout) == std::future_status::ready;
+    }
+
+    void FinishRun()
+    {
+        if (!m_finishRunReleased.exchange(true))
+        {
+            m_finishRun.count_down();
+        }
+    }
+
+    bool RunFinished() const
+    {
+        return m_runFinished.load();
+    }
+
+private:
+    dcgmMnDiagResponse_v2 *m_response {};
+    std::promise<void> m_runStartedPromise;
+    std::shared_future<void> m_runStarted { m_runStartedPromise.get_future() };
+    std::promise<void> m_stopRequestedPromise;
+    std::shared_future<void> m_stopRequested { m_stopRequestedPromise.get_future() };
+    std::latch m_finishRun { 1 };
+    std::atomic<bool> m_finishRunReleased { false };
+    std::atomic<bool> m_runFinished { false };
+};
+
+class BlockingMnDiagRunGuard
+{
+public:
+    explicit BlockingMnDiagRunGuard(BlockingMnDiagCallState &blockingCalls)
+        : m_blockingCalls(blockingCalls)
+    {}
+
+    ~BlockingMnDiagRunGuard()
+    {
+        m_blockingCalls.FinishRun();
+    }
+
+private:
+    BlockingMnDiagCallState &m_blockingCalls;
 };
 } // namespace
 
@@ -1508,6 +1586,70 @@ TEST_CASE_METHOD(MnDiagTestFixture, "MnDiag command execution uses DCGM run and 
                 CHECK(mockDcgmOps.GetConnectV3CallCount() == 1);
                 CHECK(mockDcgmOps.m_mnDiagState.runCallCount == 0);
                 CHECK(mockDcgmOps.m_mnDiagState.stopCallCount == 0);
+            }
+        }
+    }
+}
+
+SCENARIO("MnDiag: interruption waits for the diagnostic worker")
+{
+    GIVEN("a diagnostic RPC that remains active until its stop request completes")
+    {
+        DcgmNs::MockDcgmOps mockDcgmOps;
+        BlockingMnDiagCallState blockingCalls;
+        std::atomic<bool> originalRequestDisconnected { false };
+        std::promise<void> originalRequestDisconnectPromise;
+        auto originalRequestDisconnect = originalRequestDisconnectPromise.get_future();
+        mockDcgmOps.m_mnDiagState.runHandler
+            = [&blockingCalls](dcgmHandle_t, dcgmRunMnDiag_v2 const *, dcgmMnDiagResponse_v2 *response) {
+                  return blockingCalls.Run(response);
+              };
+        DcgmNs::DcgmOpsAnyRef dcgmOps(mockDcgmOps);
+        auto request     = std::make_unique<dcgmRunMnDiag_v2>();
+        request->version = dcgmRunMnDiag_version2;
+        TestStartMnDiag command("mn-host", *request, false, dcgmOps);
+        auto handle = static_cast<dcgmHandle_t>(0x6d);
+
+        WHEN("the separate stop request fails after SIGINT")
+        {
+            using namespace std::chrono_literals;
+            constexpr auto eventTimeout              = 1s;
+            constexpr auto workerRunningCheckTimeout = 250ms;
+
+            mockDcgmOps.m_mnDiagState.stopHandler = [&blockingCalls](dcgmHandle_t) {
+                return blockingCalls.Stop(DCGM_ST_BADPARAM);
+            };
+            mockDcgmOps.m_hostEngineState.disconnectCallback = [&originalRequestDisconnected,
+                                                                &originalRequestDisconnectPromise,
+                                                                handle](dcgmHandle_t disconnectedHandle) {
+                if (disconnectedHandle == handle && !originalRequestDisconnected.exchange(true))
+                {
+                    originalRequestDisconnectPromise.set_value();
+                }
+            };
+
+            CoutCapture redirect;
+            auto result = std::async(std::launch::async, [&command, handle] { return command.RunWithHandle(handle); });
+            BlockingMnDiagRunGuard runGuard(blockingCalls);
+
+            REQUIRE(blockingCalls.WaitForRunStart(eventTimeout));
+            CHECK(std::raise(SIGINT) == 0);
+            CHECK(blockingCalls.WaitForStopRequest(eventTimeout));
+            CHECK(originalRequestDisconnect.wait_for(eventTimeout) == std::future_status::ready);
+            CHECK(result.wait_for(workerRunningCheckTimeout) == std::future_status::timeout);
+            blockingCalls.FinishRun();
+            REQUIRE(result.wait_for(eventTimeout) == std::future_status::ready);
+            auto const commandResult = result.get();
+            auto const output        = redirect.GetOutput();
+
+            THEN("the original connection closes and the worker finishes before the command returns")
+            {
+                CHECK(commandResult == DCGM_ST_GENERIC_ERROR);
+                CHECK(originalRequestDisconnected.load());
+                CHECK(blockingCalls.RunFinished());
+                CHECK(mockDcgmOps.m_mnDiagState.stopCallCount == 1);
+                CHECK(output.contains("Unable to complete multi-node diagnostic"));
+                CHECK_FALSE(output.contains("The numTest should be > 0"));
             }
         }
     }

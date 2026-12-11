@@ -82,14 +82,14 @@ void VerifyLinkEntityEncoding(dcgm_field_entity_group_t entityType,
 struct NvlinkTestFixture
 {
     NvlinkTestFixture()
-        : dcgmOps(&mockDcgmOps)
+        : dcgmOps(mockDcgmOps)
         , nvlink(dcgmOps)
     {
         mockDcgmOps.m_discoveryState.nvLinkStatus = MakeNvLinkStatus();
     }
 
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
     Nvlink nvlink;
 };
 } // namespace

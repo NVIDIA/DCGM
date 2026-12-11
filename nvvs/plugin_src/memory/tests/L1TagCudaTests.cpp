@@ -19,6 +19,7 @@
 #include <Memory_wrapper.h>
 #include <PluginInterface.h>
 #include <PluginStrings.h>
+#include <ScopedAtomic.hpp>
 #include <UniquePtrUtil.h>
 #include <dcgm_fields.h>
 
@@ -26,6 +27,7 @@
 #include <MockCudaOps.h>
 #include <MockDcgmOps.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 namespace DcgmNs
 {
@@ -34,12 +36,13 @@ namespace
     class DcgmRecorderStub : public DcgmRecorder
     {
     public:
-        DcgmRecorderStub(DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon)
+        DcgmRecorderStub(DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon)
             : DcgmRecorder(static_cast<dcgmHandle_t>(0), dcgmOps, nvvsCommon)
         {}
 
         dcgmReturn_t result       = DCGM_ST_OK;
         int64_t computeCapability = (8LL << 16);
+        int64_t temperature       = 80;
 
         dcgmReturn_t GetCurrentFieldValue(unsigned int gpuId,
                                           unsigned short fieldId,
@@ -54,6 +57,14 @@ namespace
             value.fieldId   = fieldId;
             value.fieldType = DCGM_FT_INT64;
             value.value.i64 = computeCapability;
+            if (fieldId == DCGM_FI_DEV_GPU_TEMP_CELSIUS)
+            {
+                value.value.i64 = temperature;
+            }
+            else if (fieldId == DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS)
+            {
+                value.value.i64 = 85;
+            }
             return result;
         }
     };
@@ -64,18 +75,18 @@ namespace
 
         L1TagCudaTestFixture()
             : entityList(MakeEntityList(kGpuId))
-            , dcgmOpsPtr(&mockDcgmOps)
+            , dcgmOpsPtr(mockDcgmOps)
             , cudaOpsUnique(std::make_unique<MockCudaOps>())
             , cudaOps(cudaOpsUnique.get())
-            , cudaOpsPtr(cudaOps)
+            , cudaOpsPtr(*cudaOps)
             , cudaCommonUnique(std::make_unique<MockCudaCommon>())
             , cudaCommon(cudaCommonUnique.get())
-            , cudaCommonPtr(cudaCommon)
+            , cudaCommonPtr(*cudaCommon)
             , memory(static_cast<dcgmHandle_t>(42),
                      std::make_unique<DcgmNs::MockDcgmOps>(),
                      std::make_unique<MockCudaOps>(),
                      std::make_unique<MockCudaCommon>(),
-                     &nvvsCommon)
+                     nvvsCommon)
             , globals(memory,
                       nullptr,
                       static_cast<dcgmHandle_t>(42),
@@ -83,12 +94,12 @@ namespace
                       kGpuId,
                       cudaOpsPtr,
                       cudaCommonPtr,
-                      &nvvsCommon)
+                      nvvsCommon)
         {
             memory.InitializeForEntityList(memory.GetMemoryTestName(), entityList);
             globals.cuDevice       = static_cast<CUdevice>(kGpuId);
             globals.cuCtx          = reinterpret_cast<CUcontext>(0x1);
-            recorder               = std::make_unique<DcgmRecorderStub>(dcgmOpsPtr, &nvvsCommon);
+            recorder               = std::make_unique<DcgmRecorderStub>(dcgmOpsPtr, nvvsCommon);
             recorderPtr            = recorder.get();
             globals.m_dcgmRecorder = std::move(recorder);
         }
@@ -118,13 +129,13 @@ namespace
 
         dcgmDiagPluginEntityList_v1 entityList;
         DcgmNs::MockDcgmOps mockDcgmOps;
-        DcgmNs::DcgmOpsAnyPtr dcgmOpsPtr;
+        DcgmNs::DcgmOpsAnyRef dcgmOpsPtr;
         std::unique_ptr<MockCudaOps> cudaOpsUnique;
         MockCudaOps *cudaOps;
-        CudaOpsAnyPtr cudaOpsPtr;
+        CudaOpsAnyRef cudaOpsPtr;
         std::unique_ptr<MockCudaCommon> cudaCommonUnique;
         MockCudaCommon *cudaCommon;
-        CudaCommonAnyPtr cudaCommonPtr;
+        CudaCommonAnyRef cudaCommonPtr;
         NvvsCommon nvvsCommon;
         Memory memory;
         std::unique_ptr<DcgmRecorderStub> recorder;
@@ -158,6 +169,65 @@ SCENARIO_METHOD(L1TagCudaTestFixture, "L1TagCuda: reports CUDA module load failu
                 CHECK(entityResults->errors[0].code == DCGM_FR_CUDA_API);
             }
         }
+    }
+}
+
+SCENARIO_METHOD(L1TagCudaTestFixture, "L1TagCuda: cancellation and overheating prevent kernel execution")
+{
+    bool const thermal = GENERATE(false, true);
+    ScopedAtomic stopGuard(main_should_stop, thermal ? 0 : 1);
+    recorderPtr->temperature                                                       = thermal ? 86 : 80;
+    TestParameters parameters                                                      = MakeL1TagParameters(128.0);
+    globals.testParameters                                                         = &parameters;
+    cudaOps->cuDeviceAttributeValues[CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT]     = 1;
+    cudaOps->cuDeviceAttributeValues[CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR] = 8;
+    cudaOps->cuDeviceAttributeValues[CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK]    = 1024;
+    cudaOps->cuLaunchKernelResult                                                  = CUDA_ERROR_INVALID_VALUE;
+    cudaOps->cuMemAllocationBudget                                                 = 1024 * 1024;
+    L1TagCuda runner(&memory, &parameters, &globals);
+
+    CHECK(runner.TestMain(kGpuId) == NVVS_RESULT_PASS);
+    CHECK(cudaOps->cuMemAllocationBudget == 1024 * 1024);
+    auto const errors = memory.GetErrors(memory.GetMemoryTestName());
+    CHECK(errors.size() == static_cast<size_t>(thermal));
+    if (thermal)
+    {
+        REQUIRE_FALSE(errors.empty());
+        CHECK(errors[0].GetCode() == DCGM_FR_TEMP_VIOLATION);
+        CHECK(errors[0].GetEntity().entityId == kGpuId);
+    }
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature) == thermal);
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::ExternalCancellation) == !thermal);
+}
+
+SCENARIO_METHOD(L1TagCudaTestFixture, "Memory: shared thermal stops preserve each GPU's temperature result")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    bool const overheated    = GENERATE(false, true);
+    recorderPtr->temperature = overheated ? 86 : 80;
+    DcgmNs::Nvvs::RequestStop(DcgmNs::Nvvs::StopReason::GpuTemperature);
+    TestParameters parameters;
+    parameters.AddDouble(MEMORY_STR_MIN_ALLOCATION_PERCENTAGE, 75.0);
+    parameters.AddDouble(MEMORY_STR_MAX_FREE_MEMORY_MB, 0.0);
+    globals.testParameters        = &parameters;
+    cudaOps->cuMemGetInfoFree     = 1024 * 1024;
+    cudaOps->cuMemGetInfoTotal    = 1024 * 1024;
+    cudaOps->cuLaunchKernelResult = CUDA_ERROR_ECC_UNCORRECTABLE;
+
+    CHECK(runTestDeviceMemory(&globals) == NVVS_RESULT_PASS);
+    memory.SetResultForStop(memory.GetMemoryTestName());
+
+    auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+    REQUIRE(memory.GetResults(memory.GetMemoryTestName(), results.get()) == DCGM_ST_OK);
+    REQUIRE(results->numResults == 1);
+    CHECK(results->results[0].entity.entityId == kGpuId);
+    CHECK(results->results[0].result == (overheated ? DCGM_DIAG_RESULT_FAIL : DCGM_DIAG_RESULT_SKIP));
+    REQUIRE(results->numErrors == 1);
+    CHECK(results->errors[0].code == (overheated ? DCGM_FR_TEMP_VIOLATION : DCGM_FR_ABORTED));
+    if (overheated)
+    {
+        CHECK(results->errors[0].entity.entityGroupId == DCGM_FE_GPU);
+        CHECK(results->errors[0].entity.entityId == kGpuId);
     }
 }
 

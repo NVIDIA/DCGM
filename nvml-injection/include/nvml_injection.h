@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -54,11 +54,6 @@ typedef struct
     injectNvmlFuncCallInfo_t funcCallInfo[NVML_MAX_FUNCS];
     unsigned numFuncs;
 } injectNvmlFuncCallCounts_t;
-
-/*
- *
- */
-nvmlReturn_t nvmlCreateDevice(unsigned int index);
 
 /*
  * Sets values and nvmlReturn_t associated with keys for the nvmlDevice

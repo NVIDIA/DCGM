@@ -49,12 +49,12 @@ struct MemoryWrapperTestFixture
                         std::move(primaryMockDcgmOpsUnique),
                         std::move(primaryMockCudaOpsUnique),
                         std::make_unique<MockCudaCommon>(),
-                        &nvvsCommon)
+                        nvvsCommon)
         , secondaryMemory((dcgmHandle_t)0,
                           std::move(secondaryMockDcgmOpsUnique),
                           std::move(secondaryMockCudaOpsUnique),
                           std::make_unique<MockCudaCommon>(),
-                          &nvvsCommon)
+                          nvvsCommon)
     {}
 };
 } // namespace

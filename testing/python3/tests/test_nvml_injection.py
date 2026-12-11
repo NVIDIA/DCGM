@@ -116,6 +116,18 @@ def helper_inject_struct(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_nvml_injected_gpus()
+def test_injected_gpu_has_pci_bus_id(handle, gpuIds):
+    system = pydcgm.DcgmHandle(handle=handle).GetSystem()
+    gpu_attributes = system.discovery.GetGpuAttributes(gpuIds[0])
+    assert gpu_attributes.identifiers.pciBusId, (
+        "Expected an injected GPU PCI bus ID, got %r" %
+        gpu_attributes.identifiers.pciBusId)
+
+
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
+@test_utils.run_with_standalone_host_engine(120)
+@test_utils.run_with_nvml_injected_gpus()
 def test_inject_struct_standalone(handle, gpuIds):
     helper_inject_struct(handle, gpuIds)
 

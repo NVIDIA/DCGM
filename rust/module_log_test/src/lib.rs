@@ -14,8 +14,12 @@
  * limitations under the License.
  */
 
-#![allow(clippy::unwrap_used, reason = "testing code")]
+#![allow(
+    clippy::unwrap_used,
+    reason = "testing code"
+)]
 
+/// FFI types mirroring the host's logging record and callback.
 mod shared_types;
 
 use dcgm_logging::{Level, LevelFilter, Log, Metadata, Record, add_sink, error, info, set_max_level, trace};
@@ -27,8 +31,11 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Sink that forwards each [`Record`] to a host-provided C callback.
 struct CallbackSink {
+    /// Host callback invoked per record; records are dropped when `None`.
     callback: hostEngineAppenderCallbackFp_t,
+    /// Records more verbose than this level are dropped.
     log_level: Level,
 }
 
@@ -65,13 +72,18 @@ impl Log for CallbackSink {
     fn flush(&self) {}
 }
 
+/// Random per-module identifier included in emitted messages to tell modules apart.
 static UNIQ: OnceLock<String> = OnceLock::new();
 
+/// Generates a random 5-character alphanumeric identifier.
 fn generate_id() -> String {
     use rand::distr::{Alphanumeric, SampleString};
     Alphanumeric.sample_string(&mut rand::rng(), 5)
 }
 
+/// Emits sample log events through the module's logger, tagged with [`UNIQ`].
+///
+/// The final `log::error!` goes through the plain `log` crate and must not reach this module's sinks.
 #[unsafe(no_mangle)]
 pub extern "C" fn emit_log_events() {
     info!("{:?}: emit_log_events", UNIQ.get());
@@ -81,6 +93,9 @@ pub extern "C" fn emit_log_events() {
     log::error!("{:?}: Make sure this does not do anything", UNIQ.get());
 }
 
+/// Plugin entry point: registers a [`CallbackSink`] for `logging_callback` and initializes [`UNIQ`].
+///
+/// Returns `0` on success.
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub extern "C" fn InitializePlugin(logging_callback: hostEngineAppenderCallbackFp_t) -> i32 {

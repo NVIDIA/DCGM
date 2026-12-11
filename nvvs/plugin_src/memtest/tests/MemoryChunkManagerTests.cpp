@@ -17,7 +17,7 @@
 #include <MemoryChunkManager.h>
 #include <MockCudaOps.h>
 
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -27,7 +27,6 @@
 struct MemoryChunkManagerTestFixture
 {
     MockCudaOps cudaOps;
-    CudaOpsAnyPtr cudaOpsPtr { &cudaOps };
 
     MemoryChunkManagerTestFixture()
     {
@@ -42,7 +41,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: rejects inva
 {
     GIVEN("a memory chunk manager")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("zero total blocks are requested")
         {
@@ -80,7 +79,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: partitions r
 {
     GIVEN("a CUDA stub that allocates host-backed memory")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("five blocks are split across two chunks")
         {
@@ -145,7 +144,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: supports map
 {
     GIVEN("a CUDA stub that can return mapped host pointers")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("mapped memory is requested")
         {
@@ -169,7 +168,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: clears parti
 {
     GIVEN("a memory chunk manager with CUDA allocation stubs")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("cudaMalloc fails")
         {
@@ -277,7 +276,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: Clear resets
 {
     GIVEN("an initialized memory chunk manager")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
         REQUIRE(manager.Initialize(3, 2, false) == cudaSuccess);
 
         WHEN("the manager is cleared")
@@ -302,7 +301,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: reinitializa
 {
     GIVEN("a manager initialized with mapped chunks")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
         REQUIRE(manager.Initialize(6, 4, true) == cudaSuccess);
         REQUIRE(manager.IsUsingMappedMemory());
         REQUIRE(manager.GetNumChunks() == 3);
@@ -332,7 +331,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture,
 {
     GIVEN("a manager with an existing regular CUDA allocation")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
         REQUIRE(manager.Initialize(4, 2, false) == cudaSuccess);
         REQUIRE(manager.GetNumChunks() == 2);
         REQUIRE(manager.GetChunkPtr(0) != nullptr);
@@ -382,7 +381,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: handles exac
 {
     GIVEN("a CUDA stub that allocates memory")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("blocks divide evenly across requested chunks")
         {
@@ -426,7 +425,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture,
 {
     GIVEN("a manager with an existing allocation")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
         REQUIRE(manager.Initialize(2, 2, false) == cudaSuccess);
         REQUIRE(manager.GetNumChunks() == 2);
         REQUIRE(manager.GetTotalBlocks() == 2);
@@ -466,7 +465,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: single chunk
 {
     GIVEN("a CUDA stub that allocates memory")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("all blocks are assigned to one chunk")
         {
@@ -492,7 +491,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: reports stab
 {
     GIVEN("a default-constructed memory chunk manager")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("out-of-range chunk metadata is queried before initialization")
         {
@@ -535,7 +534,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture,
 {
     GIVEN("a manager with an uneven regular allocation")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
         REQUIRE(manager.Initialize(9, 4, false) == cudaSuccess);
 
         WHEN("valid and out-of-range chunks are queried together")
@@ -574,7 +573,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture, "MemoryChunkManager: reinitializa
 {
     GIVEN("a manager initialized with regular CUDA memory")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
         REQUIRE(manager.Initialize(6, 2, false) == cudaSuccess);
         REQUIRE_FALSE(manager.IsUsingMappedMemory());
         REQUIRE(manager.GetNumChunks() == 2);
@@ -605,7 +604,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture,
 {
     GIVEN("a CUDA stub that allocates regular device memory")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
 
         WHEN("ten blocks are split into four requested chunks")
         {
@@ -639,7 +638,7 @@ SCENARIO_METHOD(MemoryChunkManagerTestFixture,
 {
     GIVEN("a CUDA stub that reports success without allocating backing memory")
     {
-        MemoryChunkManager manager(cudaOpsPtr);
+        MemoryChunkManager manager(cudaOps);
         cudaOps.cudaStubAllocateMemory = false;
 
         WHEN("regular chunks are initialized without stub allocations")

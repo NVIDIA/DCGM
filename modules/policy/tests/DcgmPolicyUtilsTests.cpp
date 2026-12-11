@@ -16,9 +16,74 @@
 
 #include <DcgmPolicyUtils.h>
 
+#include <DcgmCoreProxy.h>
+#include <DcgmStringHelpers.h>
 #include <catch2/catch_all.hpp>
+#include <dcgm_core_communication.h>
+#include <dcgm_fields.h>
+
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include <utility>
+#include <vector>
 
 using namespace DcgmPolicyUtils;
+
+namespace
+{
+std::string const kGpuUuid7       = "GPU-00000000-0000-0000-0000-000000000007";
+std::string const kGpuUuidUnknown = "GPU-00000000-0000-0000-0000-0000000000ff";
+
+struct EntityResolverTestContext
+{
+    dcgmReturn_t postResult                                = DCGM_ST_OK;
+    dcgmReturn_t responseResult                            = DCGM_ST_OK;
+    std::vector<std::pair<unsigned int, std::string>> gpus = { { 7, kGpuUuid7 } };
+    DcgmEntityStatus_t gpuStatus                           = DcgmEntityStatusOk;
+    unsigned int requestCount                              = 0;
+};
+
+dcgmReturn_t EntityResolverPostFunction(dcgm_module_command_header_t *header, void *poster)
+{
+    auto *context = static_cast<EntityResolverTestContext *>(poster);
+    context->requestCount++;
+    if (context->postResult != DCGM_ST_OK)
+    {
+        return context->postResult;
+    }
+    if (header->subCommand != DcgmCoreReqIdCMGetAllGpuInfo)
+    {
+        return DCGM_ST_BADPARAM;
+    }
+
+    auto *message               = reinterpret_cast<dcgmCoreQueryGpuInfo_t *>(header);
+    message->response.ret       = context->responseResult;
+    message->response.infoCount = 0;
+    if (context->responseResult != DCGM_ST_OK)
+    {
+        return DCGM_ST_OK;
+    }
+
+    message->response.infoCount
+        = static_cast<unsigned int>(std::min(context->gpus.size(), std::size(message->response.info)));
+    for (unsigned int i = 0; i < message->response.infoCount; ++i)
+    {
+        message->response.info[i].gpuId  = context->gpus[i].first;
+        message->response.info[i].status = context->gpuStatus;
+        SafeCopyTo(message->response.info[i].uuid, context->gpus[i].second.c_str());
+    }
+    return DCGM_ST_OK;
+}
+
+dcgmCoreCallbacks_t MakeEntityResolverCallbacks(EntityResolverTestContext &context)
+{
+    return { .version    = dcgmCoreCallbacks_version,
+             .postfunc   = EntityResolverPostFunction,
+             .poster     = &context,
+             .loggerfunc = [](void const *) {} };
+}
+} // namespace
 
 TEST_CASE("DcgmPolicyUtils - OperatorToString conversions")
 {
@@ -154,5 +219,128 @@ TEST_CASE("DcgmPolicyUtils - IsPathWithinDirectory")
     SECTION("Empty directory matches nothing")
     {
         CHECK_FALSE(IsPathWithinDirectory("/tmp/file.yaml", ""));
+    }
+}
+
+TEST_CASE("DcgmPolicyUtils - GetComponentUuid")
+{
+    EntityResolverTestContext context;
+    auto callbacks = MakeEntityResolverCallbacks(context);
+    DcgmCoreProxy coreProxy(callbacks);
+
+    SECTION("Known GPU entity ID")
+    {
+        auto result = GetComponentUuid(coreProxy, { .entityGroupId = DCGM_FE_GPU, .entityId = 7 });
+        REQUIRE(result.has_value());
+        CHECK(result->data() == kGpuUuid7);
+    }
+
+    SECTION("Unknown GPU entity ID")
+    {
+        auto result = GetComponentUuid(coreProxy, { .entityGroupId = DCGM_FE_GPU, .entityId = 8 });
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("Detached GPU entity ID still resolves")
+    {
+        context.gpuStatus = DcgmEntityStatusDetached;
+        auto result       = GetComponentUuid(coreProxy, { .entityGroupId = DCGM_FE_GPU, .entityId = 7 });
+        REQUIRE(result.has_value());
+        CHECK(result->data() == kGpuUuid7);
+    }
+
+    SECTION("Lost GPU entity ID still resolves")
+    {
+        context.gpuStatus = DcgmEntityStatusLost;
+        auto result       = GetComponentUuid(coreProxy, { .entityGroupId = DCGM_FE_GPU, .entityId = 7 });
+        REQUIRE(result.has_value());
+        CHECK(result->data() == kGpuUuid7);
+    }
+
+    SECTION("Non-unique fake GPU UUID")
+    {
+        context.gpuStatus = DcgmEntityStatusFake;
+        context.gpus.emplace_back(8, kGpuUuid7);
+        auto result = GetComponentUuid(coreProxy, { .entityGroupId = DCGM_FE_GPU, .entityId = 7 });
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_DUPLICATE_KEY);
+    }
+
+    SECTION("Unsupported entity group")
+    {
+        auto result = GetComponentUuid(coreProxy, { .entityGroupId = DCGM_FE_SWITCH, .entityId = 7 });
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_BADPARAM);
+        CHECK(context.requestCount == 0);
+    }
+
+    SECTION("Core proxy error")
+    {
+        context.responseResult = DCGM_ST_GENERIC_ERROR;
+        auto result            = GetComponentUuid(coreProxy, { .entityGroupId = DCGM_FE_GPU, .entityId = 7 });
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_GENERIC_ERROR);
+    }
+}
+
+TEST_CASE("DcgmPolicyUtils - GetEntityId")
+{
+    EntityResolverTestContext context;
+    auto callbacks = MakeEntityResolverCallbacks(context);
+    DcgmCoreProxy coreProxy(callbacks);
+
+    SECTION("Known component UUID")
+    {
+        auto result = GetEntityId(coreProxy, DCGM_FE_GPU, kGpuUuid7);
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        CHECK(**result == 7);
+    }
+
+    SECTION("Unknown component UUID")
+    {
+        auto result = GetEntityId(coreProxy, DCGM_FE_GPU, kGpuUuidUnknown);
+        REQUIRE(result.has_value());
+        CHECK_FALSE(result->has_value());
+    }
+
+    SECTION("Inactive component UUID")
+    {
+        context.gpuStatus = GENERATE(DcgmEntityStatusUnknown,
+                                     DcgmEntityStatusUnsupported,
+                                     DcgmEntityStatusInaccessible,
+                                     DcgmEntityStatusLost,
+                                     DcgmEntityStatusDisabled,
+                                     DcgmEntityStatusDetached);
+        CAPTURE(context.gpuStatus);
+        auto result = GetEntityId(coreProxy, DCGM_FE_GPU, kGpuUuid7);
+        REQUIRE(result.has_value());
+        CHECK_FALSE(result->has_value());
+    }
+
+    SECTION("Fake component UUID is active")
+    {
+        context.gpuStatus = DcgmEntityStatusFake;
+        auto result       = GetEntityId(coreProxy, DCGM_FE_GPU, kGpuUuid7);
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        CHECK(**result == 7);
+    }
+
+    SECTION("Unsupported entity group")
+    {
+        auto result = GetEntityId(coreProxy, DCGM_FE_SWITCH, kGpuUuid7);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_BADPARAM);
+        CHECK(context.requestCount == 0);
+    }
+
+    SECTION("Core callback error")
+    {
+        context.postResult = DCGM_ST_GENERIC_ERROR;
+        auto result        = GetEntityId(coreProxy, DCGM_FE_GPU, kGpuUuid7);
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_GENERIC_ERROR);
     }
 }

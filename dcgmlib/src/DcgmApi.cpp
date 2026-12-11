@@ -26,6 +26,7 @@
 #include "DcgmPolicyRequest.h"
 #include "DcgmSettings.h"
 #include "DcgmStatus.h"
+#include "DcgmStructConversions.hpp"
 #include "DcgmTopology.hpp"
 #include "DcgmVersion.hpp"
 #include "dcgm_config_structs.h"
@@ -48,6 +49,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <system_error>
 #include <type_traits>
@@ -387,9 +389,10 @@ dcgmReturn_t processModuleCommandAtEmbeddedHostEngine(dcgm_module_command_header
         return DCGM_ST_UNINITIALIZED;
     }
 
-    if (DcgmHostEngineHandler::IsCoreModuleSubcommandDenied(moduleCommand))
+    if (!pHEHandlerInstance->IsModuleCommandApproved(moduleCommand))
     {
-        log_debug("Rejecting client module command: subCommand {} is not available via public interfaces",
+        log_debug("Rejecting client module command: moduleId {}, subCommand {} is not available via public interfaces",
+                  moduleCommand->moduleId,
                   moduleCommand->subCommand);
         return DCGM_ST_NOT_SUPPORTED;
     }
@@ -908,10 +911,10 @@ dcgmReturn_t helperDeviceGetAttributes(dcgmHandle_t pDcgmHandle, int gpuId, dcgm
     fieldIds[count++] = DCGM_FI_DEV_PCI_BUS_ID;
     fieldIds[count++] = DCGM_FI_DEV_PCI_COMBINED_ID;
     fieldIds[count++] = DCGM_FI_DEV_PCI_SUBSYS_ID;
-    fieldIds[count++] = DCGM_FI_DEV_BAR1_TOTAL;
-    fieldIds[count++] = DCGM_FI_DEV_FB_TOTAL;
-    fieldIds[count++] = DCGM_FI_DEV_FB_USED;
-    fieldIds[count++] = DCGM_FI_DEV_FB_FREE;
+    fieldIds[count++] = DCGM_FI_DEV_BAR1_CAPACITY_BYTES;
+    fieldIds[count++] = DCGM_FI_DEV_FB_CAPACITY_BYTES;
+    fieldIds[count++] = DCGM_FI_DEV_FB_USED_BYTES;
+    fieldIds[count++] = DCGM_FI_DEV_FB_FREE_BYTES;
     fieldIds[count++] = DCGM_FI_SYSTEM_DRIVER_VERSION;
     fieldIds[count++] = DCGM_FI_DEV_GPU_VIRTUAL_MODE;
     fieldIds[count++] = DCGM_FI_DEV_GPU_PERSISTENCE_MODE;
@@ -934,6 +937,8 @@ dcgmReturn_t helperDeviceGetAttributes(dcgmHandle_t pDcgmHandle, int gpuId, dcgm
     {
         return ret;
     }
+
+    pDcgmDeviceAttr->memoryUsage.version = dcgmDeviceMemoryUsage_version;
 
     size_t bufferSize = 0, elementCount = 0;
     ret = fvBuffer.GetSize(&bufferSize, &elementCount);
@@ -1141,19 +1146,19 @@ dcgmReturn_t helperDeviceGetAttributes(dcgmHandle_t pDcgmHandle, int gpuId, dcgm
                 pDcgmDeviceAttr->identifiers.pciSubSystemId = fv->value.i64;
                 break;
 
-            case DCGM_FI_DEV_BAR1_TOTAL:
+            case DCGM_FI_DEV_BAR1_CAPACITY_BYTES:
                 pDcgmDeviceAttr->memoryUsage.bar1Total = fv->value.i64;
                 break;
 
-            case DCGM_FI_DEV_FB_TOTAL:
+            case DCGM_FI_DEV_FB_CAPACITY_BYTES:
                 pDcgmDeviceAttr->memoryUsage.fbTotal = fv->value.i64;
                 break;
 
-            case DCGM_FI_DEV_FB_USED:
+            case DCGM_FI_DEV_FB_USED_BYTES:
                 pDcgmDeviceAttr->memoryUsage.fbUsed = fv->value.i64;
                 break;
 
-            case DCGM_FI_DEV_FB_FREE:
+            case DCGM_FI_DEV_FB_FREE_BYTES:
                 pDcgmDeviceAttr->memoryUsage.fbFree = fv->value.i64;
                 break;
 
@@ -1699,7 +1704,7 @@ dcgmReturn_t helperConfigSet(dcgmHandle_t dcgmHandle,
                              dcgmConfig_t *pDeviceConfig,
                              dcgmStatus_t pDcgmStatusList)
 {
-    dcgm_config_msg_set_v1 msg;
+    dcgm_config_msg_set_t msg;
     dcgmReturn_t dcgmReturn;
 
     if (!pDeviceConfig)
@@ -1708,7 +1713,7 @@ dcgmReturn_t helperConfigSet(dcgmHandle_t dcgmHandle,
         return DCGM_ST_BADPARAM;
     }
 
-    if (pDeviceConfig->version != dcgmConfig_version)
+    if (pDeviceConfig->version != dcgmConfig_version2 && pDeviceConfig->version != dcgmConfig_version3)
     {
         log_error("Version mismatch");
         return DCGM_ST_VER_MISMATCH;
@@ -1720,7 +1725,42 @@ dcgmReturn_t helperConfigSet(dcgmHandle_t dcgmHandle,
     msg.header.subCommand = DCGM_CONFIG_SR_SET;
     msg.header.version    = dcgm_config_msg_set_version;
     msg.groupId           = groupId;
-    memcpy(&msg.config, pDeviceConfig, sizeof(msg.config));
+    if (pDeviceConfig->version == dcgmConfig_version2)
+    {
+        auto const &source      = *reinterpret_cast<dcgmConfig_v2 const *>(pDeviceConfig);
+        auto const convertClock = [](unsigned int mhz) -> long long {
+            if (mhz > static_cast<unsigned int>(std::numeric_limits<int>::max()))
+            {
+                return DCGM_INT64_BLANK;
+            }
+            return DCGM_INT32_IS_BLANK(mhz) ? nvcmvalue_int32_to_int64(static_cast<int>(mhz))
+                                            : static_cast<long long>(mhz) * 1000000;
+        };
+        msg.config.version                         = dcgmConfig_version;
+        msg.config.gpuId                           = source.gpuId;
+        msg.config.eccMode                         = source.eccMode;
+        msg.config.computeMode                     = source.computeMode;
+        msg.config.perfState.syncBoost             = source.perfState.syncBoost;
+        msg.config.perfState.targetClocks.version  = dcgmClockSet_version;
+        msg.config.perfState.targetClocks.memClock = convertClock(source.perfState.targetClocks.memClock);
+        msg.config.perfState.targetClocks.smClock  = convertClock(source.perfState.targetClocks.smClock);
+        msg.config.powerLimit                      = source.powerLimit;
+        std::copy(std::begin(source.workloadPowerProfiles),
+                  std::end(source.workloadPowerProfiles),
+                  std::begin(msg.config.workloadPowerProfiles));
+    }
+    else
+    {
+        for (auto hz :
+             { pDeviceConfig->perfState.targetClocks.memClock, pDeviceConfig->perfState.targetClocks.smClock })
+        {
+            if (!DCGM_INT64_IS_BLANK(hz) && (hz < 0 || hz % 1000000 != 0 || hz / 1000000 >= DCGM_INT32_BLANK))
+            {
+                return DCGM_ST_BADPARAM;
+            }
+        }
+        memcpy(&msg.config, pDeviceConfig, sizeof(msg.config));
+    }
 
     // coverity[overrun-buffer-arg]
     dcgmReturn = dcgmModuleSendBlockingFixedRequest(dcgmHandle, &msg.header, sizeof(msg));
@@ -1769,7 +1809,7 @@ dcgmReturn_t helperConfigGet(dcgmHandle_t dcgmHandle,
                              dcgmConfig_t *pDeviceConfigList,
                              dcgmStatus_t pDcgmStatusList)
 {
-    dcgm_config_msg_get_v1 msg;
+    dcgm_config_msg_get_t msg;
     dcgmReturn_t dcgmReturn;
     int i;
     unsigned int versionAtBaseIndex;
@@ -1784,18 +1824,25 @@ dcgmReturn_t helperConfigGet(dcgmHandle_t dcgmHandle,
     /* Get version at the index 0 */
     versionAtBaseIndex = pDeviceConfigList[0].version;
 
-    /* Verify requested version in the list of output parameters */
+    size_t stride;
+    switch (versionAtBaseIndex)
+    {
+        case dcgmConfig_version2:
+            stride = sizeof(dcgmConfig_v2);
+            break;
+        case dcgmConfig_version3:
+            stride = sizeof(dcgmConfig_v3);
+            break;
+        default:
+            return DCGM_ST_VER_MISMATCH;
+    }
+    auto *output = reinterpret_cast<unsigned char *>(pDeviceConfigList);
     for (i = 0; i < count; ++i)
     {
-        if (pDeviceConfigList[i].version != versionAtBaseIndex)
+        unsigned int version;
+        memcpy(&version, output + i * stride, sizeof(version));
+        if (version != versionAtBaseIndex)
         {
-            log_error("Version mismatch");
-            return DCGM_ST_VER_MISMATCH;
-        }
-
-        if (pDeviceConfigList[i].version != dcgmConfig_version)
-        {
-            log_error("Version mismatch");
             return DCGM_ST_VER_MISMATCH;
         }
     }
@@ -1820,8 +1867,40 @@ dcgmReturn_t helperConfigGet(dcgmHandle_t dcgmHandle,
     /* Copy the configs back to the caller's array */
     if (msg.numConfigs > 0)
     {
-        unsigned int numToCopy = std::min(msg.numConfigs, (unsigned int)count);
-        memcpy(pDeviceConfigList, msg.configs, numToCopy * sizeof(msg.configs[0]));
+        if (msg.numConfigs > std::size(msg.configs))
+        {
+            return DCGM_ST_BADPARAM;
+        }
+        unsigned int numToCopy = std::min(msg.numConfigs, static_cast<unsigned int>(count));
+        for (unsigned int index = 0; index < numToCopy; ++index)
+        {
+            auto const &source = msg.configs[index];
+            if (versionAtBaseIndex == dcgmConfig_version2)
+            {
+                auto const convertClock = [](long long hz) {
+                    return static_cast<unsigned int>(
+                        nvcmvalue_int64_to_int32(DCGM_INT64_IS_BLANK(hz) ? hz : hz / 1000000));
+                };
+                dcgmConfig_v2 result {};
+                result.version                         = dcgmConfig_version2;
+                result.gpuId                           = source.gpuId;
+                result.eccMode                         = source.eccMode;
+                result.computeMode                     = source.computeMode;
+                result.perfState.syncBoost             = source.perfState.syncBoost;
+                result.perfState.targetClocks.version  = dcgmClockSet_version1;
+                result.perfState.targetClocks.memClock = convertClock(source.perfState.targetClocks.memClock);
+                result.perfState.targetClocks.smClock  = convertClock(source.perfState.targetClocks.smClock);
+                result.powerLimit                      = source.powerLimit;
+                std::copy(std::begin(source.workloadPowerProfiles),
+                          std::end(source.workloadPowerProfiles),
+                          std::begin(result.workloadPowerProfiles));
+                memcpy(output + index * stride, &result, stride);
+            }
+            else
+            {
+                memcpy(output + index * stride, &source, stride);
+            }
+        }
     }
 
     return dcgmReturn;
@@ -1882,6 +1961,52 @@ dcgmReturn_t helperConfigEnforce(dcgmHandle_t dcgmHandle, dcgmGpuGrp_t groupId, 
     if (msg.numStatuses && pDcgmStatusList)
     {
         helperUpdateErrorCodes(pDcgmStatusList, msg.numStatuses, msg.statuses);
+    }
+
+    return dcgmReturn;
+}
+
+/*****************************************************************************/
+dcgmReturn_t helperConfigReset(dcgmHandle_t dcgmHandle, dcgmGpuGrp_t groupId, dcgmStatus_t pDcgmStatusList)
+{
+    dcgm_config_msg_reset_v1 msg;
+    dcgmReturn_t dcgmReturn;
+
+    memset(&msg, 0, sizeof(msg));
+    msg.header.length     = sizeof(msg);
+    msg.header.moduleId   = DcgmModuleIdConfig;
+    msg.header.subCommand = DCGM_CONFIG_SR_RESET;
+    msg.header.version    = dcgm_config_msg_reset_version;
+    msg.groupId           = groupId;
+
+    // coverity[overrun-buffer-arg]
+    dcgmReturn = dcgmModuleSendBlockingFixedRequest(dcgmHandle, &msg.header, sizeof(msg));
+
+    if (dcgmReturn != DCGM_ST_OK)
+    {
+        log_error("DcgmApi helperConfigReset returned error {}", dcgmReturn);
+    }
+
+    if (msg.numStatuses)
+    {
+        auto statusCount
+            = std::min(static_cast<unsigned long>(msg.numStatuses), sizeof(msg.statuses) / sizeof(msg.statuses[0]));
+
+        if (pDcgmStatusList)
+        {
+            /* Update error codes from the error list if there are any */
+            helperUpdateErrorCodes(pDcgmStatusList, statusCount, msg.statuses);
+        }
+
+        for (unsigned int numStatus = 0; numStatus < statusCount; numStatus++)
+        {
+            auto &status = msg.statuses[numStatus];
+
+            log_error("DcgmApi helperConfigReset GPU {} returned error {} on field {}",
+                      status.gpuId,
+                      status.errorCode,
+                      status.fieldId);
+        }
     }
 
     return dcgmReturn;
@@ -2552,25 +2677,66 @@ static dcgmReturn_t tsapiEnginePolicyGetAll(dcgmHandle_t pDcgmHandle, dcgmPolicy
 }
 
 /*****************************************************************************/
-static dcgmReturn_t tsapiEnginePolicyImport(dcgmHandle_t pDcgmHandle, const char *path)
+static dcgmReturn_t CopyPolicyImportPath(char (&pathOut)[DCGM_POLICY_MAX_PATH],
+                                         unsigned int &pathLengthOut,
+                                         char const *path)
 {
     if (path == nullptr)
     {
         return DCGM_ST_BADPARAM;
     }
 
+    unsigned int const pathLength = strnlen(path, DCGM_POLICY_MAX_PATH);
+    if (pathLength == 0 || pathLength >= DCGM_POLICY_MAX_PATH)
+    {
+        return DCGM_ST_BADPARAM;
+    }
+
+    SafeCopyTo(pathOut, path);
+    pathLengthOut = pathLength;
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
+static dcgmReturn_t tsapiEnginePolicyImport_v2(dcgmHandle_t pDcgmHandle,
+                                               char const *path,
+                                               unsigned int *parsedCount,
+                                               unsigned int *skippedCount)
+{
     dcgm_policy_msg_import_t msg = {};
     msg.header.length            = sizeof(msg);
     msg.header.moduleId          = DcgmModuleIdPolicy;
     msg.header.subCommand        = DCGM_POLICY_SR_IMPORT;
     msg.header.version           = dcgm_policy_msg_import_version;
-    auto const pathLength        = strnlen(path, DCGM_POLICY_MAX_PATH + 1);
-    if (pathLength == 0 || pathLength > DCGM_POLICY_MAX_PATH)
+    if (auto const ret = CopyPolicyImportPath(msg.path, msg.pathLength, path); ret != DCGM_ST_OK)
     {
-        return DCGM_ST_BADPARAM;
+        return ret;
     }
-    msg.pathLength = static_cast<unsigned int>(pathLength);
-    std::memcpy(msg.path, path, pathLength);
+
+    auto const ret = dcgmModuleSendBlockingFixedRequest(pDcgmHandle, &msg.header, sizeof(msg));
+    if (parsedCount != nullptr)
+    {
+        *parsedCount = msg.parsedCount;
+    }
+    if (skippedCount != nullptr)
+    {
+        *skippedCount = msg.skippedCount;
+    }
+    return ret;
+}
+
+/*****************************************************************************/
+static dcgmReturn_t tsapiEnginePolicyImport(dcgmHandle_t pDcgmHandle, char const *path)
+{
+    dcgm_policy_msg_import_v1 msg = {};
+    msg.header.length             = sizeof(msg);
+    msg.header.moduleId           = DcgmModuleIdPolicy;
+    msg.header.subCommand         = DCGM_POLICY_SR_IMPORT;
+    msg.header.version            = dcgm_policy_msg_import_version1;
+    if (auto const ret = CopyPolicyImportPath(msg.path, msg.pathLength, path); ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
 
     return dcgmModuleSendBlockingFixedRequest(pDcgmHandle, &msg.header, sizeof(msg));
 }
@@ -3320,6 +3486,31 @@ dcgmReturn_t helperHealthGet(dcgmHandle_t dcgmHandle, dcgmGpuGrp_t groupId, dcgm
     return DCGM_ST_OK;
 }
 
+dcgmReturn_t helperHealthClearXidHistory(dcgmHandle_t dcgmHandle, unsigned int const *gpuIds, unsigned int numGpuIds)
+{
+    if (gpuIds == nullptr)
+    {
+        log_error("Null gpuIds");
+        return DCGM_ST_BADPARAM;
+    }
+    if (numGpuIds < 1 || numGpuIds > DCGM_MAX_NUM_DEVICES)
+    {
+        log_error("Bad numGpuIds: {}", numGpuIds);
+        return DCGM_ST_BADPARAM;
+    }
+
+    dcgm_health_msg_clear_xid_history_v1 msg {};
+    msg.header.length     = sizeof(msg);
+    msg.header.moduleId   = DcgmModuleIdHealth;
+    msg.header.subCommand = DCGM_HEALTH_SR_CLEAR_XID_HISTORY;
+    msg.header.version    = dcgm_health_msg_clear_xid_history_version1;
+    msg.numGpuIds         = numGpuIds;
+    std::copy(gpuIds, gpuIds + numGpuIds, msg.gpuIds);
+
+    // coverity[overrun-buffer-arg]
+    return dcgmModuleSendBlockingFixedRequest(dcgmHandle, &msg.header, sizeof(msg));
+}
+
 dcgmReturn_t helperHealthGetSupportedSystems(dcgmHandle_t dcgmHandle, dcgmHealthSupportedSystems_t *supportedSystems)
 {
     if (supportedSystems == nullptr)
@@ -3348,37 +3539,305 @@ dcgmReturn_t helperHealthGetSupportedSystems(dcgmHandle_t dcgmHandle, dcgmHealth
     return dcgmReturn;
 }
 
+template <typename MsgType>
+    requires std::is_same_v<MsgType, dcgm_diag_msg_run_v14> || std::is_same_v<MsgType, dcgm_diag_msg_run_v12>
+             || std::is_same_v<MsgType, dcgm_diag_msg_run_v11> || std::is_same_v<MsgType, dcgm_diag_msg_run_v10>
+             || std::is_same_v<MsgType, dcgm_diag_msg_run_v9> || std::is_same_v<MsgType, dcgm_diag_msg_run_v8>
+             || std::is_same_v<MsgType, dcgm_diag_msg_run_v7> || std::is_same_v<MsgType, dcgm_diag_msg_run_v6>
+             || std::is_same_v<MsgType, dcgm_diag_msg_run_v5>
+static inline dcgm_module_command_header_t *helperInitDiagMsgRun(MsgType *msg,
+                                                                 unsigned int const msgVersion,
+                                                                 dcgmPolicyAction_t action)
+{
+    memset(msg, 0, sizeof(*msg));
+    msg->header.length  = sizeof(*msg);
+    msg->header.version = msgVersion;
+    msg->action         = action;
+
+    switch (msg->header.version)
+    {
+        case dcgm_diag_msg_run_version14:
+        case dcgm_diag_msg_run_version13:
+        case dcgm_diag_msg_run_version12:
+            msg->diagResponse.version = dcgmDiagResponse_version12;
+            break;
+        case dcgm_diag_msg_run_version11:
+        case dcgm_diag_msg_run_version10:
+            msg->diagResponse.version = dcgmDiagResponse_version11;
+            break;
+        case dcgm_diag_msg_run_version9:
+        case dcgm_diag_msg_run_version8:
+            msg->diagResponse.version = dcgmDiagResponse_version10;
+            break;
+        case dcgm_diag_msg_run_version7:
+            msg->diagResponse.version = dcgmDiagResponse_version9;
+            break;
+        case dcgm_diag_msg_run_version6:
+            msg->diagResponse.version = dcgmDiagResponse_version8;
+            break;
+        case dcgm_diag_msg_run_version5:
+            msg->diagResponse.version = dcgmDiagResponse_version7;
+            break;
+        default:
+            log_error("Unexpected run diag version: [{:x}], treating as [{:x}].",
+                      msg->header.version,
+                      dcgm_diag_msg_run_version12);
+            msg->diagResponse.version = dcgmDiagResponse_version12;
+            break;
+    }
+
+    return &(msg->header);
+}
+
+static unsigned int GetTimeoutSeconds(dcgmRunDiag_v12 const *drd, unsigned int version)
+{
+    switch (version)
+    {
+        case dcgmRunDiag_version12:
+            return drd->timeoutSeconds;
+        case dcgmRunDiag_version11:
+        case dcgmRunDiag_version10:
+            return reinterpret_cast<dcgmRunDiag_v10 const *>(drd)->timeoutSeconds;
+        case dcgmRunDiag_version9:
+            return reinterpret_cast<dcgmRunDiag_v9 const *>(drd)->timeoutSeconds;
+        case dcgmRunDiag_version8:
+            return reinterpret_cast<dcgmRunDiag_v8 const *>(drd)->timeoutSeconds;
+        case dcgmRunDiag_version7:
+            return reinterpret_cast<dcgmRunDiag_v7 const *>(drd)->timeoutSeconds;
+        default:
+            return 0;
+    }
+}
+
 dcgmReturn_t helperActionManager(dcgmHandle_t dcgmHandle,
-                                 dcgmRunDiag_v10 *drd,
+                                 dcgmRunDiag_v12 *drd,
                                  dcgmPolicyAction_t action,
                                  dcgmDiagResponse_v12 *response)
 {
     if (!drd || !response)
     {
+        log_error(
+            "drd {} or response {} was NULL.", static_cast<void const *>(drd), static_cast<void const *>(response));
         return DCGM_ST_BADPARAM;
     }
 
-    if ((drd->version != dcgmRunDiag_version10 && drd->version != dcgmRunDiag_version11)
-        || response->version != dcgmDiagResponse_version12)
+    unsigned int version {};
+    memcpy(&version, drd, sizeof(version));
+
+    auto msg14 = std::make_unique<dcgm_diag_msg_run_v14>();
+    auto msg12 = std::make_unique<dcgm_diag_msg_run_v12>();
+    auto msg11 = std::make_unique<dcgm_diag_msg_run_v11>();
+    auto msg10 = std::make_unique<dcgm_diag_msg_run_v10>();
+    auto msg9  = std::make_unique<dcgm_diag_msg_run_v9>();
+    auto msg8  = std::make_unique<dcgm_diag_msg_run_v8>();
+    auto msg7  = std::make_unique<dcgm_diag_msg_run_v7>();
+    auto msg6  = std::make_unique<dcgm_diag_msg_run_v6>();
+    auto msg5  = std::make_unique<dcgm_diag_msg_run_v5>();
+
+    switch (version)
     {
-        return DCGM_ST_VER_MISMATCH;
+        case dcgmRunDiag_version12:
+        case dcgmRunDiag_version11:
+        case dcgmRunDiag_version10:
+        case dcgmRunDiag_version9:
+        case dcgmRunDiag_version8:
+        case dcgmRunDiag_version7:
+            break;
+        default:
+            // unknown drd version
+            log_error(
+                "dcgmRunDiag version mismatch {:X} != {:X} and isn't in accepted list", version, dcgmRunDiag_version10);
+            return DCGM_ST_VER_MISMATCH;
     }
 
-    auto msg               = std::make_unique<dcgm_diag_msg_run_v12>();
-    msg->header.length     = sizeof(*msg);
-    msg->header.version    = dcgm_diag_msg_run_version13;
-    msg->header.moduleId   = DcgmModuleIdDiag;
-    msg->header.subCommand = DCGM_DIAG_SR_RUN;
-    msg->action            = action;
-    memcpy(&msg->runDiag, drd, sizeof(msg->runDiag));
-    msg->diagResponse.version = dcgmDiagResponse_version12;
+    dcgm_module_command_header_t *header;
 
+    switch (response->version)
+    {
+        case dcgmDiagResponse_version12:
+            if (drd->version == dcgmRunDiag_version12)
+            {
+                header = helperInitDiagMsgRun(msg14.get(), dcgm_diag_msg_run_version14, action);
+                memcpy(&msg14->runDiag, drd, sizeof(dcgmRunDiag_v12));
+            }
+            else if (drd->version == dcgmRunDiag_version10 || drd->version == dcgmRunDiag_version11)
+            {
+                auto const wireVersion
+                    = drd->version == dcgmRunDiag_version11 ? dcgm_diag_msg_run_version13 : dcgm_diag_msg_run_version12;
+                header = helperInitDiagMsgRun(msg12.get(), wireVersion, action);
+                memcpy(&msg12->runDiag, drd, sizeof(dcgmRunDiag_v10));
+            }
+            else if (drd->version == dcgmRunDiag_version9)
+            {
+                header = helperInitDiagMsgRun(msg10.get(), dcgm_diag_msg_run_version10, action);
+                memcpy(&msg10->runDiag, drd, sizeof(dcgmRunDiag_v9));
+            }
+            else
+            {
+                log_error("Unexpected run diag version: [{:x}], expected versions: [{:x}, {:x}].",
+                          drd->version,
+                          dcgmRunDiag_version10,
+                          dcgmRunDiag_version9);
+                return DCGM_ST_VER_MISMATCH;
+            }
+            break;
+        case dcgmDiagResponse_version11:
+            if (drd->version == dcgmRunDiag_version10)
+            {
+                header = helperInitDiagMsgRun(msg11.get(), dcgm_diag_msg_run_version11, action);
+                memcpy(&msg11->runDiag, drd, sizeof(dcgmRunDiag_v10));
+            }
+            else if (drd->version == dcgmRunDiag_version9)
+            {
+                header = helperInitDiagMsgRun(msg10.get(), dcgm_diag_msg_run_version10, action);
+                memcpy(&msg10->runDiag, drd, sizeof(dcgmRunDiag_v9));
+            }
+            else
+            {
+                log_error("Unexpected run diag version: [{:x}], expected versions: [{:x}, {:x}].",
+                          drd->version,
+                          dcgmRunDiag_version10,
+                          dcgmRunDiag_version9);
+                return DCGM_ST_VER_MISMATCH;
+            }
+            break;
+
+        case dcgmDiagResponse_version10:
+            if (drd->version == dcgmRunDiag_version8)
+            {
+                header = helperInitDiagMsgRun(msg9.get(), dcgm_diag_msg_run_version9, action);
+                memcpy(&msg9->runDiag, drd, sizeof(dcgmRunDiag_v8));
+            }
+            else if (drd->version == dcgmRunDiag_version7)
+            {
+                header = helperInitDiagMsgRun(msg8.get(), dcgm_diag_msg_run_version8, action);
+                memcpy(&msg8->runDiag, drd, sizeof(dcgmRunDiag_v7));
+            }
+            else
+            {
+                log_error("Unexpected run diag version: [{:x}], expected versions: [{:x}, {:x}].",
+                          drd->version,
+                          dcgmRunDiag_version8,
+                          dcgmRunDiag_version7);
+                return DCGM_ST_VER_MISMATCH;
+            }
+            break;
+        case dcgmDiagResponse_version9:
+            header = helperInitDiagMsgRun(msg7.get(), dcgm_diag_msg_run_version7, action);
+            if (drd->version != dcgmRunDiag_version7)
+            {
+                log_error("Unexpected run diag version: [{:x}], expected version: [{:x}].",
+                          drd->version,
+                          dcgmRunDiag_version7);
+                return DCGM_ST_VER_MISMATCH;
+            }
+            memcpy(&msg7->runDiag, drd, sizeof(dcgmRunDiag_v7));
+            break;
+
+        case dcgmDiagResponse_version8:
+            header = helperInitDiagMsgRun(msg6.get(), dcgm_diag_msg_run_version6, action);
+            if (drd->version != dcgmRunDiag_version7)
+            {
+                log_error("Unexpected run diag version: [{:x}], expected version: [{:x}].",
+                          drd->version,
+                          dcgmRunDiag_version7);
+                return DCGM_ST_VER_MISMATCH;
+            }
+            memcpy(&msg6->runDiag, drd, sizeof(dcgmRunDiag_v7));
+            break;
+
+        case dcgmDiagResponse_version7:
+            header = helperInitDiagMsgRun(msg5.get(), dcgm_diag_msg_run_version5, action);
+            if (drd->version != dcgmRunDiag_version7)
+            {
+                log_error("Unexpected run diag version: [{:x}], expected version: [{:x}].",
+                          drd->version,
+                          dcgmRunDiag_version7);
+                return DCGM_ST_VER_MISMATCH;
+            }
+            memcpy(&msg5->runDiag, drd, sizeof(dcgmRunDiag_v7));
+            break;
+
+        default:
+            log_error("response->version 0x{:x} doesn't match a valid version", response->version);
+            return DCGM_ST_VER_MISMATCH;
+    }
+
+    header->moduleId   = DcgmModuleIdDiag;
+    header->subCommand = DCGM_DIAG_SR_RUN;
+
+    // Compatibility requirement
+    static_assert(sizeof(msg11->diagResponse) <= sizeof(msg12->diagResponse));
+    static_assert(sizeof(msg10->diagResponse) <= sizeof(msg11->diagResponse));
+    static_assert(sizeof(msg9->diagResponse) <= sizeof(msg10->diagResponse));
+    static_assert(sizeof(msg8->diagResponse) <= sizeof(msg9->diagResponse));
+    static_assert(sizeof(msg7->diagResponse) <= sizeof(msg8->diagResponse));
+    static_assert(sizeof(msg6->diagResponse) <= sizeof(msg7->diagResponse));
+    static_assert(sizeof(msg5->diagResponse) <= sizeof(msg6->diagResponse));
+
+    unsigned int const timeoutSeconds        = GetTimeoutSeconds(drd, version);
     constexpr unsigned int secToMsMultiplier = 1000;
+    size_t const maxResponseSize             = header->length;
     // coverity[overrun-buffer-arg]
-    auto const ret = dcgmModuleSendBlockingFixedRequest(
-        dcgmHandle, &msg->header, sizeof(*msg), nullptr, drd->timeoutSeconds * secToMsMultiplier);
-    memcpy(response, &msg->diagResponse, sizeof(*response));
-    return ret;
+    dcgmReturn_t dcgmReturn = dcgmModuleSendBlockingFixedRequest(
+        dcgmHandle, header, maxResponseSize, nullptr, timeoutSeconds * secToMsMultiplier);
+
+    switch (response->version)
+    {
+        case dcgmDiagResponse_version12:
+            if (drd->version == dcgmRunDiag_version12)
+            {
+                memcpy(response, &msg14->diagResponse, sizeof(msg14->diagResponse));
+            }
+            else if (drd->version == dcgmRunDiag_version10 || drd->version == dcgmRunDiag_version11)
+            {
+                memcpy(response, &msg12->diagResponse, sizeof(msg12->diagResponse));
+            }
+            else if (drd->version == dcgmRunDiag_version9)
+            {
+                memcpy(response, &msg10->diagResponse, sizeof(msg10->diagResponse));
+            }
+            break;
+        case dcgmDiagResponse_version11:
+            if (drd->version == dcgmRunDiag_version10)
+            {
+                memcpy(response, &msg11->diagResponse, sizeof(msg11->diagResponse));
+            }
+            else if (drd->version == dcgmRunDiag_version9)
+            {
+                memcpy(response, &msg10->diagResponse, sizeof(msg10->diagResponse));
+            }
+            break;
+
+        case dcgmDiagResponse_version10:
+            if (drd->version == dcgmRunDiag_version8)
+            {
+                memcpy(response, &msg9->diagResponse, sizeof(msg9->diagResponse));
+            }
+            else if (drd->version == dcgmRunDiag_version7)
+            {
+                memcpy(response, &msg8->diagResponse, sizeof(msg8->diagResponse));
+            }
+            break;
+
+        case dcgmDiagResponse_version9:
+            memcpy(response, &msg7->diagResponse, sizeof(msg7->diagResponse));
+            break;
+
+        case dcgmDiagResponse_version8:
+            memcpy(response, &msg6->diagResponse, sizeof(msg6->diagResponse));
+            break;
+
+        case dcgmDiagResponse_version7:
+            memcpy(response, &msg5->diagResponse, sizeof(msg5->diagResponse));
+            break;
+
+        default:
+            log_error("Unexpected response->version 0x{:x}", response->version);
+            return DCGM_ST_GENERIC_ERROR;
+    }
+
+    return dcgmReturn;
 }
 
 dcgmReturn_t helperStopDiag(dcgmHandle_t dcgmHandle)
@@ -3584,30 +4043,36 @@ static dcgmReturn_t helperHealthCheckV5(dcgmHandle_t dcgmHandle, dcgmGpuGrp_t gr
 }
 
 /*****************************************************************************/
-static dcgmReturn_t helperGetPidInfo(dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t groupId, dcgmPidInfo_t *pidInfo)
+template <typename Message, unsigned int MessageVersion, typename PidInfo>
+static dcgmReturn_t helperGetPidInfo(dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t groupId, PidInfo *pidInfo)
 {
     if (!pidInfo)
+    {
+        log_error("PidGetInfo requires a non-null output pointer");
         return DCGM_ST_BADPARAM;
+    }
 
     /* Valid version can't be 0 or just any random number  */
-    if (pidInfo->version != dcgmPidInfo_version)
+    constexpr auto expectedVersion
+        = std::is_same_v<PidInfo, dcgmPidInfo_v2> ? dcgmPidInfo_version2 : dcgmPidInfo_version;
+    if (pidInfo->version != expectedVersion)
     {
-        DCGM_LOG_ERROR << "Version Mismatch";
+        log_error("PidGetInfo version mismatch {} != {}", pidInfo->version, expectedVersion);
         return DCGM_ST_VER_MISMATCH;
     }
 
     if (!pidInfo->pid)
     {
-        DCGM_LOG_ERROR << "Bad parameter";
+        log_error("PidGetInfo requires a nonzero PID");
         return DCGM_ST_BADPARAM;
     }
 
-    dcgm_core_msg_pid_get_info_t msg = {};
+    Message msg {};
 
     msg.header.length     = sizeof(msg);
     msg.header.moduleId   = DcgmModuleIdCore;
     msg.header.subCommand = DCGM_CORE_SR_PID_GET_INFO;
-    msg.header.version    = dcgm_core_msg_pid_get_info_version;
+    msg.header.version    = MessageVersion;
 
     msg.info.groupId = groupId;
 
@@ -3618,6 +4083,7 @@ static dcgmReturn_t helperGetPidInfo(dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t grou
 
     if (DCGM_ST_OK != ret)
     {
+        log_error("PidGetInfo request for PID {} failed: {}", pidInfo->pid, ret);
         return ret;
     }
 
@@ -3870,35 +4336,31 @@ static dcgmReturn_t tsapiEngineGetAllSupportedDevices(dcgmHandle_t pDcgmHandle,
     return cmHelperGetAllDevices(pDcgmHandle, gpuIdList, count, 1);
 }
 
-dcgmReturn_t tsapiGetEntityGroupEntities(dcgmHandle_t dcgmHandle,
-                                         dcgm_field_entity_group_t entityGroup,
-                                         dcgm_field_eid_t *entities,
-                                         int *numEntities,
-                                         unsigned int flags)
+namespace
 {
-    if (!entities || !numEntities || *numEntities < 1)
-    {
-        return DCGM_ST_BADPARAM;
-    }
-
+template <typename MsgT>
+dcgmReturn_t SendGetEntityGroupEntities(dcgmHandle_t dcgmHandle,
+                                        unsigned int version,
+                                        dcgm_field_entity_group_t entityGroup,
+                                        unsigned int flags,
+                                        dcgm_field_eid_t *entities,
+                                        int *numEntities)
+{
     int entitiesCapacity = *numEntities;
 
-    dcgmReturn_t ret;
-
-    std::unique_ptr<dcgm_core_msg_get_entity_group_entities_t> msg
-        = std::make_unique<dcgm_core_msg_get_entity_group_entities_t>();
+    auto msg = std::make_unique<MsgT>();
     memset(msg.get(), 0, sizeof(*msg));
 
     msg->header.length     = sizeof(*msg);
     msg->header.moduleId   = DcgmModuleIdCore;
     msg->header.subCommand = DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES;
-    msg->header.version    = dcgm_core_msg_get_entity_group_entities_version;
+    msg->header.version    = version;
 
     msg->entities.flags       = flags;
     msg->entities.entityGroup = entityGroup;
 
     // coverity[overrun-buffer-arg]
-    ret = dcgmModuleSendBlockingFixedRequest(dcgmHandle, &msg->header, sizeof(*msg));
+    dcgmReturn_t ret = dcgmModuleSendBlockingFixedRequest(dcgmHandle, &msg->header, sizeof(*msg));
 
     if (DCGM_ST_OK != ret)
     {
@@ -3924,6 +4386,31 @@ dcgmReturn_t tsapiGetEntityGroupEntities(dcgmHandle_t dcgmHandle,
     }
 
     return DCGM_ST_OK;
+}
+} // namespace
+
+dcgmReturn_t tsapiGetEntityGroupEntities(dcgmHandle_t dcgmHandle,
+                                         dcgm_field_entity_group_t entityGroup,
+                                         dcgm_field_eid_t *entities,
+                                         int *numEntities,
+                                         unsigned int flags)
+{
+    if (!entities || !numEntities || *numEntities < 1)
+    {
+        return DCGM_ST_BADPARAM;
+    }
+
+    dcgmReturn_t const ret = SendGetEntityGroupEntities<dcgm_core_msg_get_entity_group_entities_v3>(
+        dcgmHandle, dcgm_core_msg_get_entity_group_entities_version3, entityGroup, flags, entities, numEntities);
+
+    if (ret == DCGM_ST_VER_MISMATCH)
+    {
+        /* Host engines older than 4.7.1 accept only v2. */
+        return SendGetEntityGroupEntities<dcgm_core_msg_get_entity_group_entities_v2>(
+            dcgmHandle, dcgm_core_msg_get_entity_group_entities_version2, entityGroup, flags, entities, numEntities);
+    }
+
+    return ret;
 }
 
 dcgmReturn_t tsapiGetGpuChipArchitecture(dcgmHandle_t dcgmHandle,
@@ -4325,12 +4812,25 @@ static dcgmReturn_t tsapiEngineGetDeviceAttributes(dcgmHandle_t pDcgmHandle,
         return DCGM_ST_BADPARAM;
     }
 
+    if (pDcgmDeviceAttr->version == dcgmDeviceAttributes_version)
+    {
+        return helperDeviceGetAttributes(pDcgmHandle, gpuId, pDcgmDeviceAttr);
+    }
     if (pDcgmDeviceAttr->version != dcgmDeviceAttributes_version3)
     {
         return DCGM_ST_VER_MISMATCH;
     }
 
-    return helperDeviceGetAttributes(pDcgmHandle, gpuId, pDcgmDeviceAttr);
+    dcgmDeviceAttributes_t attributes {};
+    attributes.version = dcgmDeviceAttributes_version;
+    auto ret           = helperDeviceGetAttributes(pDcgmHandle, gpuId, &attributes);
+    if (ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
+    DcgmNs::PopulateLegacyAttributes(attributes, *reinterpret_cast<dcgmDeviceAttributes_v3 *>(pDcgmDeviceAttr));
+    return DCGM_ST_OK;
 }
 
 static dcgmReturn_t tsapiEngineGetVgpuDeviceAttributes(dcgmHandle_t pDcgmHandle,
@@ -4366,6 +4866,11 @@ static dcgmReturn_t tsapiEngineVgpuConfigSet(dcgmHandle_t pDcgmHandle,
 static dcgmReturn_t tsapiEngineConfigEnforce(dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t groupId, dcgmStatus_t statusHandle)
 {
     return helperConfigEnforce(pDcgmHandle, groupId, statusHandle);
+}
+
+static dcgmReturn_t tsapiEngineConfigReset(dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t groupId, dcgmStatus_t statusHandle)
+{
+    return helperConfigReset(pDcgmHandle, groupId, statusHandle);
 }
 
 static dcgmReturn_t tsapiEngineVgpuConfigEnforce(dcgmHandle_t pDcgmHandle,
@@ -4651,6 +5156,13 @@ static dcgmReturn_t tsapiEngineHealthGet(dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t 
     return helperHealthGet(pDcgmHandle, groupId, systems);
 }
 
+static dcgmReturn_t tsapiEngineHealthClearXidHistory(dcgmHandle_t pDcgmHandle,
+                                                     unsigned int const *gpuIds,
+                                                     unsigned int numGpuIds)
+{
+    return helperHealthClearXidHistory(pDcgmHandle, gpuIds, numGpuIds);
+}
+
 static dcgmReturn_t tsapiEngineHealthGetSupportedSystems(dcgmHandle_t pDcgmHandle,
                                                          dcgmHealthSupportedSystems_t *supportedSystems)
 {
@@ -4680,7 +5192,8 @@ static dcgmReturn_t tsapiEngineActionValidate_v2(dcgmHandle_t pDcgmHandle,
                                                  dcgmRunDiag_v10 *drd,
                                                  dcgmDiagResponse_v12 *response)
 {
-    return helperActionManager(pDcgmHandle, drd, DCGM_POLICY_ACTION_NONE, response);
+    return helperActionManager(
+        pDcgmHandle, reinterpret_cast<dcgmRunDiag_v12 *>(drd), DCGM_POLICY_ACTION_NONE, response);
 }
 
 static dcgmReturn_t tsapiEngineActionValidate(dcgmHandle_t pDcgmHandle,
@@ -4694,7 +5207,8 @@ static dcgmReturn_t tsapiEngineActionValidate(dcgmHandle_t pDcgmHandle,
     drd.validate = validate;
     drd.groupId  = groupId;
 
-    return helperActionManager(pDcgmHandle, &drd, DCGM_POLICY_ACTION_NONE, response);
+    return helperActionManager(
+        pDcgmHandle, reinterpret_cast<dcgmRunDiag_v12 *>(&drd), DCGM_POLICY_ACTION_NONE, response);
 }
 
 static dcgmReturn_t tsapiEngineRunDiagnostic(dcgmHandle_t pDcgmHandle,
@@ -4745,7 +5259,8 @@ static dcgmReturn_t tsapiEngineRunDiagnostic(dcgmHandle_t pDcgmHandle,
         drd.groupId         = groupId;
         drd.validate        = validation;
 
-        return helperActionManager(pDcgmHandle, &drd, DCGM_POLICY_ACTION_NONE, diagResponse);
+        return helperActionManager(
+            pDcgmHandle, reinterpret_cast<dcgmRunDiag_v12 *>(&drd), DCGM_POLICY_ACTION_NONE, diagResponse);
     }
     else
     {
@@ -4755,7 +5270,7 @@ static dcgmReturn_t tsapiEngineRunDiagnostic(dcgmHandle_t pDcgmHandle,
         drd.validate       = validation;
 
         return helperActionManager(
-            pDcgmHandle, reinterpret_cast<dcgmRunDiag_v10 *>(&drd), DCGM_POLICY_ACTION_NONE, diagResponse);
+            pDcgmHandle, reinterpret_cast<dcgmRunDiag_v12 *>(&drd), DCGM_POLICY_ACTION_NONE, diagResponse);
     }
 }
 
@@ -4779,7 +5294,7 @@ static dcgmReturn_t helperMultinodeRequest(dcgmHandle_t pDcgmHandle, dcgmMultino
     }
 
     // Version incompatibility is not supported between the head node and the remote nodes
-    if (pRequest->version != dcgmMultinodeRequest_version3)
+    if (pRequest->version != dcgmMultinodeRequest_version5)
     {
         return DCGM_ST_VER_MISMATCH;
     }
@@ -4794,8 +5309,8 @@ static dcgmReturn_t helperMultinodeRequest(dcgmHandle_t pDcgmHandle, dcgmMultino
     dcgmReturn_t dcgmReturn { DCGM_ST_OK };
     std::unique_ptr<dcgm_mndiag_msg_resource_v1> resourceMsg;
     std::unique_ptr<dcgm_mndiag_msg_authorization_v1> authorizationMsg;
-    std::unique_ptr<dcgm_mndiag_msg_run_params_v2> runParamsMsg;
-    std::unique_ptr<dcgm_mndiag_msg_node_info_v2> nodeInfoMsg;
+    std::unique_ptr<dcgm_mndiag_msg_run_params_v3> runParamsMsg;
+    std::unique_ptr<dcgm_mndiag_msg_node_info_v3> nodeInfoMsg;
 
     auto initResourceMsg = [&resourceMsg, &pRequest](unsigned int subCommand) {
         resourceMsg = std::make_unique<dcgm_mndiag_msg_resource_v1>();
@@ -4820,20 +5335,20 @@ static dcgmReturn_t helperMultinodeRequest(dcgmHandle_t pDcgmHandle, dcgmMultino
     };
 
     auto initRunParamsMsg = [&runParamsMsg, &pRequest](unsigned int subCommand) {
-        runParamsMsg = std::make_unique<dcgm_mndiag_msg_run_params_v2>();
+        runParamsMsg = std::make_unique<dcgm_mndiag_msg_run_params_v3>();
         memset(runParamsMsg.get(), 0, sizeof(*runParamsMsg));
         runParamsMsg->header.length     = sizeof(*runParamsMsg);
-        runParamsMsg->header.version    = dcgm_mndiag_msg_run_params_version2;
+        runParamsMsg->header.version    = dcgm_mndiag_msg_run_params_version3;
         runParamsMsg->header.moduleId   = DcgmModuleIdMnDiag;
         runParamsMsg->header.subCommand = subCommand;
         memcpy(&runParamsMsg->runParams, &pRequest->requestData.runParams, sizeof(pRequest->requestData.runParams));
     };
 
     auto initNodeInfoMsg = [&nodeInfoMsg, &pRequest](unsigned int subCommand) {
-        nodeInfoMsg = std::make_unique<dcgm_mndiag_msg_node_info_v2>();
+        nodeInfoMsg = std::make_unique<dcgm_mndiag_msg_node_info_v3>();
         memset(nodeInfoMsg.get(), 0, sizeof(*nodeInfoMsg));
         nodeInfoMsg->header.length     = sizeof(*nodeInfoMsg);
-        nodeInfoMsg->header.version    = dcgm_mndiag_msg_node_info_version2;
+        nodeInfoMsg->header.version    = dcgm_mndiag_msg_node_info_version3;
         nodeInfoMsg->header.moduleId   = DcgmModuleIdMnDiag;
         nodeInfoMsg->header.subCommand = subCommand;
     };
@@ -4932,7 +5447,13 @@ static dcgmReturn_t tsapiEngineStopMnDiagnostic(dcgmHandle_t pDcgmHandle)
 
 static dcgmReturn_t tsapiEngineGetPidInfo(dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t groupId, dcgmPidInfo_t *pidInfo)
 {
-    return helperGetPidInfo(pDcgmHandle, groupId, pidInfo);
+    if (pidInfo != nullptr && pidInfo->version == dcgmPidInfo_version2)
+    {
+        return helperGetPidInfo<dcgm_core_msg_pid_get_info_v1, dcgm_core_msg_pid_get_info_version1>(
+            pDcgmHandle, groupId, reinterpret_cast<dcgmPidInfo_v2 *>(pidInfo));
+    }
+    return helperGetPidInfo<dcgm_core_msg_pid_get_info_t, dcgm_core_msg_pid_get_info_version>(
+        pDcgmHandle, groupId, pidInfo);
 }
 
 static dcgmReturn_t tsapiEngineWatchPidFields(dcgmHandle_t pDcgmHandle,
@@ -5843,29 +6364,6 @@ dcgmReturn_t tsapiInjectEntityFieldValueToNvml(dcgmHandle_t dcgmHandle,
     }
 
     return (dcgmReturn_t)msg.iv.cmdRet;
-}
-
-dcgmReturn_t tsapiCreateNvmlInjectionGpu(dcgmHandle_t dcgmHandle, unsigned int index)
-{
-    dcgm_core_msg_nvml_create_injection_gpu_t msg = {};
-
-    msg.header.length     = sizeof(msg);
-    msg.header.moduleId   = DcgmModuleIdCore;
-    msg.header.subCommand = DCGM_CORE_SR_NVML_CREATE_FAKE_ENTITY;
-    msg.header.version    = dcgm_core_msg_nvml_create_injection_gpu_version;
-
-    msg.info.index = index;
-
-    // coverity[overrun-buffer-arg]
-    dcgmReturn_t ret = dcgmModuleSendBlockingFixedRequest(dcgmHandle, &msg.header, sizeof(msg));
-
-    if (DCGM_ST_OK != ret)
-    {
-        DCGM_LOG_DEBUG << "dcgmModuleSendBlockingFixedRequest returned " << ret;
-        return ret;
-    }
-
-    return (dcgmReturn_t)msg.info.cmdRet;
 }
 
 #ifdef INJECTION_LIBRARY_AVAILABLE

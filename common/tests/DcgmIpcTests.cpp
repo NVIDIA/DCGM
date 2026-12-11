@@ -17,6 +17,7 @@
 #include "Defer.hpp"
 #include "HangDetect.h"
 #include "HangDetectMonitor.h"
+#include <SkipConditions.hpp>
 #include <TempDir.hpp>
 
 #include <catch2/catch_all.hpp>
@@ -109,6 +110,8 @@ protected:
 
     static TcpPortReservation ReserveUnusedTcpPort()
     {
+        SkipConditions::SkipIfTcpListenIsForbidden();
+
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         REQUIRE(fd >= 0);
         TcpPortReservation reservation(fd, 0);
@@ -175,6 +178,11 @@ protected:
     {
         unlink(socketPath.c_str());
         domainParams.domainSocketPath = socketPath;
+    }
+
+    void SkipIfUnixDomainSocketBindIsForbidden() const
+    {
+        SkipConditions::SkipIfUnixDomainSocketBindIsForbidden(socketPath);
     }
 
     ~DcgmIpcTestFixture()
@@ -330,6 +338,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Lifecycle")
 
     SECTION("Init with domain socket and clean shutdown")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         DcgmIpc ipc(1);
         auto result = ipc.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(result == DCGM_ST_OK);
@@ -344,6 +353,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Lifecycle")
 
     SECTION("Init with multiple worker threads")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         DcgmIpc ipc(4);
         auto result = ipc.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(result == DCGM_ST_OK);
@@ -352,13 +362,12 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Lifecycle")
 
 TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Connections")
 {
-    // Server instance, shared by all sections
-    DcgmIpc server(1);
-    auto initResult = server.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr);
-    REQUIRE(initResult == DCGM_ST_OK);
-
     SECTION("Client connects to server via domain socket")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
+        DcgmIpc server(1);
+        REQUIRE(server.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr) == DCGM_ST_OK);
+
         DcgmIpc client(1);
         auto clientInit = client.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(clientInit == DCGM_ST_OK);
@@ -372,6 +381,9 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Connections")
 
     SECTION("MonitorSocketFd with socketpair")
     {
+        DcgmIpc server(1);
+        REQUIRE(server.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr) == DCGM_ST_OK);
+
         int fds[2];
         int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
         REQUIRE(rc == 0);
@@ -389,6 +401,10 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Connections")
 
     SECTION("Multiple connections get unique connection IDs")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
+        DcgmIpc server(1);
+        REQUIRE(server.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr) == DCGM_ST_OK);
+
         DcgmIpc client(1);
         auto clientInit = client.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(clientInit == DCGM_ST_OK);
@@ -409,6 +425,10 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Connections")
 
     SECTION("CloseConnection after connect")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
+        DcgmIpc server(1);
+        REQUIRE(server.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr) == DCGM_ST_OK);
+
         DcgmIpc client(1);
         auto clientInit = client.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(clientInit == DCGM_ST_OK);
@@ -453,12 +473,12 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Messaging")
         receivedPromise.set_value(std::vector<char>(bytes->begin(), bytes->end()));
     };
 
-    DcgmIpc server(1);
-    auto initResult = server.Init(domainParams, capturingHandler, nullptr, noopDisconnect, nullptr);
-    REQUIRE(initResult == DCGM_ST_OK);
-
     SECTION("Client sends message to server")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
+        DcgmIpc server(1);
+        REQUIRE(server.Init(domainParams, capturingHandler, nullptr, noopDisconnect, nullptr) == DCGM_ST_OK);
+
         DcgmIpc client(1);
         auto clientInit = client.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(clientInit == DCGM_ST_OK);
@@ -485,6 +505,10 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Messaging")
 
     SECTION("Send with waitForSend false")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
+        DcgmIpc server(1);
+        REQUIRE(server.Init(domainParams, capturingHandler, nullptr, noopDisconnect, nullptr) == DCGM_ST_OK);
+
         DcgmIpc client(1);
         auto clientInit = client.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(clientInit == DCGM_ST_OK);
@@ -539,6 +563,8 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::Messaging")
 
 TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::MultipleMessages")
 {
+    SkipIfUnixDomainSocketBindIsForbidden();
+
     int constexpr numMessages = 15;
     std::latch allReceived(numMessages);
     std::vector<std::string> receivedPayloads;
@@ -585,6 +611,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::ErrorCases")
 {
     SECTION("Init with invalid domain socket path fails")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         DcgmIpc ipc(1);
 
         DcgmIpcDomainServerParams_t badParams;
@@ -622,11 +649,13 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::ErrorCases")
 
     SECTION("ConnectDomain to nonexistent socket fails")
     {
+        auto missingSocketPath = (socketDir.Path() / "dcgm-ipc-no-server.sock").string();
+        SkipConditions::SkipIfUnixDomainSocketConnectIsForbidden(missingSocketPath);
+
         DcgmIpc client(1);
         auto clientInit = client.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(clientInit == DCGM_ST_OK);
 
-        auto missingSocketPath            = (socketDir.Path() / "dcgm-ipc-no-server.sock").string();
         dcgm_connection_id_t connectionId = DCGM_CONNECTION_ID_NONE;
         auto result                       = client.ConnectDomain(missingSocketPath, connectionId, 1000);
         REQUIRE(result != DCGM_ST_OK);
@@ -660,6 +689,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::ErrorCases")
 
     SECTION("SendMessage after CloseConnection fails")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         std::latch disconnected(1);
 
         auto disconnectHandler = [&](dcgm_connection_id_t, void *) {
@@ -695,6 +725,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::ErrorCases")
 
     SECTION("Disconnect callback fires when client drops")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         std::promise<dcgm_connection_id_t> disconnectPromise;
         auto disconnectFuture = disconnectPromise.get_future();
 
@@ -728,6 +759,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::ErrorCases")
 
     SECTION("ConnectTcp returns CONNECTION_NOT_VALID when the timeout elapses")
     {
+        SkipConditions::SkipIfTcpListenIsForbidden();
         DcgmIpc client(1);
         auto clientInit = client.Init(std::nullopt, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(clientInit == DCGM_ST_OK);
@@ -743,6 +775,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::EdgeCases")
 {
     SECTION("Rapid connect/disconnect cycles")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         DcgmIpc server(1);
         auto serverInit = server.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr);
         REQUIRE(serverInit == DCGM_ST_OK);
@@ -774,6 +807,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::EdgeCases")
 
     SECTION("Zero-length payload")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         std::promise<bool> receivedPromise;
         auto receivedFuture = receivedPromise.get_future();
 
@@ -808,6 +842,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::EdgeCases")
 
     SECTION("Bidirectional messaging")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         std::promise<std::vector<char>> serverReceivedPromise;
         auto serverReceivedFuture = serverReceivedPromise.get_future();
 
@@ -865,6 +900,7 @@ TEST_CASE_METHOD(DcgmIpcTestFixture, "DcgmIpc::EdgeCases")
 
     SECTION("Server-initiated CloseConnection drops the client")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         // Disconnect latch fires when the client sees the server-initiated drop
         std::latch clientDisconnected(1);
         auto disconnectHandler = [&](dcgm_connection_id_t, void *) {
@@ -1199,6 +1235,7 @@ TEST_CASE_METHOD(DcgmIpcHangDetectFixture, "DcgmIpc::HangDetect")
 {
     SECTION("Init with HangDetectMonitor registers and unregisters the IPC thread")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         // Two-arg constructor wires the monitor into m_workersPool and m_monitor
         DcgmIpc ipc(1, &hangDetectMonitor);
         auto result = ipc.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr);
@@ -1209,6 +1246,7 @@ TEST_CASE_METHOD(DcgmIpcHangDetectFixture, "DcgmIpc::HangDetect")
 
     SECTION("Init with null HangDetectMonitor falls back to no monitoring")
     {
+        SkipIfUnixDomainSocketBindIsForbidden();
         // Two-arg constructor with nullptr exercises the disabled-monitoring path in run()
         DcgmIpc ipc(1, nullptr);
         auto result = ipc.Init(domainParams, noopMessage, nullptr, noopDisconnect, nullptr);

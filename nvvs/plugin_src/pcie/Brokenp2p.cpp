@@ -25,9 +25,9 @@
 Brokenp2p::Brokenp2p(BusGrind *bg,
                      std::vector<PluginDevice *> &gpus,
                      size_t size,
-                     DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                     DcgmNs::DcgmOpsAnyRef dcgmOps,
                      dcgmHandle_t handle,
-                     CudaOpsAnyPtr cudaOps)
+                     CudaOpsAnyRef cudaOps)
     : m_bg(bg)
     , m_gpus(gpus)
     , m_size(size)
@@ -42,25 +42,25 @@ Brokenp2p::Brokenp2p(BusGrind *bg,
     }
 }
 
-#define CHECKRT(call)                                                                                           \
-    do                                                                                                          \
-    {                                                                                                           \
-        cudaError_t _status = call;                                                                             \
-        if (_status != cudaSuccess)                                                                             \
-        {                                                                                                       \
-            errStr = fmt::format(                                                                               \
-                "Error on line {} {} {}: {}", __FILE__, __LINE__, #call, m_cudaOps->cudaGetErrorName(_status)); \
-            passed = false;                                                                                     \
-            goto cleanup;                                                                                       \
-        }                                                                                                       \
+#define CHECKRT(call)                                                                                          \
+    do                                                                                                         \
+    {                                                                                                          \
+        cudaError_t _status = call;                                                                            \
+        if (_status != cudaSuccess)                                                                            \
+        {                                                                                                      \
+            errStr = fmt::format(                                                                              \
+                "Error on line {} {} {}: {}", __FILE__, __LINE__, #call, m_cudaOps.cudaGetErrorName(_status)); \
+            passed = false;                                                                                    \
+            goto cleanup;                                                                                      \
+        }                                                                                                      \
     } while (0)
 
 void Brokenp2p::ResetCudaDevices(int cudaId1, int cudaId2)
 {
-    m_cudaOps->cudaSetDevice(cudaId1);
-    m_cudaOps->cudaDeviceReset();
-    m_cudaOps->cudaSetDevice(cudaId2);
-    m_cudaOps->cudaDeviceReset();
+    m_cudaOps.cudaSetDevice(cudaId1);
+    m_cudaOps.cudaDeviceReset();
+    m_cudaOps.cudaSetDevice(cudaId2);
+    m_cudaOps.cudaDeviceReset();
 }
 
 bool Brokenp2p::PerformP2PWrite(void *bufferd1,
@@ -72,38 +72,38 @@ bool Brokenp2p::PerformP2PWrite(void *bufferd1,
                                 size_t size,
                                 std::string &errStr)
 {
-    cudaError_t status = m_cudaOps->cudaMemcpyPeer(bufferd1, cudaId1, bufferd2, cudaId2, size);
+    cudaError_t status = m_cudaOps.cudaMemcpyPeer(bufferd1, cudaId1, bufferd2, cudaId2, size);
     if (status != cudaSuccess)
     {
         errStr = fmt::format(
-            "Failed on cudaMemcpyPeer when copying {} bytes: {}", size, m_cudaOps->cudaGetErrorName(status));
+            "Failed on cudaMemcpyPeer when copying {} bytes: {}", size, m_cudaOps.cudaGetErrorName(status));
         return false;
     }
 
-    status = m_cudaOps->cudaDeviceSynchronize();
+    status = m_cudaOps.cudaDeviceSynchronize();
     if (status != cudaSuccess)
     {
         errStr = fmt::format("Failed on cudaDeviceSynchronize after cudaMemcpyPeer ({} bytes): {}",
                              size,
-                             m_cudaOps->cudaGetErrorName(status));
+                             m_cudaOps.cudaGetErrorName(status));
         return false;
     }
 
-    status = m_cudaOps->cudaMemcpy(hostBuf, bufferd1, size, cudaMemcpyDefault);
+    status = m_cudaOps.cudaMemcpy(hostBuf, bufferd1, size, cudaMemcpyDefault);
     if (status != cudaSuccess)
     {
         errStr = fmt::format("Failed on cudaMemcpy when reading {} bytes to host (cudaMemcpyDefault): {}",
                              size,
-                             m_cudaOps->cudaGetErrorName(status));
+                             m_cudaOps.cudaGetErrorName(status));
         return false;
     }
 
-    status = m_cudaOps->cudaDeviceSynchronize();
+    status = m_cudaOps.cudaDeviceSynchronize();
     if (status != cudaSuccess)
     {
         errStr = fmt::format("Failed on cudaDeviceSynchronize after cudaMemcpy ({} bytes): {}",
                              size,
-                             m_cudaOps->cudaGetErrorName(status));
+                             m_cudaOps.cudaGetErrorName(status));
         return false;
     }
 
@@ -117,8 +117,8 @@ bool Brokenp2p::PerformP2PWrite(void *bufferd1,
 
 bool Brokenp2p::CheckPairP2pWindow(int cudaId1, int cudaId2, std::string &errStr)
 {
-    m_cudaOps->cudaSetDevice(cudaId1);
-    cudaError_t status = m_cudaOps->cudaDeviceEnablePeerAccess(cudaId2, 0);
+    m_cudaOps.cudaSetDevice(cudaId1);
+    cudaError_t status = m_cudaOps.cudaDeviceEnablePeerAccess(cudaId2, 0);
     if (status != cudaSuccess)
     {
         // Peer access isn't possible - skip testing these two GPUs
@@ -128,8 +128,8 @@ bool Brokenp2p::CheckPairP2pWindow(int cudaId1, int cudaId2, std::string &errStr
                  cudaId2);
         return true;
     }
-    m_cudaOps->cudaSetDevice(cudaId2);
-    status = m_cudaOps->cudaDeviceEnablePeerAccess(cudaId1, 0);
+    m_cudaOps.cudaSetDevice(cudaId2);
+    status = m_cudaOps.cudaDeviceEnablePeerAccess(cudaId1, 0);
     if (status != cudaSuccess)
     {
         // Peer access isn't possible - skip testing these two GPUs
@@ -139,7 +139,7 @@ bool Brokenp2p::CheckPairP2pWindow(int cudaId1, int cudaId2, std::string &errStr
                  cudaId1);
         return true;
     }
-    m_cudaOps->cudaSetDevice(cudaId1);
+    m_cudaOps.cudaSetDevice(cudaId1);
 
     bool passed = true;
 
@@ -151,20 +151,20 @@ bool Brokenp2p::CheckPairP2pWindow(int cudaId1, int cudaId2, std::string &errStr
     size_t stride      = 64 * 1024 / sizeof(int);
     size_t offset_size = m_size / sizeof(int);
 
-    CHECKRT(m_cudaOps->cudaMalloc(reinterpret_cast<void **>(&bufferd1), m_size));
-    CHECKRT(m_cudaOps->cudaMemset(bufferd1, -1, m_size));
-    CHECKRT(m_cudaOps->cudaDeviceSynchronize());
+    CHECKRT(m_cudaOps.cudaMalloc(reinterpret_cast<void **>(&bufferd1), m_size));
+    CHECKRT(m_cudaOps.cudaMemset(bufferd1, -1, m_size));
+    CHECKRT(m_cudaOps.cudaDeviceSynchronize());
 
     // Initialize device 2's buffer
-    m_cudaOps->cudaSetDevice(cudaId2);
-    CHECKRT(m_cudaOps->cudaMalloc(reinterpret_cast<void **>(&bufferd2), m_size));
+    m_cudaOps.cudaSetDevice(cudaId2);
+    CHECKRT(m_cudaOps.cudaMalloc(reinterpret_cast<void **>(&bufferd2), m_size));
 
     for (size_t offset = 0; offset < offset_size; offset += stride)
     {
         hostBufferSrc[offset] = offset * 4;
     }
-    m_cudaOps->cudaMemcpy(bufferd2, hostBufferSrc, m_size, cudaMemcpyDefault);
-    CHECKRT(m_cudaOps->cudaDeviceSynchronize());
+    m_cudaOps.cudaMemcpy(bufferd2, hostBufferSrc, m_size, cudaMemcpyDefault);
+    CHECKRT(m_cudaOps.cudaDeviceSynchronize());
 
     // Perform a small write from device 2 to device 1.
     static const int EIGHT_BYTES = 8;
@@ -182,13 +182,13 @@ bool Brokenp2p::CheckPairP2pWindow(int cudaId1, int cudaId2, std::string &errStr
         passed = false;
     }
 
-    ResetCudaDevices(cudaId1, cudaId2);
-
 cleanup:
-    m_cudaOps->cudaFree(bufferd1);
-    m_cudaOps->cudaFree(bufferd2);
+    m_cudaOps.cudaFree(bufferd1);
+    m_cudaOps.cudaFree(bufferd2);
     free(hostBufferSrc);
     free(hostBufferDst);
+
+    ResetCudaDevices(cudaId1, cudaId2);
 
     return passed;
 }
@@ -197,12 +197,12 @@ void GetP2PError(timelib64_t const &startTime,
                  unsigned int const &gpuId,
                  dcgmError_t &memoryError,
                  dcgmError_t &writerError,
-                 DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                 DcgmNs::DcgmOpsAnyRef dcgmOps,
                  dcgmHandle_t handle)
 {
-    auto fieldId                                 = DCGM_FI_PROF_NVLINK_TX_BYTES;
+    auto fieldId                                 = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
     dcgmFieldSummaryRequest_t nvlinkFieldRequest = { .version         = dcgmFieldSummaryRequest_version1,
-                                                     .fieldId         = DCGM_FI_PROF_NVLINK_TX_BYTES,
+                                                     .fieldId         = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND,
                                                      .entityGroupId   = DCGM_FE_GPU,
                                                      .entityId        = gpuId,
                                                      .summaryTypeMask = DCGM_SUMMARY_MAX,
@@ -218,7 +218,7 @@ void GetP2PError(timelib64_t const &startTime,
     P2pLink p2pLink = P2pLink::Pcie;
 
     DCGM_LOG_DEBUG << "Requesting field summary max for field " << fieldId << " from start time " << startTime;
-    dcgmReturn_t dcgmRet = dcgmOps->dcgmGetFieldSummary(handle, &nvlinkFieldRequest);
+    dcgmReturn_t dcgmRet = dcgmOps.dcgmGetFieldSummary(handle, &nvlinkFieldRequest);
     if (dcgmRet == DCGM_ST_NOT_WATCHED)
     {
         log_debug("Field {} is not watched; cannot determine link type", fieldId);
@@ -300,6 +300,8 @@ nvvsPluginResult_t Brokenp2p::RunTest()
                 DcgmError d2Err { m_gpus[d2]->gpuId };
                 DCGM_ERROR_FORMAT_MESSAGE(writerError, d2Err, m_gpus[d2]->gpuId, m_gpus[d1]->gpuId, errStr.c_str());
                 m_bg->AddError(m_bg->GetPcieTestName(), d2Err);
+                m_bg->SetResultForGpu(m_bg->GetPcieTestName(), m_gpus[d1]->gpuId, NVVS_RESULT_FAIL);
+                m_bg->SetResultForGpu(m_bg->GetPcieTestName(), m_gpus[d2]->gpuId, NVVS_RESULT_FAIL);
                 ret = NVVS_RESULT_FAIL;
             }
             else

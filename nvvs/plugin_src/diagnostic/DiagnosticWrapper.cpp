@@ -19,6 +19,7 @@
 #include <DcgmOps.h>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <DiagnosticPlugin.h>
+#include <PluginCommon.h>
 #include <PluginInterface.h>
 #include <PluginLib.h>
 #include <PluginStrings.h>
@@ -54,11 +55,13 @@ dcgmReturn_t GetPluginInfo(unsigned int /* pluginInterfaceVersion */, dcgmDiagPl
                                              DIAGNOSTIC_STR_CLOCKS_TOLERANCE_PCNT,
                                              DIAGNOSTIC_STR_POWER_TOLERANCE_PCNT,
                                              DIAGNOSTIC_STR_TOLERANCE_PCNT,
+                                             DIAGNOSTIC_STR_USE_MEMORY_PCNT,
+                                             DIAGNOSTIC_STR_MATRIX_SEED,
                                              nullptr };
     const dcgmPluginValue_t paramTypes[] = {
         DcgmPluginParamInt,   DcgmPluginParamInt,    DcgmPluginParamBool,  DcgmPluginParamFloat, DcgmPluginParamBool,
         DcgmPluginParamInt,   DcgmPluginParamString, DcgmPluginParamFloat, DcgmPluginParamBool,  DcgmPluginParamFloat,
-        DcgmPluginParamFloat, DcgmPluginParamFloat,  DcgmPluginParamNone,
+        DcgmPluginParamFloat, DcgmPluginParamFloat,  DcgmPluginParamFloat, DcgmPluginParamInt,   DcgmPluginParamNone,
     };
     char const *descripton = "This plugin will stress the framebuffer of a list of GPUs.";
     DCGM_CASSERT(sizeof(parameterNames) / sizeof(const char *) == sizeof(paramTypes) / sizeof(const dcgmPluginValue_t),
@@ -95,13 +98,13 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
                               HangDetectMonitor *monitor)
 {
     CudaOpsAnyUniquePtr cudaOps       = std::make_unique<CudaOps>();
-    CudaCommonAnyUniquePtr cudaCommon = std::make_unique<CudaCommon>(cudaOps.AsAnyPtr());
+    CudaCommonAnyUniquePtr cudaCommon = std::make_unique<CudaCommon>(cudaOps.AsAnyRef());
     auto gbp                          = std::make_unique<GpuBurnPlugin>(handle,
                                                                         std::make_unique<DcgmNs::DcgmOps>(),
                                                                         std::move(cudaOps),
                                                                         std::make_unique<CublasOps>(),
                                                                         std::move(cudaCommon),
-                                                                        nvvsCommon);
+                                                                        *nvvsCommon);
 
     gbp->SetPluginAttr(pluginAttr);
     gbp->SetHangDetectMonitor(monitor);
@@ -110,31 +113,43 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
     return DCGM_ST_OK;
 }
 
-void RunTest(char const *testName,
-             unsigned int /* timeout */,
-             unsigned int numParameters,
-             const dcgmDiagPluginTestParameter_t *testParameters,
-             dcgmDiagPluginEntityList_v1 const *entityInfo,
-             void *userData)
+dcgmReturn_t RunTest(char const *testName,
+                     unsigned int /* timeout */,
+                     unsigned int numParameters,
+                     const dcgmDiagPluginTestParameter_t *testParameters,
+                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                     void *userData)
 {
+    auto const ret
+        = DcgmNs::Nvvs::ValidateRunTestParameters(testName, numParameters, testParameters, entityInfo, userData);
+    if (ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
     GpuBurnPlugin *gbp = static_cast<GpuBurnPlugin *>(userData);
     gbp->Go(testName, entityInfo, numParameters, testParameters);
+    return DCGM_ST_OK;
 }
 
 
-void RetrieveCustomStats(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData)
+dcgmReturn_t RetrieveCustomStats(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData)
 {
-    if (testName != nullptr && customStats != nullptr)
+    if (testName != nullptr && customStats != nullptr && userData != nullptr)
     {
         auto *gbp = static_cast<GpuBurnPlugin *>(userData);
-        gbp->PopulateCustomStats(testName, *customStats);
+        return gbp->PopulateCustomStats(testName, *customStats);
     }
+    return DCGM_ST_BADPARAM;
 }
 
-void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
+dcgmReturn_t RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
 {
+    if (testName == nullptr || entityResults == nullptr || userData == nullptr)
+    {
+        return DCGM_ST_BADPARAM;
+    }
     GpuBurnPlugin *gbp = static_cast<GpuBurnPlugin *>(userData);
-    gbp->GetResults(testName, entityResults);
+    return gbp->GetResults(testName, entityResults);
 }
 
 } // END extern "C"

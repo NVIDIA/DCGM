@@ -48,6 +48,7 @@ private:
     dcgmReturn_t ProcessSetSystemsV3(dcgm_health_msg_set_systems_v3 const *msg);
     dcgmReturn_t ProcessCheckV5(dcgm_health_msg_check_v5 *msg);
     dcgmReturn_t ProcessCheckGpus(dcgm_health_msg_check_gpus_t *msg);
+    dcgmReturn_t ProcessClearXidHistory(dcgm_health_msg_clear_xid_history_v1 *msg);
     dcgmReturn_t ProcessCoreMessage(dcgm_module_command_header_t *moduleCommand);
     dcgmReturn_t ProcessFieldValuesUpdated(dcgm_core_msg_field_values_updated_t *msg);
     dcgmReturn_t ProcessGroupRemoved(dcgm_core_msg_group_removed_t *msg);
@@ -56,6 +57,7 @@ private:
     /*************************************************************************/
     /* Private member variables */
     std::unique_ptr<DcgmHealthWatch> mpHealthWatch; /* Pointer to the worker class for this module */
+    bool const m_testFunctionalityEnabled; /* Whether test-only functionality is enabled; read once at construction */
 };
 
 

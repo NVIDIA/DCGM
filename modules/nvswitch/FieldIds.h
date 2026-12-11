@@ -51,6 +51,7 @@ template <typename taggedType>
 struct NscqDataCollector
 {
     unsigned int callCounter = 0;
+    dcgmReturn_t status      = DCGM_ST_OK;
     unsigned short fieldId;
     const char *nscqPath;
     std::vector<taggedType> data;

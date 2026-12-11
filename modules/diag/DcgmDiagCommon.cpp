@@ -17,48 +17,88 @@
 #include "DcgmStringHelpers.h"
 #include "EntityListHelpers.h"
 
-#include <cctype>
+#include <DcgmLogging.h>
+
+#include <bit>
+#include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <vector>
 
-bool dcgm_diag_common_is_valid_log_filename(std::string_view filename)
+namespace
 {
-    if (filename.empty() || filename.size() >= DCGM_PATH_LEN || filename.front() == '.' || filename.front() == '-'
-        || filename.find("..") != std::string_view::npos)
+template <typename LegacyDrdT>
+void SetGroupAndEntityIds(LegacyDrdT const &legacyDrd, dcgmRunDiag_v12 &newDrd)
+{
+    // In drd7 and drd8, gpuList takes precedence over groupId. Conversely, in drd9 and drd10,
+    // groupId has higher priority than entityId. To maintain legacy drd's prioritization scheme,
+    // we set groupId to DCGM_GROUP_NULL unless the gpuList is empty.
+    newDrd.groupId = DCGM_GROUP_NULL;
+    if (legacyDrd.gpuList[0] == '\0')
     {
-        return false;
+        newDrd.groupId = legacyDrd.groupId;
     }
-
-    for (char const ch : filename)
-    {
-        if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.')
-        {
-            continue;
-        }
-        return false;
-    }
-    return true;
+    SafeCopyTo<sizeof(newDrd.entityIds), sizeof(legacyDrd.gpuList)>(newDrd.entityIds, legacyDrd.gpuList);
 }
 
-std::optional<std::string> dcgm_diag_common_resolve_log_filename(std::string_view configuredHostengineLogFile,
-                                                                 std::string_view filename)
+template <typename LegacyDrdT>
+void SetExpectedNumEntities(LegacyDrdT const &legacyDrd, dcgmRunDiag_v12 &newDrd)
 {
-    if (!dcgm_diag_common_is_valid_log_filename(filename) || configuredHostengineLogFile.empty()
-        || configuredHostengineLogFile == "-")
-    {
-        return std::nullopt;
-    }
-
-    std::filesystem::path const configuredLogPath(configuredHostengineLogFile);
-    if (!configuredLogPath.is_absolute() || !configuredLogPath.has_filename())
-    {
-        return std::nullopt;
-    }
-
-    auto const resolved = configuredLogPath.parent_path() / "nvvs" / filename;
-    return resolved.string();
+    SafeCopyTo<sizeof(newDrd.expectedNumEntities), sizeof(legacyDrd.expectedNumEntities)>(
+        newDrd.expectedNumEntities, legacyDrd.expectedNumEntities);
 }
+
+void CustomRunDiagSettings(dcgmRunDiag_v7 const &legacyDrd, dcgmRunDiag_v12 &newDrd)
+{
+    SetGroupAndEntityIds(legacyDrd, newDrd);
+}
+
+void CustomRunDiagSettings(dcgmRunDiag_v8 const &legacyDrd, dcgmRunDiag_v12 &newDrd)
+{
+    SetGroupAndEntityIds(legacyDrd, newDrd);
+    SetExpectedNumEntities(legacyDrd, newDrd);
+}
+
+void CustomRunDiagSettings(dcgmRunDiag_v9 const &legacyDrd, dcgmRunDiag_v12 &newDrd)
+{
+    SetExpectedNumEntities(legacyDrd, newDrd);
+    SafeCopyTo<sizeof(newDrd.entityIds), sizeof(legacyDrd.entityIds)>(newDrd.entityIds, legacyDrd.entityIds);
+    newDrd.watchFrequency = legacyDrd.watchFrequency;
+}
+
+template <typename T>
+dcgmRunDiag_v12 ConvertToLatestRunDiag(T const &legacyDrd)
+{
+    dcgmRunDiag_v12 newDrd {};
+
+    newDrd.version    = dcgmRunDiag_version12;
+    newDrd.flags      = legacyDrd.flags;
+    newDrd.debugLevel = legacyDrd.debugLevel;
+    newDrd.groupId    = legacyDrd.groupId;
+    newDrd.validate   = legacyDrd.validate;
+    std::memcpy(&newDrd.testNames, &legacyDrd.testNames, sizeof(newDrd.testNames));
+    for (unsigned int i = 0; i < DCGM_MAX_TEST_PARMS; ++i)
+    {
+        SafeCopyTo(newDrd.testParms[i], legacyDrd.testParms[i]);
+    }
+    SafeCopyTo<sizeof(newDrd.fakeGpuList), sizeof(legacyDrd.fakeGpuList)>(newDrd.fakeGpuList, legacyDrd.fakeGpuList);
+    static_assert(sizeof(newDrd.debugLogFile) == sizeof(legacyDrd.debugLogFile));
+    std::memcpy(newDrd.debugLogFile, legacyDrd.debugLogFile, sizeof(newDrd.debugLogFile));
+    SafeCopyTo<sizeof(newDrd.configFileContents), sizeof(legacyDrd.configFileContents)>(newDrd.configFileContents,
+                                                                                        legacyDrd.configFileContents);
+    SafeCopyTo<sizeof(newDrd.clocksEventMask), sizeof(legacyDrd.clocksEventMask)>(newDrd.clocksEventMask,
+                                                                                  legacyDrd.clocksEventMask);
+    SafeCopyTo<sizeof(newDrd.pluginPath), sizeof(legacyDrd.pluginPath)>(newDrd.pluginPath, legacyDrd.pluginPath);
+    newDrd.currentIteration  = legacyDrd.currentIteration;
+    newDrd.totalIterations   = legacyDrd.totalIterations;
+    newDrd.timeoutSeconds    = legacyDrd.timeoutSeconds;
+    newDrd.failCheckInterval = legacyDrd.failCheckInterval;
+
+    CustomRunDiagSettings(legacyDrd, newDrd);
+    return newDrd;
+}
+} // namespace
 
 bool is_valid_gpu_list(const std::string &gpuList)
 {
@@ -78,7 +118,7 @@ bool is_valid_gpu_list(const std::string &gpuList)
     return true;
 }
 
-bool is_valid_expected_num_entities(dcgmRunDiag_v10 const &drd,
+bool is_valid_expected_num_entities(dcgmRunDiag_v12 const &drd,
                                     std::string const &expectedNumEntities,
                                     std::string &error)
 {
@@ -105,7 +145,7 @@ bool is_valid_expected_num_entities(dcgmRunDiag_v10 const &drd,
     return true;
 }
 
-dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
+dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v12 &drd,
                                                 const std::string &testNames,
                                                 const std::string &parms,
                                                 const std::string &configFileContents,
@@ -114,7 +154,7 @@ dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
                                                 bool verbose,
                                                 bool statsOnFail,
                                                 const std::string &debugLogFile,
-                                                const std::string &statsPath,
+                                                const std::string &statsPrefix,
                                                 unsigned int debugLevel,
                                                 const std::string &clocksEventMask,
                                                 unsigned int groupId,
@@ -128,6 +168,7 @@ dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
                                                 bool enableHeartbeat,
                                                 std::string &error)
 {
+    drd.version = dcgmRunDiag_version12;
     std::stringstream errbuf;
     // testNames might be a simple 1, 2, 3, or 4 for short, medium, or long. Don't both in that case
     if (testNames.size() > 1)
@@ -232,7 +273,7 @@ dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
     drd.debugLevel = debugLevel;
 
     snprintf(drd.debugLogFile, sizeof(drd.debugLogFile), "%s", debugLogFile.c_str());
-    snprintf(drd.statsPath, sizeof(drd.statsPath), "%s", statsPath.c_str());
+    snprintf(drd.statsPrefix, sizeof(drd.statsPrefix), "%s", statsPrefix.c_str());
 
     drd.groupId = (dcgmGpuGrp_t)(long long)groupId;
 
@@ -266,7 +307,57 @@ dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
     return DCGM_ST_OK;
 }
 
-void dcgm_diag_common_set_config_file_contents(const std::string &configFileContents, dcgmRunDiag_v10 &drd)
+void dcgm_diag_common_set_config_file_contents(const std::string &configFileContents, dcgmRunDiag_v12 &drd)
 {
     snprintf(drd.configFileContents, sizeof(drd.configFileContents), "%s", configFileContents.c_str());
+}
+
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v7 const &legacyDrd)
+{
+    return ConvertToLatestRunDiag(legacyDrd);
+}
+
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v8 const &legacyDrd)
+{
+    return ConvertToLatestRunDiag(legacyDrd);
+}
+
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v9 const &legacyDrd)
+{
+    return ConvertToLatestRunDiag(legacyDrd);
+}
+
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v10 const &legacyDrd)
+{
+    static_assert(sizeof(dcgmRunDiag_v12) == sizeof(dcgmRunDiag_v10));
+    static_assert(offsetof(dcgmRunDiag_v12, statsPrefix) == offsetof(dcgmRunDiag_v10, statsPath));
+    auto drd           = std::bit_cast<dcgmRunDiag_v12>(legacyDrd);
+    drd.version        = dcgmRunDiag_version12;
+    drd.statsPrefix[0] = '\0';
+    return drd;
+}
+
+bool dcgm_diag_common_is_valid_log_filename(std::string_view filename)
+{
+    return DcgmNs::IsValidDiagFilename(filename);
+}
+
+std::optional<std::string> dcgm_diag_common_resolve_log_filename(std::string_view configuredHostengineLogFile,
+                                                                 std::string_view filename)
+{
+    if (filename.empty())
+    {
+        filename = NVVS_LOGGING_DEFAULT_NVVS_LOGFILE;
+    }
+    if (!dcgm_diag_common_is_valid_log_filename(filename) || filename == "-" || configuredHostengineLogFile.empty()
+        || configuredHostengineLogFile == "-")
+    {
+        return std::nullopt;
+    }
+    std::filesystem::path const hostLog(configuredHostengineLogFile);
+    if (!hostLog.is_absolute() || !hostLog.has_filename())
+    {
+        return std::nullopt;
+    }
+    return (hostLog.parent_path() / "nvvs" / filename).string();
 }

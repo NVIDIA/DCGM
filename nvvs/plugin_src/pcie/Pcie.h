@@ -23,7 +23,7 @@
 #include <CublasOpsAnyUniquePtr.hpp>
 #include <CudaCommonAnyUniquePtr.hpp>
 #include <CudaOpsAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <dcgm_structs.h>
 
@@ -37,7 +37,7 @@
 class SmPerfDevice : public PluginDevice
 {
 public:
-    CublasOpsAnyPtr cublasOps;
+    CublasOpsAnyRef cublasOps;
     int allocatedCublasHandle;   /* Have we allocated cublasHandle yet? */
     cublasHandle_t cublasHandle; /* Handle to cuBlas */
     /* Device pointers */
@@ -54,10 +54,10 @@ public:
                  unsigned int ndi,
                  const char *pciBusId,
                  Plugin *p,
-                 DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                 DcgmNs::DcgmOpsAnyRef dcgmOps,
                  dcgmHandle_t handle,
-                 CudaOpsAnyPtr cudaOps,
-                 CublasOpsAnyPtr cublasOps)
+                 CudaOpsAnyRef cudaOps,
+                 CublasOpsAnyRef cublasOps)
         : PluginDevice(testName, ndi, pciBusId, p, dcgmOps, handle, cudaOps)
         , cublasOps(cublasOps)
         , allocatedCublasHandle(0)
@@ -75,26 +75,26 @@ public:
         if (allocatedCublasHandle != 0)
         {
             log_debug("cublasDestroy_v2 cudaDeviceIdx {}, handle {}", cudaDeviceIdx, (void *)cublasHandle);
-            cublasOps->cublasDestroy_v2(cublasHandle);
+            cublasOps.cublasDestroy_v2(cublasHandle);
             cublasHandle          = 0;
             allocatedCublasHandle = 0;
         }
 
         if (hostA)
         {
-            cudaOps->cudaFreeHost(hostA);
+            cudaOps.cudaFreeHost(hostA);
             hostA = 0;
         }
 
         if (hostB)
         {
-            cudaOps->cudaFreeHost(hostB);
+            cudaOps.cudaFreeHost(hostB);
             hostB = 0;
         }
 
         if (hostC)
         {
-            cudaOps->cudaFreeHost(hostC);
+            cudaOps.cudaFreeHost(hostC);
             hostC = 0;
         }
     }
@@ -121,7 +121,7 @@ public:
              CudaOpsAnyUniquePtr cudaOps,
              CublasOpsAnyUniquePtr cublasOps,
              CudaCommonAnyUniquePtr cudaCommon,
-             NvvsCommon *nvvsCommon);
+             NvvsCommon &nvvsCommon);
     virtual ~BusGrind();
 
     /* Cached parameters */
@@ -157,6 +157,7 @@ public:
     CublasOpsAnyUniquePtr m_cublasOps;                //!< cuBLAS API interface.
     CudaCommonAnyUniquePtr m_cudaCommon;
     DcgmRecorder m_dcgmRecorder;
+    NvvsCommon &m_nvvsCommon; //!< NVVS runtime configuration.
 
     double m_testDuration; /* Test duration in seconds */
 
@@ -197,6 +198,27 @@ public:
     bool Init(dcgmDiagPluginEntityList_v1 const *entityInfo);
 
     std::string GetPcieTestName() const;
+
+    /**
+     * Check whether a GPU exceeds its maximum operating temperature.
+     *
+     * @param[in] gpuId GPU to check.
+     * @param[out] temperatureError Temperature error when the limit is exceeded.
+     * @return True when the GPU exceeds the limit.
+     */
+    bool IsGpuTemperatureAboveMaxOperatingTemperature(unsigned int gpuId, DcgmError &temperatureError)
+    {
+        return m_dcgmRecorderPtr->IsGpuTemperatureAboveMaxOperatingTemperature(gpuId, temperatureError);
+    }
+
+    /**
+     * Poll all GPU temperatures, recording violations and requesting a global stop when a GPU overheats.
+     *
+     * @return True when a stop has been requested.
+     * @note A concurrent caller observes cancellation without waiting for the active poll.
+     *       Call after initializing GPUs and the recorder.
+     */
+    bool CheckGpuTemperatures();
 
     void SetDcgmRecorder(std::unique_ptr<DcgmRecorderBase> dcgmRecorder)
     {
@@ -294,6 +316,8 @@ private:
     dcgmHandle_t m_handle;
 
     std::unique_ptr<DcgmRecorderBase, std::function<void(DcgmRecorderBase *)>> m_dcgmRecorderPtr;
+    std::mutex m_temperatureMutex;
+    bool m_temperaturePollActive = false; //!< Protected by m_temperatureMutex.
 
     TestParameters m_defaultTestParameters;
 

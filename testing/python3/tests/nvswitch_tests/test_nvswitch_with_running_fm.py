@@ -48,7 +48,8 @@ def test_nvswitch_traffic_p2p(handle, switchIds):
             1):
         nvSwitchBandwidth1FieldIds.append(i)
 
-    dcgmHandle = pydcgm.DcgmHandle(ipAddress="127.0.0.1")
+    dcgmHandle = pydcgm.DcgmHandle(
+        ipAddress=test_utils.hostengine_address("127.0.0.1"))
 
     groupName = "test_nvswitches"
     allNvSwitchesGroup = pydcgm.DcgmGroup(

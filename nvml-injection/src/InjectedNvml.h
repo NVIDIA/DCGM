@@ -285,6 +285,8 @@ private:
     unsigned long long m_registeredEventTypes = 0;
 
     std::unique_ptr<FileSystemOperator> m_fileSystemOp;
+    // Event queues and contexts are protected by m_eventMutex.
+    std::deque<nvmlEventData_t> m_pendingV2Events;
     std::deque<EventDataV3> m_pendingV3Events;
     std::unordered_map<nvmlEventSet_t, std::vector<EventContext>> m_eventContexts;
 

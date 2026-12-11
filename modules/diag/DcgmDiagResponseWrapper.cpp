@@ -82,7 +82,7 @@ template <typename DiagResponseType>
              || std::is_same_v<DiagResponseType, dcgmDiagResponse_v11>
 dcgmReturn_t MergeEudResponse(DiagResponseType &dest, DiagResponseType const &src)
 {
-    std::vector<std::string> eudTestNames = { EUD_PLUGIN_NAME, CPU_EUD_TEST_NAME };
+    std::vector<std::string> eudTestNames = { EUD_PLUGIN_NAME, CPU_EUD_TEST_NAME, NIC_EUD_PLUGIN_NAME };
     for (auto const &testName : eudTestNames)
     {
         auto srcEudIdxOpt = FindTestIdxByName(src, testName);
@@ -604,33 +604,45 @@ template void AddMessage<dcgmDiagResponse_v12>(dcgmDiagResponse_v12 &response,
  */
 void DcgmDiagResponseWrapper::RecordSystemError(std::string const &sysError) const
 {
+    auto record = [&](auto &response) {
+        auto const firstError = response.numErrors;
+        AddMessage(response, std::nullopt, sysError, std::nullopt, MsgType::Error);
+        if (response.numErrors > firstError && !m_firstCurrentError.has_value())
+        {
+            m_firstCurrentError = firstError;
+        }
+    };
     if (m_version == dcgmDiagResponse_version12)
     {
-        AddMessage<dcgmDiagResponse_v12>(*(m_response.v12ptr), std::nullopt, sysError, std::nullopt, MsgType::Error);
+        record(*m_response.v12ptr);
     }
     else if (m_version == dcgmDiagResponse_version11)
     {
-        AddMessage<dcgmDiagResponse_v11>(*(m_response.v11ptr), std::nullopt, sysError, std::nullopt, MsgType::Error);
+        record(*m_response.v11ptr);
     }
     else if (m_version == dcgmDiagResponse_version10)
     {
         SafeCopyTo(m_response.v10ptr->systemError.msg, sysError.c_str());
         m_response.v10ptr->systemError.code = DCGM_FR_INTERNAL;
+        m_firstCurrentError                 = 0;
     }
     else if (m_version == dcgmDiagResponse_version9)
     {
         SafeCopyTo(m_response.v9ptr->systemError.msg, sysError.c_str());
         m_response.v9ptr->systemError.code = DCGM_FR_INTERNAL;
+        m_firstCurrentError                = 0;
     }
     else if (m_version == dcgmDiagResponse_version8)
     {
         SafeCopyTo(m_response.v8ptr->systemError.msg, sysError.c_str());
         m_response.v8ptr->systemError.code = DCGM_FR_INTERNAL;
+        m_firstCurrentError                = 0;
     }
     else if (m_version == dcgmDiagResponse_version7)
     {
         SafeCopyTo(m_response.v7ptr->systemError.msg, sysError.c_str());
         m_response.v7ptr->systemError.code = DCGM_FR_INTERNAL;
+        m_firstCurrentError                = 0;
     }
     else
     {
@@ -638,8 +650,74 @@ void DcgmDiagResponseWrapper::RecordSystemError(std::string const &sysError) con
     }
 }
 
+bool DcgmDiagResponseWrapper::ReplaceSystemError(std::string const &original, std::string const &replacement) const
+{
+    if (!StateIsValid() || !m_firstCurrentError.has_value() || replacement.size() >= DCGM_ERR_MSG_LENGTH)
+    {
+        return false;
+    }
+
+    auto matches = [&](auto const &msg) {
+        char const *end = static_cast<char const *>(std::memchr(msg, '\0', sizeof(msg)));
+        return end != nullptr && std::string_view(msg, end - msg) == original;
+    };
+    auto replaceInErrors = [&](auto &response) {
+        if (response.numErrors > std::size(response.errors) || *m_firstCurrentError > response.numErrors)
+        {
+            return false;
+        }
+        dcgmDiagError_v1 *matchingError = nullptr;
+        for (auto &error : std::span(response.errors, response.numErrors).subspan(*m_firstCurrentError))
+        {
+            if (error.testId != DCGM_DIAG_RESPONSE_SYSTEM_ERROR || !matches(error.msg))
+            {
+                continue;
+            }
+            if (matchingError != nullptr)
+            {
+                return false;
+            }
+            matchingError = &error;
+        }
+        if (matchingError == nullptr)
+        {
+            return false;
+        }
+        SafeCopyTo(matchingError->msg, replacement.c_str());
+        return true;
+    };
+
+    auto replaceLegacy = [&](auto &response) {
+        if (!matches(response.systemError.msg))
+        {
+            return false;
+        }
+        SafeCopyTo(response.systemError.msg, replacement.c_str());
+        return true;
+    };
+
+    switch (m_version)
+    {
+        case dcgmDiagResponse_version12:
+            return replaceInErrors(*m_response.v12ptr);
+        case dcgmDiagResponse_version11:
+            return replaceInErrors(*m_response.v11ptr);
+        case dcgmDiagResponse_version10:
+            return replaceLegacy(*m_response.v10ptr);
+        case dcgmDiagResponse_version9:
+            return replaceLegacy(*m_response.v9ptr);
+        case dcgmDiagResponse_version8:
+            return replaceLegacy(*m_response.v8ptr);
+        case dcgmDiagResponse_version7:
+            return replaceLegacy(*m_response.v7ptr);
+        default:
+            return false;
+    }
+}
+
 dcgmReturn_t DcgmDiagResponseWrapper::SetVersion12(dcgmDiagResponse_v12 *response)
 {
+    m_firstCurrentError.reset();
     m_version         = dcgmDiagResponse_version12;
     m_response.v12ptr = response;
 
@@ -648,6 +726,7 @@ dcgmReturn_t DcgmDiagResponseWrapper::SetVersion12(dcgmDiagResponse_v12 *respons
 
 dcgmReturn_t DcgmDiagResponseWrapper::SetVersion11(dcgmDiagResponse_v11 *response)
 {
+    m_firstCurrentError.reset();
     m_version         = dcgmDiagResponse_version11;
     m_response.v11ptr = response;
 
@@ -656,6 +735,7 @@ dcgmReturn_t DcgmDiagResponseWrapper::SetVersion11(dcgmDiagResponse_v11 *respons
 
 dcgmReturn_t DcgmDiagResponseWrapper::SetVersion10(dcgmDiagResponse_v10 *response)
 {
+    m_firstCurrentError.reset();
     m_version         = dcgmDiagResponse_version10;
     m_response.v10ptr = response;
 
@@ -664,6 +744,7 @@ dcgmReturn_t DcgmDiagResponseWrapper::SetVersion10(dcgmDiagResponse_v10 *respons
 
 dcgmReturn_t DcgmDiagResponseWrapper::SetVersion9(dcgmDiagResponse_v9 *response)
 {
+    m_firstCurrentError.reset();
     m_version        = dcgmDiagResponse_version9;
     m_response.v9ptr = response;
 
@@ -672,6 +753,7 @@ dcgmReturn_t DcgmDiagResponseWrapper::SetVersion9(dcgmDiagResponse_v9 *response)
 
 dcgmReturn_t DcgmDiagResponseWrapper::SetVersion8(dcgmDiagResponse_v8 *response)
 {
+    m_firstCurrentError.reset();
     m_version        = dcgmDiagResponse_version8;
     m_response.v8ptr = response;
 
@@ -680,6 +762,7 @@ dcgmReturn_t DcgmDiagResponseWrapper::SetVersion8(dcgmDiagResponse_v8 *response)
 
 dcgmReturn_t DcgmDiagResponseWrapper::SetVersion7(dcgmDiagResponse_v7 *response)
 {
+    m_firstCurrentError.reset();
     m_version        = dcgmDiagResponse_version7;
     m_response.v7ptr = response;
 
@@ -778,6 +861,10 @@ dcgmReturn_t DcgmDiagResponseWrapper::SetResult(std::span<std::byte> data) const
         }
     }
 
+    if (ret == DCGM_ST_OK)
+    {
+        m_firstCurrentError = 0;
+    }
     return ret;
 }
 
@@ -825,18 +912,28 @@ dcgmReturn_t DcgmDiagResponseWrapper::MergeEudResponse(DcgmDiagResponseWrapper &
         return DCGM_ST_VER_MISMATCH;
     }
 
+    auto merge = [&](auto &dest, auto const &src) {
+        auto const firstError = dest.numErrors;
+        auto const ret        = ::MergeEudResponse(dest, src);
+        if (ret == DCGM_ST_OK && dest.numErrors > firstError && !m_firstCurrentError.has_value())
+        {
+            m_firstCurrentError = firstError;
+        }
+        return ret;
+    };
     switch (m_version)
     {
         case dcgmDiagResponse_version12:
-            return ::MergeEudResponse(*m_response.v12ptr, *eudResponse.m_response.v12ptr);
+            return merge(*m_response.v12ptr, *eudResponse.m_response.v12ptr);
         case dcgmDiagResponse_version11:
-            return ::MergeEudResponse(*m_response.v11ptr, *eudResponse.m_response.v11ptr);
+            return merge(*m_response.v11ptr, *eudResponse.m_response.v11ptr);
         case dcgmDiagResponse_version10:
             if (m_response.v10ptr->systemError.msg[0] == '\0')
             {
                 std::memcpy(&m_response.v10ptr->systemError,
                             &eudResponse.m_response.v10ptr->systemError,
                             sizeof(eudResponse.m_response.v10ptr->systemError));
+                m_firstCurrentError = 0;
             }
             ::MergeEudAuxFieldLegacy(*m_response.v10ptr, *eudResponse.m_response.v10ptr);
             return ::MergeEudResponseLegacy(*m_response.v10ptr, *eudResponse.m_response.v10ptr);
@@ -846,6 +943,7 @@ dcgmReturn_t DcgmDiagResponseWrapper::MergeEudResponse(DcgmDiagResponseWrapper &
                 std::memcpy(&m_response.v9ptr->systemError,
                             &eudResponse.m_response.v9ptr->systemError,
                             sizeof(eudResponse.m_response.v9ptr->systemError));
+                m_firstCurrentError = 0;
             }
             return ::MergeEudResponseLegacy(*m_response.v9ptr, *eudResponse.m_response.v9ptr);
         case dcgmDiagResponse_version8:
@@ -854,6 +952,7 @@ dcgmReturn_t DcgmDiagResponseWrapper::MergeEudResponse(DcgmDiagResponseWrapper &
                 std::memcpy(&m_response.v8ptr->systemError,
                             &eudResponse.m_response.v8ptr->systemError,
                             sizeof(eudResponse.m_response.v8ptr->systemError));
+                m_firstCurrentError = 0;
             }
             return ::MergeEudResponseLegacy(*m_response.v8ptr, *eudResponse.m_response.v8ptr);
         case dcgmDiagResponse_version7:
@@ -878,18 +977,23 @@ dcgmReturn_t DcgmDiagResponseWrapper::AdoptEudResponse(DcgmDiagResponseWrapper &
     {
         case dcgmDiagResponse_version12:
             std::memcpy(m_response.v12ptr, eudResponse.m_response.v12ptr, sizeof(*m_response.v12ptr));
+            m_firstCurrentError = 0;
             break;
         case dcgmDiagResponse_version11:
             std::memcpy(m_response.v11ptr, eudResponse.m_response.v11ptr, sizeof(*m_response.v11ptr));
+            m_firstCurrentError = 0;
             break;
         case dcgmDiagResponse_version10:
             std::memcpy(m_response.v10ptr, eudResponse.m_response.v10ptr, sizeof(*m_response.v10ptr));
+            m_firstCurrentError = 0;
             break;
         case dcgmDiagResponse_version9:
             std::memcpy(m_response.v9ptr, eudResponse.m_response.v9ptr, sizeof(*m_response.v9ptr));
+            m_firstCurrentError = 0;
             break;
         case dcgmDiagResponse_version8:
             std::memcpy(m_response.v8ptr, eudResponse.m_response.v8ptr, sizeof(*m_response.v8ptr));
+            m_firstCurrentError = 0;
             break;
         case dcgmDiagResponse_version7:
             // version7 does not have eud
@@ -1009,6 +1113,61 @@ std::string DcgmDiagResponseWrapper::GetSystemErr() const
             return m_response.v7ptr->systemError.msg;
         default:
             return fmt::format("Unknown version [{}].", m_version);
+    }
+}
+
+std::vector<std::string> DcgmDiagResponseWrapper::GetSystemErrors() const
+{
+    if (!StateIsValid() || !m_firstCurrentError.has_value())
+    {
+        return {};
+    }
+
+    auto collect = [&](auto const &response) {
+        std::vector<std::string> errors;
+        if (response.numErrors > std::size(response.errors) || *m_firstCurrentError > response.numErrors)
+        {
+            return errors;
+        }
+        for (auto const &error : std::span(response.errors, response.numErrors).subspan(*m_firstCurrentError))
+        {
+            if (error.testId == DCGM_DIAG_RESPONSE_SYSTEM_ERROR)
+            {
+                char const *end = static_cast<char const *>(std::memchr(error.msg, '\0', sizeof(error.msg)));
+                if (end == nullptr)
+                {
+                    return std::vector<std::string> {};
+                }
+                errors.emplace_back(error.msg, end);
+            }
+        }
+        return errors;
+    };
+    auto collectLegacy = [](auto const &msg) -> std::vector<std::string> {
+        char const *end = static_cast<char const *>(std::memchr(msg, '\0', sizeof(msg)));
+        if (end == nullptr)
+        {
+            return {};
+        }
+        return { std::string(msg, end) };
+    };
+
+    switch (m_version)
+    {
+        case dcgmDiagResponse_version12:
+            return collect(*m_response.v12ptr);
+        case dcgmDiagResponse_version11:
+            return collect(*m_response.v11ptr);
+        case dcgmDiagResponse_version10:
+            return collectLegacy(m_response.v10ptr->systemError.msg);
+        case dcgmDiagResponse_version9:
+            return collectLegacy(m_response.v9ptr->systemError.msg);
+        case dcgmDiagResponse_version8:
+            return collectLegacy(m_response.v8ptr->systemError.msg);
+        case dcgmDiagResponse_version7:
+            return collectLegacy(m_response.v7ptr->systemError.msg);
+        default:
+            return {};
     }
 }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,10 +14,45 @@
  * limitations under the License.
  */
 #include "TestParameters.h"
+
 #include "NvvsCommon.h"
 #include "float.h"
+#include <DcgmStringHelpers.h>
+#include <fmt/format.h>
+
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
-#include <sstream>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+
+namespace
+{
+double ParseDouble(std::string_view value)
+{
+    if (value.starts_with('+'))
+    {
+        value.remove_prefix(1);
+        if (value.starts_with('-'))
+        {
+            throw std::invalid_argument("Invalid numeric test parameter");
+        }
+    }
+
+    double parsedValue      = 0.0;
+    auto const [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsedValue);
+    if (error == std::errc::invalid_argument || end != value.data() + value.size() || !std::isfinite(parsedValue))
+    {
+        throw std::invalid_argument("Invalid numeric test parameter");
+    }
+    if (error == std::errc::result_out_of_range)
+    {
+        throw std::out_of_range("Numeric test parameter is outside the double range");
+    }
+    return parsedValue;
+}
+} // namespace
 
 /*****************************************************************************/
 TestParameterValue::TestParameterValue(std::string const &defaultValue)
@@ -62,15 +97,7 @@ int TestParameterValue::Set(std::string const &value)
         return 0;
     }
 
-    double beforeDoubleValue = m_doubleValue;
-    m_doubleValue            = std::stof(value);
-
-    if (m_doubleValue == 0.0 && value.c_str()[0] != '0')
-    {
-        m_doubleValue = beforeDoubleValue;
-        return TP_ST_CANTCOERCE; /* atof failed. Must be a bad value */
-    }
-
+    m_doubleValue = ParseDouble(value);
     return 0;
 }
 
@@ -84,9 +111,7 @@ int TestParameterValue::Set(double value)
         return 0;
     }
 
-    std::stringstream ss;
-    ss << value;
-    m_stringValue = ss.str();
+    m_stringValue = fmt::format("{:.{}g}", value, std::numeric_limits<double>::max_digits10);
     return 0;
 }
 
@@ -99,7 +124,7 @@ double TestParameterValue::GetDouble(void)
         return m_doubleValue;
     }
 
-    return std::stof(m_stringValue);
+    return ParseDouble(m_stringValue);
 }
 
 /*****************************************************************************/
@@ -111,9 +136,7 @@ std::string TestParameterValue::GetString(void) const
         return m_stringValue;
     }
 
-    std::stringstream ss;
-    ss << m_doubleValue;
-    return ss.str();
+    return fmt::format("{:.{}g}", m_doubleValue, std::numeric_limits<double>::max_digits10);
 }
 
 /*****************************************************************************/
@@ -322,7 +345,14 @@ int TestParameters::SetSubTestDouble(std::string const &subTest, std::string con
         return TP_ST_NOTFOUND;
     }
 
-    m_subTestParameters[subTest][key]->Set((double)value);
+    auto innerIt = outerIt->second.find(key);
+    if (innerIt == outerIt->second.end())
+    {
+        log_warning("Tried to set subtest {}'s unknown parameter {} to {}", subTest.c_str(), key.c_str(), value);
+        return TP_ST_NOTFOUND;
+    }
+
+    innerIt->second->Set((double)value);
     return TP_ST_OK;
 }
 
@@ -545,7 +575,7 @@ int TestParameters::SetStructValue(TestParameterValue *tpv, dcgmDiagPluginTestPa
         case TP_T_DOUBLE:
         {
             param.type = DcgmPluginParamFloat;
-            snprintf(param.parameterValue, sizeof(param.parameterValue), "%f", tpv->GetDouble());
+            SafeCopyTo(param.parameterValue, tpv->GetString().c_str());
             break;
         }
 

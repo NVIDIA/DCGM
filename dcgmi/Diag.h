@@ -27,7 +27,7 @@
 #include "CommandOutputController.h"
 #include "yaml-cpp/yaml.h"
 #include "json/json.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs_internal.h>
 
 #include <DcgmThread.h>
@@ -41,11 +41,11 @@ std::string Sanitize(std::string sanitize);
 class Diag
 {
 public:
-    Diag(unsigned int iterations, const std::string &hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    Diag(unsigned int iterations, const std::string &hostname, DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Diag();
     dcgmReturn_t RunStartDiag(dcgmHandle_t mNvcmHandle);
 
-    void setDcgmRunDiag(dcgmRunDiag_v10 *drd);
+    void setDcgmRunDiag(dcgmRunDiag_v12 *drd);
     void setJsonOutput(bool jsonOutput);
 
     static void DisplayVerboseInfo(CommandOutputController &cmdView,
@@ -109,7 +109,7 @@ protected:
     dcgmReturn_t RunDiagOnce(dcgmHandle_t handle);
 
     /*****************************************************************************/
-    dcgmReturn_t ExecuteDiagOnServer(dcgmHandle_t handle, dcgmDiagResponse_v12 &response);
+    virtual dcgmReturn_t ExecuteDiagOnServer(dcgmHandle_t handle, dcgmDiagResponse_v12 &response);
     std::string HelperBuildFailureMessage(dcgmDiagResponse_v12 const &response, dcgmReturn_t result) const;
 
     /*
@@ -118,8 +118,8 @@ protected:
      */
     void HelperDisplayFailureMessage(const std::string &errMsg, dcgmReturn_t ret);
 
-    dcgmRunDiag_v10 m_drd;
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
+    dcgmRunDiag_v12 m_drd;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
     bool m_jsonOutput;
     unsigned int m_iterations;
     std::string m_hostname;
@@ -137,7 +137,7 @@ class RemoteDiagExecutor : public DcgmThread
 {
 public:
     /*****************************************************************************/
-    RemoteDiagExecutor(dcgmHandle_t handle, dcgmRunDiag_v10 &drd, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    RemoteDiagExecutor(dcgmHandle_t handle, dcgmRunDiag_v12 &drd, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
     /*****************************************************************************/
     void run(void) override;
@@ -149,9 +149,9 @@ public:
     dcgmDiagResponse_v12 const &GetResponse() const;
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
     dcgmHandle_t m_handle;
-    dcgmRunDiag_v10 m_drd;
+    dcgmRunDiag_v12 m_drd;
     std::unique_ptr<dcgmDiagResponse_v12> m_response;
     dcgmReturn_t m_result;
 };
@@ -167,9 +167,9 @@ public:
               const std::string &parms,
               const std::string &configPath,
               bool jsonOutput,
-              dcgmRunDiag_v10 &drd,
+              dcgmRunDiag_v12 &drd,
               unsigned int iterations,
-              DcgmNs::DcgmOpsAnyPtr dcgmOps);
+              DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -192,7 +192,7 @@ private:
 class AbortDiag : public Command
 {
 public:
-    AbortDiag(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    AbortDiag(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

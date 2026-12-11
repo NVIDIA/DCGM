@@ -128,8 +128,12 @@ auto const &GetModuleCommandMetadata()
             DcgmModuleIdCore, DCGM_CORE_SR_GROUP_ADD_ENTITY),
         MakeCommandMetadata<dcgm_core_msg_group_destroy_t, dcgm_core_msg_group_destroy_version>(
             DcgmModuleIdCore, DCGM_CORE_SR_GROUP_DESTROY),
-        MakeCommandMetadata<dcgm_core_msg_get_entity_group_entities_t, dcgm_core_msg_get_entity_group_entities_version>(
-            DcgmModuleIdCore, DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES),
+        MakeCommandMetadata<dcgm_core_msg_get_entity_group_entities_v2,
+                            dcgm_core_msg_get_entity_group_entities_version2>(DcgmModuleIdCore,
+                                                                              DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES),
+        MakeCommandMetadata<dcgm_core_msg_get_entity_group_entities_v3,
+                            dcgm_core_msg_get_entity_group_entities_version3>(DcgmModuleIdCore,
+                                                                              DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES),
         MakeCommandMetadata<dcgm_core_msg_group_get_all_ids_t, dcgm_core_msg_group_get_all_ids_version>(
             DcgmModuleIdCore, DCGM_CORE_SR_GROUP_GET_ALL_IDS),
         MakeCommandMetadata<dcgm_core_msg_group_get_info_t, dcgm_core_msg_group_get_info_version>(
@@ -225,6 +229,8 @@ auto const &GetModuleCommandMetadata()
             DcgmModuleIdCore, DCGM_CORE_SR_FIELDGROUP_DESTROY),
         MakeCommandMetadata<dcgm_core_msg_fieldgroup_op_t, dcgm_core_msg_fieldgroup_op_version>(
             DcgmModuleIdCore, DCGM_CORE_SR_FIELDGROUP_GET_INFO),
+        MakeCommandMetadata<dcgm_core_msg_pid_get_info_v1, dcgm_core_msg_pid_get_info_version1>(
+            DcgmModuleIdCore, DCGM_CORE_SR_PID_GET_INFO),
         MakeCommandMetadata<dcgm_core_msg_pid_get_info_t, dcgm_core_msg_pid_get_info_version>(
             DcgmModuleIdCore, DCGM_CORE_SR_PID_GET_INFO),
         MakeCommandMetadata<dcgm_core_msg_get_field_summary_t, dcgm_core_msg_get_field_summary_version>(
@@ -248,12 +254,13 @@ auto const &GetModuleCommandMetadata()
         MakeCommandMetadata<dcgm_core_msg_get_gpu_instance_hierarchy_t,
                             dcgm_core_msg_get_gpu_instance_hierarchy_version>(DcgmModuleIdCore,
                                                                               DCGM_CORE_SR_GET_GPU_INSTANCE_HIERARCHY),
+        MakeCommandMetadata<dcgm_core_msg_get_full_gpu_mig_profile_names_v1,
+                            dcgm_core_msg_get_full_gpu_mig_profile_names_version1>(
+            DcgmModuleIdCore, DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES),
         MakeCommandMetadata<dcgm_core_msg_get_metric_groups_t, dcgm_core_msg_get_metric_groups_version>(
             DcgmModuleIdCore, DCGM_CORE_SR_PROF_GET_METRIC_GROUPS),
         MakeCommandMetadata<dcgm_core_msg_nvml_inject_field_value_t, dcgm_core_msg_nvml_inject_field_value_version>(
             DcgmModuleIdCore, DCGM_CORE_SR_NVML_INJECT_FIELD_VALUE),
-        MakeCommandMetadata<dcgm_core_msg_nvml_create_injection_gpu_t, dcgm_core_msg_nvml_create_injection_gpu_version>(
-            DcgmModuleIdCore, DCGM_CORE_SR_NVML_CREATE_FAKE_ENTITY),
         MakeCommandMetadata<dcgm_core_msg_pause_resume_v1, dcgm_core_msg_pause_resume_version1>(
             DcgmModuleIdCore, DCGM_CORE_SR_PAUSE_RESUME),
         MakeCommandMetadata<dcgm_core_msg_get_workload_power_profiles_status_v1,
@@ -330,6 +337,8 @@ auto const &GetModuleCommandMetadata()
             DcgmModuleIdHealth, DCGM_HEALTH_SR_GET_SUPPORTED_SYSTEMS),
         MakeCommandMetadata<dcgm_health_msg_set_systems_v3, dcgm_health_msg_set_systems_version3>(
             DcgmModuleIdHealth, DCGM_HEALTH_SR_SET_SYSTEMS_V3),
+        MakeCommandMetadata<dcgm_health_msg_clear_xid_history_v1, dcgm_health_msg_clear_xid_history_version1>(
+            DcgmModuleIdHealth, DCGM_HEALTH_SR_CLEAR_XID_HISTORY),
         MakeCommandMetadata<dcgm_policy_msg_get_policies_t, dcgm_policy_msg_get_policies_version>(
             DcgmModuleIdPolicy, DCGM_POLICY_SR_GET_POLICIES),
         MakeCommandMetadata<dcgm_policy_msg_set_policy_t, dcgm_policy_msg_set_policy_version>(
@@ -352,8 +361,10 @@ auto const &GetModuleCommandMetadata()
                                                                                         DCGM_POLICY_SR_GET_ONE),
         MakeCommandMetadata<dcgm_policy_msg_get_all_t, dcgm_policy_msg_get_all_version>(DcgmModuleIdPolicy,
                                                                                         DCGM_POLICY_SR_GET_ALL),
-        MakeCommandMetadata<dcgm_policy_msg_import_t, dcgm_policy_msg_import_version>(DcgmModuleIdPolicy,
-                                                                                      DCGM_POLICY_SR_IMPORT),
+        MakeCommandMetadata<dcgm_policy_msg_import_v1, dcgm_policy_msg_import_version1>(DcgmModuleIdPolicy,
+                                                                                        DCGM_POLICY_SR_IMPORT),
+        MakeCommandMetadata<dcgm_policy_msg_import_v2, dcgm_policy_msg_import_version2>(DcgmModuleIdPolicy,
+                                                                                        DCGM_POLICY_SR_IMPORT),
         MakeCommandMetadata<dcgm_policy_msg_get_violations_t, dcgm_policy_msg_get_violations_version>(
             DcgmModuleIdPolicy, DCGM_POLICY_SR_GET_VIOLATIONS),
         MakeCommandMetadata<dcgm_policy_msg_register_callback_t, dcgm_policy_msg_register_callback_version>(
@@ -369,7 +380,18 @@ auto const &GetModuleCommandMetadata()
         MakeCommandMetadata<dcgm_config_msg_set_workload_power_profile_t,
                             dcgm_config_msg_set_workload_power_profile_version>(
             DcgmModuleIdConfig, DCGM_CONFIG_SR_SET_WORKLOAD_POWER_PROFILE),
+        MakeCommandMetadata<dcgm_config_msg_reset_v1, dcgm_config_msg_reset_version>(DcgmModuleIdConfig,
+                                                                                     DCGM_CONFIG_SR_RESET),
         MakeCommandMetadata<dcgm_diag_msg_run_v12, dcgm_diag_msg_run_version13>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v12, dcgm_diag_msg_run_version12>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v11, dcgm_diag_msg_run_version11>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v10, dcgm_diag_msg_run_version10>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v9, dcgm_diag_msg_run_version9>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v8, dcgm_diag_msg_run_version8>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v7, dcgm_diag_msg_run_version7>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v6, dcgm_diag_msg_run_version6>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v5, dcgm_diag_msg_run_version5>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
+        MakeCommandMetadata<dcgm_diag_msg_run_v14, dcgm_diag_msg_run_version14>(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN),
         MakeCommandMetadata<dcgm_diag_msg_stop_t, dcgm_diag_msg_stop_version>(DcgmModuleIdDiag, DCGM_DIAG_SR_STOP),
         MakeCommandMetadata<dcgm_core_msg_diag_send_heartbeat_t, dcgm_core_msg_diag_send_heartbeat_version>(
             DcgmModuleIdDiag, DCGM_DIAG_SR_SEND_HEARTBEAT),

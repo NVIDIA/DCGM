@@ -344,6 +344,8 @@ DCGM_PUBLIC_API const char *errorString(dcgmReturn_t result)
             return "The DCGM Diagnostic was stopped";
         case DCGM_ST_GPUS_DETACHED:
             return "Cannot perform the requested operation because the GPUs are detached";
+        case DCGM_ST_WATCH_FREQUENCY:
+            return "Watching this field at high frequencies causes undefined behavior. See log for additional details.";
         default:
             // Wrong error codes should be handled by the caller
             return 0;

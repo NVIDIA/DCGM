@@ -1,11 +1,15 @@
 autopep8
 breathe
+clang
+diff-cover
 distro
 gcovr
+jsonschema
 meson
 pathspec
+pyyaml
 requests
-Sphinx
+sphinx
 sphinx-copybutton
 sphinx-rtd-theme
 sphinx-tabs

@@ -75,7 +75,7 @@ public:
 struct HealthTestFixture
 {
     HealthTestFixture()
-        : dcgmOps(&mockDcgmOps)
+        : dcgmOps(mockDcgmOps)
     {
         mockDcgmOps.m_healthState.systems
             = static_cast<dcgmHealthSystems_t>(DCGM_HEALTH_WATCH_PCIE | DCGM_HEALTH_WATCH_POWER);
@@ -87,7 +87,7 @@ struct HealthTestFixture
     }
 
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
 };
 
 bool OutputHasSystemState(std::string_view output, std::string_view system, std::string_view state)

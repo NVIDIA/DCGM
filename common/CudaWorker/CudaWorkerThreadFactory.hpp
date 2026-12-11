@@ -17,8 +17,8 @@
 
 #include "CudaWorkerThreadAnyUniquePtr.hpp"
 
-#include <CublasOpsAnyPtr.hpp>
-#include <CudaOpsAnyPtr.hpp>
+#include <CublasOpsAnyRef.hpp>
+#include <CudaOpsAnyRef.hpp>
 
 class CudaWorkerThreadFactory
 {
@@ -29,7 +29,7 @@ public:
      * @param[in] cudaOps Borrowed CUDA API interface that must outlive this factory and its workers.
      * @param[in] cublasOps Borrowed cuBLAS API interface that must outlive this factory and its workers.
      */
-    CudaWorkerThreadFactory(CudaOpsAnyPtr cudaOps, CublasOpsAnyPtr cublasOps);
+    CudaWorkerThreadFactory(CudaOpsAnyRef cudaOps, CublasOpsAnyRef cublasOps);
 
     /**
      * Create a CUDA worker thread.
@@ -40,6 +40,6 @@ public:
     [[nodiscard]] CudaWorkerThreadAnyUniquePtr Create() const;
 
 private:
-    CudaOpsAnyPtr m_cudaOps;
-    CublasOpsAnyPtr m_cublasOps;
+    CudaOpsAnyRef m_cudaOps;
+    CublasOpsAnyRef m_cublasOps;
 };

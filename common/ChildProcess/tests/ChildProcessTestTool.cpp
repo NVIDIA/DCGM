@@ -292,6 +292,25 @@ int FdChannelDelayed(int /* argc */, char *argv[])
     return 0;
 }
 
+/**
+ * Reports whether querying a file descriptor's flags succeeds in this process.
+ *
+ * @param argc Unused argument count.
+ * @param argv Arguments where argv[0]=fd.
+ * @return 0 after printing "open" when F_GETFD succeeds or "closed" when it fails, 1 on invalid input.
+ */
+int FdOpen(int /* argc */, char *argv[])
+{
+    auto fd = detail::ParseNonNegativeFdArg(argv[0], "fd");
+    if (!fd.has_value())
+    {
+        return 1;
+    }
+
+    std::cout << (fcntl(*fd, F_GETFD) == -1 ? "closed" : "open") << std::endl;
+    return 0;
+}
+
 int Sleep(int /* argc */, char *argv[])
 {
     int seconds = atoi(argv[0]);
@@ -315,6 +334,7 @@ int main(int argc, char *argv[])
         { "fd-channel", { 2, FdChannel } },
         { "multi-fd-channel", { 4, MultiFdChannel } },
         { "fd-channel-delayed", { 3, FdChannelDelayed } },
+        { "fd-open", { 1, FdOpen } },
         { "sleep", { 1, Sleep } },
         { "delayedStdout", { 1, DelayedStdout } },
         { "delayedStderr", { 1, DelayedStderr } },

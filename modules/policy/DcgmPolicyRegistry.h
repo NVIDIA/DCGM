@@ -150,7 +150,7 @@ public:
      */
     dcgmReturn_t UpdatePolicyEntities(unsigned short fieldId,
                                       uint64_t policyId,
-                                      std::vector<dcgmGroupEntityPair_t> const &entities);
+                                      std::vector<DcgmPolicyEntity> const &entities);
 
     /**
      * Updates the channel mask for the policy identified by (fieldId, policyId).
@@ -194,6 +194,14 @@ public:
      *         notification is rate limited; DCGM_ST_NOT_CONFIGURED if the policy is disabled
      */
     dcgmReturn_t RecordViolation(dcgm_policy_violation_t const &violation);
+
+    /**
+     * Clear transient notification state for one entity and field policy.
+     *
+     * @param[in] fieldId Field whose rate-limit state should be cleared.
+     * @param[in] entity Entity whose rate-limit state should be cleared.
+     */
+    void ClearEntityRuntimeState(unsigned short fieldId, dcgmGroupEntityPair_t entity);
 
     /**
      * Gets a policy by its policyId.

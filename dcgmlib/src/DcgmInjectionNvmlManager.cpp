@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -74,15 +74,6 @@ dcgmReturn_t DcgmInjectionNvmlManager::RestoreGpu(char const *uuid)
 }
 
 #endif
-
-dcgmReturn_t DcgmInjectionNvmlManager::CreateDevice(unsigned int index)
-{
-#ifdef INJECTION_LIBRARY_AVAILABLE
-    return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlCreateDevice(index));
-#else
-    return DCGM_ST_NOT_SUPPORTED;
-#endif
-}
 
 dcgmReturn_t DcgmInjectionNvmlManager::InjectFieldValue(nvmlDevice_t nvmlDevice,
                                                         const dcgmFieldValue_v1 &dcgmValue,

@@ -52,7 +52,7 @@ TEST_CASE("EnvironmentInfo")
         GIVEN("hostengine returns an allowed environment variable")
         {
             mockDcgmOps.m_hostEngineState.environmentValue = "GPU-0";
-            TestEnvironmentInfo envInfo("localhost", "CUDA_VISIBLE_DEVICES", &mockDcgmOps);
+            TestEnvironmentInfo envInfo("localhost", "CUDA_VISIBLE_DEVICES", mockDcgmOps);
 
             WHEN("the command runs with an existing handle")
             {
@@ -72,7 +72,7 @@ TEST_CASE("EnvironmentInfo")
         GIVEN("the hostengine API call fails")
         {
             mockDcgmOps.m_hostEngineState.environmentReturn = DCGM_ST_CONNECTION_NOT_VALID;
-            TestEnvironmentInfo envInfo("localhost", "CUDA_VISIBLE_DEVICES", &mockDcgmOps);
+            TestEnvironmentInfo envInfo("localhost", "CUDA_VISIBLE_DEVICES", mockDcgmOps);
 
             WHEN("the command runs")
             {
@@ -90,7 +90,7 @@ TEST_CASE("EnvironmentInfo")
         GIVEN("hostengine rejects an unallowed environment variable")
         {
             mockDcgmOps.m_hostEngineState.environmentResult = DCGM_ST_BADPARAM;
-            TestEnvironmentInfo envInfo("localhost", "LD_PRELOAD", &mockDcgmOps);
+            TestEnvironmentInfo envInfo("localhost", "LD_PRELOAD", mockDcgmOps);
 
             WHEN("the command runs")
             {
@@ -110,7 +110,7 @@ TEST_CASE("EnvironmentInfo")
     {
         GIVEN("a message to display")
         {
-            EnvironmentInfo envInfo("localhost", "CUDA_VISIBLE_DEVICES", &mockDcgmOps);
+            EnvironmentInfo envInfo("localhost", "CUDA_VISIBLE_DEVICES", mockDcgmOps);
 
             WHEN("the message is emitted")
             {

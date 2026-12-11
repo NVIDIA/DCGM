@@ -185,8 +185,8 @@ static dcgmReturn_t DefaultTickHandler(size_t index,
 PhysicalGpu::PhysicalGpu(DcgmProfTesterAnyPtr tester,
                          unsigned int gpuId,
                          const Arguments_t::Parameters &parameters,
-                         DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                         CudaOpsAnyPtr cudaOps,
+                         DcgmNs::DcgmOpsAnyRef const &dcgmOps,
+                         CudaOpsAnyRef cudaOps,
                          CudaWorkerThreadFactoryAnyPtr cudaWorkerFactory,
                          DistributedCudaContextRuntimeAnyUniquePtr runtime)
     : m_tester(std::move(tester))
@@ -246,7 +246,7 @@ dcgmReturn_t PhysicalGpu::CheckVirtualizationMode(void)
     dcgmFieldValue_v2 value {};
 
     dcgmReturn_t dcgmReturn
-        = m_dcgmOps->dcgmEntitiesGetLatestValues(m_dcgmHandle, &entity, 1, &fieldId, 1, DCGM_FV_FLAG_LIVE_DATA, &value);
+        = m_dcgmOps.dcgmEntitiesGetLatestValues(m_dcgmHandle, &entity, 1, &fieldId, 1, DCGM_FV_FLAG_LIVE_DATA, &value);
     if (dcgmReturn != DCGM_ST_OK || value.status != DCGM_ST_OK)
     {
         warn_reporter << "Skipping GPU virtualization mode check due to nonzero dcgmReturn " << dcgmReturn
@@ -276,7 +276,7 @@ dcgmReturn_t PhysicalGpu::Init(dcgmHandle_t dcgmHandle)
 
     m_dcgmHandle             = dcgmHandle;
     m_dcgmDeviceAttr.version = dcgmDeviceAttributes_version;
-    dcgmReturn               = m_dcgmOps->dcgmGetDeviceAttributes(m_dcgmHandle, m_gpuId, &m_dcgmDeviceAttr);
+    dcgmReturn               = m_dcgmOps.dcgmGetDeviceAttributes(m_dcgmHandle, m_gpuId, &m_dcgmDeviceAttr);
     if (dcgmReturn != DCGM_ST_OK)
     {
         error_reporter << "dcgmGetDeviceAttributes() returned " << dcgmReturn << "." << error_reporter.new_line;
@@ -476,7 +476,7 @@ DistributedCudaContext *PhysicalGpu::AddSlice(std::map<dcgm_field_entity_group_t
             entity.entityGroupId = DCGM_FE_GPU;
             entity.entityId      = foundCudaContext->Entities()[DCGM_FE_GPU];
 
-            dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmEntitiesGetLatestValues(
+            dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmEntitiesGetLatestValues(
                 m_dcgmHandle, &entity, 1, &fieldId, 1, DCGM_FV_FLAG_LIVE_DATA, &value);
 
             if (dcgmReturn != DCGM_ST_OK)
@@ -910,8 +910,8 @@ dcgmReturn_t PhysicalGpu::RunTests(void)
                 rtSt = RunSubtestSmOccupancy();
             break;
 
-        case DCGM_FI_PROF_PCIE_RX_BYTES:
-        case DCGM_FI_PROF_PCIE_TX_BYTES:
+        case DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
             rtSt = RunSubtestPcieBandwidth();
             break;
 
@@ -929,8 +929,8 @@ dcgmReturn_t PhysicalGpu::RunTests(void)
             rtSt = UseCublas() ? RunSubtestGemmUtil() : RunSubtestDataTypeActive();
             break;
 
-        case DCGM_FI_PROF_NVLINK_RX_BYTES:
-        case DCGM_FI_PROF_NVLINK_TX_BYTES:
+        case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
             rtSt = RunSubtestNvLinkBandwidth();
             break;
 
@@ -1825,7 +1825,7 @@ dcgmReturn_t PhysicalGpu::CreateDcgmGroups(void)
 
     unsigned short fieldId = m_parameters.m_fieldId;
 
-    dcgmReturn = m_dcgmOps->dcgmFieldGroupCreate(m_dcgmHandle, 1, &fieldId, groupName, &m_fieldGroupId);
+    dcgmReturn = m_dcgmOps.dcgmFieldGroupCreate(m_dcgmHandle, 1, &fieldId, groupName, &m_fieldGroupId);
 
     if (dcgmReturn != DCGM_ST_OK)
     {
@@ -1847,7 +1847,7 @@ dcgmReturn_t PhysicalGpu::DestroyDcgmGroups(void)
         return DCGM_ST_OK;
     }
 
-    dcgmReturn = m_dcgmOps->dcgmFieldGroupDestroy(m_dcgmHandle, m_fieldGroupId);
+    dcgmReturn = m_dcgmOps.dcgmFieldGroupDestroy(m_dcgmHandle, m_fieldGroupId);
     if (dcgmReturn != DCGM_ST_OK)
     {
         error_reporter << "dcgmFieldGroupDestroy() returned " << dcgmReturn << "." << error_reporter.new_line;
@@ -2357,7 +2357,7 @@ dcgmReturn_t PhysicalGpu::RunSubtestPcieBandwidth(void)
                 {
                     firstTick = true;
 
-                    if (m_parameters.m_fieldId == DCGM_FI_PROF_PCIE_RX_BYTES)
+                    if (m_parameters.m_fieldId == DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND)
                     {
                         fieldHeading = "PcieRxBytes";
                         subtestTag   = "pcie_rx_bytes";
@@ -2404,7 +2404,7 @@ dcgmReturn_t PhysicalGpu::RunSubtestPcieBandwidth(void)
                 entity.entityGroupId = DCGM_FE_GPU;
                 entity.entityId      = worker.Entities()[DCGM_FE_GPU];
 
-                dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmEntitiesGetLatestValues(
+                dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmEntitiesGetLatestValues(
                     m_dcgmHandle, &entity, 1, &fieldId, 1, DCGM_FV_FLAG_LIVE_DATA, &value2);
 
                 if (dcgmReturn != DCGM_ST_OK)
@@ -2419,7 +2419,7 @@ dcgmReturn_t PhysicalGpu::RunSubtestPcieBandwidth(void)
 
                 fieldId = DCGM_FI_DEV_PCIE_LINK_WIDTH;
 
-                dcgmReturn = m_dcgmOps->dcgmEntitiesGetLatestValues(
+                dcgmReturn = m_dcgmOps.dcgmEntitiesGetLatestValues(
                     m_dcgmHandle, &entity, 1, &fieldId, 1, DCGM_FV_FLAG_LIVE_DATA, &value2);
 
                 if (dcgmReturn != DCGM_ST_OK)
@@ -2532,7 +2532,7 @@ dcgmReturn_t PhysicalGpu::HelperGetCudaVisibleGPUs(std::string &cudaVisibleGPUs,
 
     if (entity.entityGroupId == DCGM_FE_GPU) // A physical GPU
     {
-        dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmGetDeviceTopology(m_dcgmHandle, m_gpuId, &deviceTopo);
+        dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmGetDeviceTopology(m_dcgmHandle, m_gpuId, &deviceTopo);
 
         if ((dcgmReturn != DCGM_ST_OK) && (dcgmReturn != DCGM_ST_NOT_SUPPORTED))
         {
@@ -2570,7 +2570,7 @@ dcgmReturn_t PhysicalGpu::HelperGetCudaVisibleGPUs(std::string &cudaVisibleGPUs,
 
         dcgmFieldValue_v2 value {};
 
-        dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmEntitiesGetLatestValues(
+        dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmEntitiesGetLatestValues(
             m_dcgmHandle, &tmpEntity, 1, &fieldId, 1, DCGM_FV_FLAG_LIVE_DATA, &value);
 
         if (dcgmReturn != DCGM_ST_OK || value.status != DCGM_ST_OK)
@@ -2606,7 +2606,7 @@ dcgmReturn_t PhysicalGpu::HelperGetBestNvLinkPeer(std::string &peerPciBusId, uns
     memset(&deviceTopo, 0, sizeof(deviceTopo));
     deviceTopo.version = dcgmDeviceTopology_version2;
 
-    dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmGetDeviceTopology(m_dcgmHandle, m_gpuId, &deviceTopo);
+    dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmGetDeviceTopology(m_dcgmHandle, m_gpuId, &deviceTopo);
     if (dcgmReturn != DCGM_ST_OK)
     {
         DCGM_LOG_WARNING << "dcgmGetDeviceTopology failed with " << dcgmReturn << " for gpuId " << m_gpuId << "."
@@ -2643,7 +2643,7 @@ dcgmReturn_t PhysicalGpu::HelperGetBestNvLinkPeer(std::string &peerPciBusId, uns
     dcgmDeviceAttributes_t peerDeviceAttr;
     memset(&peerDeviceAttr, 0, sizeof(peerDeviceAttr));
     peerDeviceAttr.version = dcgmDeviceAttributes_version;
-    dcgmReturn             = m_dcgmOps->dcgmGetDeviceAttributes(m_dcgmHandle, bestGpuId, &peerDeviceAttr);
+    dcgmReturn             = m_dcgmOps.dcgmGetDeviceAttributes(m_dcgmHandle, bestGpuId, &peerDeviceAttr);
     if (dcgmReturn != DCGM_ST_OK)
     {
         error_reporter << "dcgmGetDeviceAttributes failed with " << dcgmReturn << " for gpuId " << bestGpuId << "."
@@ -2695,7 +2695,7 @@ dcgmReturn_t PhysicalGpu::RunSubtestNvLinkBandwidth(void)
 
         worker.GetParts(part, parts);
 
-        if (m_parameters.m_fieldId == DCGM_FI_PROF_NVLINK_RX_BYTES)
+        if (m_parameters.m_fieldId == DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND)
         {
             fieldHeading = "NvLinkRxBytes";
             subtestTag   = "nvlink_rx_bytes";

@@ -1,0 +1,282 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Default error thresholds for DCGM.
+
+version: "@CMAKE_PROJECT_VERSION@"
+spec: dcgm-error-thresholds-v1
+
+# Each threshold entry under common_thresholds has this layout:
+#   <name>           - unique threshold name, e.g. volatile_dbe
+#     <comparison>   - how the fields are compared against `value`, one of:
+#                      GT, GTE, EQ, NOT_EQ      compare a single field
+#                      SUM_GTE                  compares the sum of the fields
+#                      ANY_GT, ANY_GTE          compare each field on its own
+#       value        - numeric threshold (customer-tunable)
+#       field_id     - the DCGM_FI_* field, for single-field comparisons
+#       field_ids    - two or more DCGM_FI_* fields, for the other comparisons
+#     metadata       - read-only fields managed by DCGM; do not edit:
+#       system       - short form of dcgmErrorCategory_t (e.g. "memory" maps to
+#                      DCGM_FR_EC_HARDWARE_MEMORY)
+#       severity     - short form of dcgmErrorSeverity_t (e.g. "isolate" maps to
+#                      DCGM_ERROR_ISOLATE)
+#
+# Only `value` is meant to be changed.
+
+common_thresholds:
+
+  # DCGM reports an error when a GPU's volatile double-bit ECC error count exceeds
+  # this value. Checked by the health check and the diag Software test.
+  volatile_dbe:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_ECC_DBE_VOL_TOTAL
+    metadata:
+      system: memory
+      severity: isolate
+
+  # DCGM reports an error when a GPU has more pending page retirements than this
+  # value. Checked by the health check and the diag Software test.
+  pending_page_retirements:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_PAGE_RETIRED_PENDING
+    metadata:
+      system: memory
+      severity: reset
+
+  # DCGM reports an error when a GPU's DBE and SBE retired pages together reach this
+  # value. Checked by the health check and the diag Software test.
+  max_retired_pages:
+    SUM_GTE:
+      value: 63
+      field_ids: [DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL, DCGM_FI_DEV_PAGE_RETIRED_SBE_TOTAL]
+    metadata:
+      system: memory
+      severity: isolate
+
+  # A soft limit. DCGM reports an error when a GPU's DBE retired pages are more than
+  # this value and it is accumulating more than max_dbe_retired_pages_per_week after
+  # this limit has been met. Checked by the health check.
+  max_dbe_retired_pages_soft_limit:
+    GT:
+      value: 15
+      field_id: DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL
+    metadata:
+      system: memory
+      severity: isolate
+
+  # DCGM reports an error when a GPU is accumulating more DBE retired pages than this
+  # within a rolling one-week window, after max_dbe_retired_pages_soft_limit has been
+  # met. Checked by the health check.
+  max_dbe_retired_pages_per_week:
+    GT:
+      value: 1
+      field_id: DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL
+    metadata:
+      system: memory
+      severity: isolate
+
+  # DCGM reports an error when a GPU's row remap failure flag exceeds this value.
+  # Checked by the health check and the diag Software test.
+  row_remap_failure:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_ROW_REMAP_FAILED
+    metadata:
+      system: memory
+      severity: reset
+
+  # DCGM reports an error when a GPU's uncorrectable row remap count reaches this
+  # value. Checked by the health check and the diag Software test.
+  max_row_remap_uncorrectable:
+    GTE:
+      value: 512
+      field_id: DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL
+    metadata:
+      system: memory
+      severity: triage
+
+  # DCGM reports an error when a GPU's unrepairable memory flag differs from this
+  # value. Checked by the health check.
+  faulty_memory:
+    NOT_EQ:
+      value: 0
+      field_id: DCGM_FI_DEV_MEMORY_UNREPAIRABLE
+    metadata:
+      system: memory
+      severity: isolate
+
+  # DCGM reports an error when a GPU's InfoROM validity equals this value.
+  # Checked by the health check.
+  inforom_valid:
+    EQ:
+      value: 0
+      field_id: DCGM_FI_DEV_INFOROM_VALID
+    metadata:
+      system: other
+      severity: triage
+
+  # DCGM reports an error when a GPU's thermal violation time over the health watch
+  # window exceeds this value. Checked by the health check.
+  thermal_violation:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_THERMAL_VIOLATION
+    metadata:
+      system: thermal
+      severity: monitor
+
+  # DCGM reports an error when a GPU's power violation time over the health watch
+  # window exceeds this value. Checked by the health check.
+  power_violation:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_POWER_VIOLATION
+    metadata:
+      system: power
+      severity: monitor
+
+  # DCGM reports an error when any one of a GPU's NVLink4 and earlier error counters
+  # accumulates this many errors over the health watch window. Replay and recovery
+  # errors fail the health check; CRC errors warn unless they also reach
+  # max_nvlink_crc_error_rate. Checked by the health check.
+  max_nvlink4_error:
+    ANY_GTE:
+      value: 1
+      field_ids: [DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL]
+    metadata:
+      system: nvlink
+      severity: isolate
+
+  # DCGM reports an error when a GPU's NVLink CRC errors reach this rate in errors
+  # per second. Checked by the health check.
+  max_nvlink_crc_error_rate:
+    ANY_GTE:
+      value: 100.0
+      field_ids: [DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL]
+    metadata:
+      system: nvlink
+      severity: isolate
+
+  # DCGM reports an error when any one of a GPU's NVLink5 and later error counters
+  # accumulates this many errors over the health watch window. Checked by the health
+  # check.
+  max_nvlink5_error:
+    ANY_GTE:
+      value: 1
+      field_ids: [DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_RX_PACKET_MALFORMED_TOTAL, DCGM_FI_DEV_NVLINK_RX_PACKET_DROPPED_TOTAL, DCGM_FI_DEV_NVLINK_RX_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_RX_REMOTE_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_RX_GENERAL_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_INTEGRITY_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_RECOVERY_EVENT_TOTAL, DCGM_FI_DEV_NVLINK_EFFECTIVE_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_ECC_ERROR_TOTAL]
+    metadata:
+      system: nvlink
+      severity: isolate
+
+  # DCGM reports an error when an NVSwitch fatal SXid exceeds this value.
+  # Checked by the health check.
+  nvswitch_fatal_error:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_SXID_FATAL_ERROR
+    metadata:
+      system: nvswitch
+      severity: isolate
+
+  # DCGM reports an error when an NVSwitch non-fatal SXid exceeds this value.
+  # Checked by the health check.
+  nvswitch_non_fatal_error:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_SXID_NON_FATAL_ERROR
+    metadata:
+      system: nvswitch
+      severity: monitor
+
+  # DCGM reports an error when a GPU's NVLink failed link recovery counter
+  # exceeds this value. Checked by the health check on Blackwell and newer GPUs.
+  nvlink_blackwell_error:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL
+    metadata:
+      system: nvlink
+      severity: isolate
+
+  # DCGM reports an error when any one of a GPU's NVLink datalink layer error
+  # counters exceeds this value. Checked by the health check on GPUs older than
+  # Blackwell.
+  nvlink_pre_blackwell_error:
+    ANY_GT:
+      value: 0
+      field_ids: [DCGM_FI_DEV_NVLINK_CRC_ERROR_TOTAL, DCGM_FI_DEV_NVLINK_RECOVERY_TOTAL, DCGM_FI_DEV_NVLINK_REPLAY_TOTAL]
+    metadata:
+      system: nvlink
+      severity: isolate
+
+  # DCGM reports an error when a GPU's SRAM threshold count differs from this
+  # value. Checked by the diag Software test.
+  sram_threshold_exceeded:
+    NOT_EQ:
+      value: 0
+      field_id: DCGM_FI_DEV_SRAM_EXCEEDED
+    metadata:
+      system: memory
+      severity: isolate
+
+  # DCGM reports an error when a GPU has more pending row remaps than this value.
+  # Checked by the diag Software test.
+  pending_row_remap:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_ROW_REMAP_PENDING
+    metadata:
+      system: memory
+      severity: reset
+
+  # DCGM reports an error when a GPU has more uncorrectable row remaps than this
+  # value, after a pending row remap was detected. Checked by the diag Software test.
+  uncorrectable_row_remap:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL
+    metadata:
+      system: memory
+      severity: reset
+
+  # DCGM skips the diag Memory test when a GPU's ECC mode equals this value.
+  ecc_mode:
+    EQ:
+      value: 0
+      field_id: DCGM_FI_DEV_ECC_MODE
+    metadata:
+      system: memory
+      severity: config
+
+  # DCGM reports an error when a GPU has more NVLink recovery errors than this value.
+  # Checked by the diag PCIe test.
+  nvlink_recovery_error:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL
+    metadata:
+      system: nvlink
+      severity: isolate
+
+  # DCGM reports an error when a GPU has more NVLink receive symbol errors than this
+  # value. Checked by the diag PCIe test.
+  nvlink_rx_symbol_error:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL
+    metadata:
+      system: nvlink
+      severity: isolate

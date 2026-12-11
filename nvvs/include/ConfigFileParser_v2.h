@@ -17,6 +17,7 @@
 #include "GpuSet.h"
 #include "NvvsCommon.h"
 #include "TestParameters.h"
+#include <DcgmOpsAnyRef.hpp>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -126,7 +127,7 @@ public:
      * It is assumed that a higher layer is responsible for the memory
      * management of the FrameworkConfig object
      */
-    ConfigFileParser_v2(NvvsCommon *nvvsCommon, const std::string &configFile, const FrameworkConfig &fwcfg);
+    ConfigFileParser_v2(NvvsCommon &nvvsCommon, const std::string &configFile, const FrameworkConfig &fwcfg);
 
     /***************************************************************/
     /* Open the stringstream for the config file and initialize
@@ -151,6 +152,17 @@ public:
 
     void PrepareEntitySets(dcgmHandle_t dcgmHandle);
 
+    /**
+     * Build the GPU, CPU and ConnectX entity sets from the command-line and framework selectors.
+     *
+     * CPU entities are resolved through the hostengine rather than by inspecting the local system.
+     *
+     * @param[in] dcgmHandle    A handle to a live connection to the hostengine
+     * @param[in] dcgmOps       DCGM API adapter used to query hostengine state
+     * @note Throws std::runtime_error when the selectors cannot be parsed or do not match the system.
+     */
+    void PrepareEntitySets(dcgmHandle_t dcgmHandle, DcgmNs::DcgmOpsAnyRef dcgmOps);
+
     void legacyGlobalStructHelper();
     std::vector<std::unique_ptr<EntitySet>> &GetEntitySets()
     {
@@ -159,9 +171,12 @@ public:
 
 private:
     //! NVVS common state
-    NvvsCommon *m_nvvsCommon;
+    NvvsCommon &m_nvvsCommon;
     std::unique_ptr<EntitySet> PrepareGpuSet(std::vector<dcgmGroupEntityPair_t> const &entityGroups);
-    std::unique_ptr<EntitySet> PrepareCpuSet(std::vector<dcgmGroupEntityPair_t> const &entityGroups);
+    std::unique_ptr<EntitySet> PrepareCpuSet(std::vector<dcgmGroupEntityPair_t> const &entityGroups,
+                                             dcgmHandle_t dcgmHandle,
+                                             DcgmNs::DcgmOpsAnyRef dcgmOps);
+    std::unique_ptr<EntitySet> PrepareConnectXSet(std::vector<dcgmGroupEntityPair_t> const &entityGroups);
     /* Returns reference to m_skus[id]. Adds the GPU if it does not exist */
     YAML::Node &GetOrAddSku(const std::string &id);
     void ParseYaml();

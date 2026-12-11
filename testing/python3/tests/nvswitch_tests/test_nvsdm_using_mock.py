@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import re
+
 import pydcgm
 import dcgm_agent
 import dcgm_structs
@@ -64,6 +66,69 @@ def test_nvsdm_list_ib_cx(handle):
     ibCxIds = dcgm_agent.dcgmGetEntityGroupEntities(
         handle, dcgm_fields.DCGM_FE_CONNECTX, flags)
     assert len(ibCxIds) > 0
+
+
+# NO HARDWARE
+
+@test_utils.run_with_nvsdm_mock_config("one_cx.yaml")
+@test_utils.run_with_standalone_host_engine()
+def test_nvsdm_dcgmi_discovery_lists_cx(handle):
+    ibCxIds = dcgm_agent.dcgmGetEntityGroupEntities(
+        handle, dcgm_fields.DCGM_FE_CONNECTX, 0)
+    assert len(ibCxIds) == 1
+
+    nvsdmDeviceTypeCa = 1
+    nvsdmCxDevId = 0
+    nvsdmCxVendorId = 0xbaca
+    expectedName = "IB-CX-0"
+    expectedGuid = f"0x{((nvsdmCxVendorId << 32) | (nvsdmCxDevId << 16) | nvsdmDeviceTypeCa):016x}"
+
+    _, stdoutLines, _ = test_utils.run_dcgmi_command(
+        ["discovery", "--list"], validate=True)
+    output = "\n".join(stdoutLines)
+
+    assert "1 ConnectX found." in output
+    assert "Device Information" in output
+    expectedNameRow = (
+        rf"\|\s*{ibCxIds[0]}\s*\|\s*Name:\s*{re.escape(expectedName)}\s*\|")
+    expectedGuidRow = rf"\|\s*\|\s*GUID:\s*{re.escape(expectedGuid)}\s*\|"
+    assert re.search(expectedNameRow, output), (
+        f"Cannot find ConnectX entity {ibCxIds[0]} with name {expectedName} "
+        f"in dcgmi discovery output:\n{output}")
+    assert re.search(expectedGuidRow, output), (
+        f"Cannot find ConnectX entity {ibCxIds[0]} with GUID {expectedGuid} "
+        f"in dcgmi discovery output:\n{output}")
+
+
+# NO HARDWARE
+
+@test_utils.run_with_nvsdm_mock_config("one_switch.yaml")
+@test_utils.run_with_standalone_host_engine()
+def test_nvsdm_dcgmi_discovery_lists_switch(handle):
+    switchIds = dcgm_agent.dcgmGetEntityGroupEntities(
+        handle, dcgm_fields.DCGM_FE_SWITCH, 0)
+    assert len(switchIds) == 1
+
+    nvsdmDeviceTypeSwitch = 2
+    nvsdmSwitchVendorId = 0xbaca
+    expectedName = f"SW-{switchIds[0]}"
+    expectedUuid = f"0x{((nvsdmSwitchVendorId << 32) | (switchIds[0] << 16) | nvsdmDeviceTypeSwitch):016x}"
+
+    _, stdoutLines, _ = test_utils.run_dcgmi_command(
+        ["discovery", "--list"], validate=True)
+    output = "\n".join(stdoutLines)
+
+    assert "1 NvSwitch found." in output
+    assert "Device Information" in output
+    expectedNameRow = (
+        rf"\|\s*{switchIds[0]}\s*\|\s*Name:\s*{re.escape(expectedName)}\s*\|")
+    expectedUuidRow = rf"\|\s*\|\s*UUID:\s*{re.escape(expectedUuid)}\s*\|"
+    assert re.search(expectedNameRow, output), (
+        f"Cannot find NvSwitch entity {switchIds[0]} with name {expectedName} "
+        f"in dcgmi discovery output:\n{output}")
+    assert re.search(expectedUuidRow, output), (
+        f"Cannot find NvSwitch entity {switchIds[0]} with UUID {expectedUuid} "
+        f"in dcgmi discovery output:\n{output}")
 
 
 # NO HARDWARE
@@ -184,9 +249,11 @@ def test_nvsdm_platform_telemetry(handle):
     _dcgmGroup = dcgmSystem.GetGroupWithEntities('switchGroup', switchEntities)
 
     fieldIds = [dcgm_fields.DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT,
+                dcgm_fields.DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS,
                 dcgm_fields.DCGM_FI_DEV_NVSWITCH_POWER_VDD_WATTS,
                 dcgm_fields.DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS,
                 dcgm_fields.DCGM_FI_DEV_NVSWITCH_UUID,
+                dcgm_fields.DCGM_FI_DEV_NVSWITCH_NAME,
                 ]
 
     updateFrequencyUsec = 200000  # 200ms
@@ -238,6 +305,12 @@ def test_nvsdm_platform_telemetry(handle):
             errmsg = "NvSwitch: Expected GUID=%s, received GUID=%s" % (
                 expectedGUID, receivedGUID)
             assert expectedGUID == receivedGUID, errmsg
+
+            receivedName = switchLatest[switchId][dcgm_fields.DCGM_FI_DEV_NVSWITCH_NAME]
+            expectedName = "SW-%d" % switchId
+            errmsg = "NvSwitch: Expected name=%s, received name=%s" % (
+                expectedName, receivedName)
+            assert expectedName == receivedName, errmsg
 
 
 # NO HARDWARE
@@ -312,9 +385,12 @@ def test_nvsdm_composite_field_telemetry(handle):
 
     fieldIds = [dcgm_fields.DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX,
                 dcgm_fields.DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX,
+                dcgm_fields.DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL,
+                dcgm_fields.DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL,
                 # This isn't composite nvsdm field. Adding here to test mixed
                 # fields.
                 dcgm_fields.DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT,
+                dcgm_fields.DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS,
                 ]
 
     updateFrequencyUsec = 200000  # 200ms
@@ -358,6 +434,10 @@ def test_nvsdm_composite_field_telemetry(handle):
                             extraFieldIds)
 
                 assert len(switchLatest[switchId]) == len(fieldIds), errmsg
+
+            for fieldId in fieldIds:
+                assert fieldId in switchLatest[switchId], \
+                    "Switch %d is missing field %d" % (switchId, fieldId)
 
 
 # NO HARDWARE
@@ -437,6 +517,8 @@ def test_nvsdm_connectx_error_injection(handle):
         f"{list(incidentsSeen.keys())}")
 
 
+# NO HARDWARE
+
 @test_utils.run_with_nvsdm_mock_config("one_switch.yaml")
 @test_utils.run_with_standalone_host_engine()
 def test_nvsdm_switch_topology_fields(handle):
@@ -447,6 +529,8 @@ def test_nvsdm_switch_topology_fields(handle):
     """
     nvsdm_helpers.helper_nvsdm_switch_topology_fields(handle)
 
+
+# NO HARDWARE
 
 @test_utils.run_with_nvsdm_mock_config("one_switch_and_one_cx.yaml")
 @test_utils.run_with_standalone_host_engine()

@@ -104,7 +104,9 @@ std::expected<std::filesystem::path, std::system_error> GetExecutablePath()
     return std::unexpected(std::system_error(errno, std::system_category(), "readlink"));
 }
 
-std::expected<std::string, std::system_error> GetTestBinaryPath(std::string_view binaryName, int cudaVersion)
+std::expected<std::string, std::system_error> GetTestBinaryPath(std::string_view binaryName,
+                                                                int cudaVersion,
+                                                                std::string_view cudaPathPrefix)
 {
     auto exePathOpt = GetExecutablePath();
     if (!exePathOpt)
@@ -115,11 +117,26 @@ std::expected<std::string, std::system_error> GetTestBinaryPath(std::string_view
     auto execPath = exePathOpt->parent_path();
 
     const bool productionInstallation = execPath.filename() == DCGM_INSTALL_BINDIR;
-    const auto &pluginsPath = productionInstallation
-                                  ? std::filesystem::path(DCGM_INSTALL_LIBEXECDIR "/" DCGM_PACKAGE_NAME "/plugins")
-                                  : std::filesystem::path(DCGM_TEST_PLUGINS_DIR);
 
-    execPath.replace_filename(pluginsPath);
+    std::filesystem::path basePath;
+    if (productionInstallation)
+    {
+        basePath = std::filesystem::path(DCGM_INSTALL_LIBEXECDIR "/" DCGM_PACKAGE_NAME);
+        if (!cudaPathPrefix.empty())
+        {
+            basePath /= cudaPathPrefix;
+        }
+    }
+    else if (cudaPathPrefix.empty())
+    {
+        basePath = std::filesystem::path(DCGM_TEST_PLUGINS_DIR).parent_path();
+    }
+    else
+    {
+        basePath = std::filesystem::path(DCGM_TEST_PLUGINS_DIR);
+    }
+
+    execPath.replace_filename(basePath);
 
     auto systemCudaVersion            = NVML_CUDA_DRIVER_VERSION_MAJOR(cudaVersion);
     auto const &supportedCudaVersions = MnDiagConstants::CUDA_VERSIONS_SUPPORTED;
@@ -176,10 +193,13 @@ dcgmReturn_t PopulateRunMnDiag(dcgmRunMnDiag_v2 &mndrd,
     return DCGM_ST_OK;
 }
 
-DcgmResult<std::string> InferTestDefaultPath(std::string_view testName, std::string_view binaryName, int cudaVersion)
+DcgmResult<std::string> InferTestDefaultPath(std::string_view testName,
+                                             std::string_view binaryName,
+                                             int cudaVersion,
+                                             std::string_view cudaPathPrefix)
 {
     log_debug("Searching for {} binary", testName);
-    auto candidatePath = GetTestBinaryPath(binaryName, cudaVersion);
+    auto candidatePath = GetTestBinaryPath(binaryName, cudaVersion, cudaPathPrefix);
 
     if (!candidatePath)
     {
@@ -193,7 +213,8 @@ DcgmResult<std::string> InferTestDefaultPath(std::string_view testName, std::str
 DcgmResult<std::string> ResolveTestBinaryPath(std::string_view testName,
                                               std::string_view envVarName,
                                               std::string_view binaryName,
-                                              int cudaVersion)
+                                              int cudaVersion,
+                                              std::string_view cudaPathPrefix)
 {
     std::string const envVarNameStr(envVarName);
     log_debug("Checking for custom {} path in environment variable {}", binaryName, envVarName);
@@ -236,7 +257,7 @@ DcgmResult<std::string> ResolveTestBinaryPath(std::string_view testName,
     }
 
     log_debug("No custom binary path found, falling back to default");
-    auto defaultBinPath = InferTestDefaultPath(testName, binaryName, cudaVersion);
+    auto defaultBinPath = InferTestDefaultPath(testName, binaryName, cudaVersion, cudaPathPrefix);
     if (!defaultBinPath)
     {
         log_error("Failed to infer {} default path: {}", testName, defaultBinPath.error());

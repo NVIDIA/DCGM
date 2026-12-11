@@ -15,6 +15,7 @@
  */
 
 #include <MnDiagStateMachine.h>
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <cstdio>
 #include <dcgm_mndiag_structs.hpp>
@@ -115,7 +116,8 @@ SCENARIO("MnDiagStateMachine preserves its configured reservation timeout", "[mn
     {
         WHEN("a normal-run execution timeout is configured")
         {
-            stateMachine.SetProcessExecutionTimeout(std::chrono::seconds(30));
+            stateMachine.SetProcessExecutionTimeout(
+                std::chrono::seconds(30), MnDiagStateMachine::TimeoutValues::DEFAULT_STARTUP_ALLOWANCE_SEC, false);
 
             THEN("the custom reservation timeout is preserved")
             {
@@ -126,17 +128,20 @@ SCENARIO("MnDiagStateMachine preserves its configured reservation timeout", "[mn
         WHEN("pair mode temporarily extends the reservation timeout")
         {
             constexpr auto pairRunTimeout = std::chrono::seconds(120);
-            stateMachine.SetProcessExecutionTimeout(pairRunTimeout, true);
+            auto const startupAllowance
+                = GENERATE(MnDiagStateMachine::TimeoutValues::DEFAULT_STARTUP_ALLOWANCE_SEC, std::chrono::seconds(180));
+            CAPTURE(startupAllowance.count());
+            stateMachine.SetProcessExecutionTimeout(pairRunTimeout, startupAllowance, true);
 
-            THEN("the reservation covers execution and startup latency")
+            THEN("the reservation covers time_to_run plus the given startup allowance")
             {
                 CHECK(MnDiagStateMachineTests::GetReservationTimeout(stateMachine)
-                      == pairRunTimeout + MnDiagStateMachine::TimeoutValues::STARTUP_LATENCY);
+                      == pairRunTimeout + startupAllowance);
             }
 
             AND_WHEN("a normal-run execution timeout is configured afterward")
             {
-                stateMachine.SetProcessExecutionTimeout(std::chrono::seconds(30));
+                stateMachine.SetProcessExecutionTimeout(std::chrono::seconds(30), startupAllowance, false);
 
                 THEN("the custom reservation timeout is restored")
                 {
@@ -145,6 +150,71 @@ SCENARIO("MnDiagStateMachine preserves its configured reservation timeout", "[mn
             }
         }
     }
+}
+
+SCENARIO("MnDiagStateMachine holds a pair-mode reservation for time_to_run plus the startup allowance",
+         "[mndiag][statemachine]")
+{
+    // A reservation that has expired reaches READY after two state machine cycles (RESERVED -> FINISHING -> WAITING)
+    // of 100 ms each, so the release wait leaves several cycles of margin. The hold check stays well above two cycles.
+    constexpr auto pollInterval   = std::chrono::milliseconds(10);
+    constexpr auto releaseTimeout = std::chrono::milliseconds(800);
+    constexpr auto holdCheckWait  = std::chrono::milliseconds(500);
+
+    std::atomic<int> releaseResourcesCalls { 0 };
+    std::atomic<MnDiagStatus> lastStatus { MnDiagStatus::UNKNOWN };
+    MnDiagStateMachine stateMachine([](pid_t) { return false; },
+                                    [](pid_t) { return DCGM_ST_OK; },
+                                    [] { return DCGM_ST_OK; },
+                                    [&] {
+                                        ++releaseResourcesCalls;
+                                        return DCGM_ST_OK;
+                                    },
+                                    [&](MnDiagStatus status) { lastStatus = status; },
+                                    [] { return std::vector<std::pair<pid_t, std::string>> {}; });
+    REQUIRE(stateMachine.Start());
+
+    auto const waitForStatus = [&](MnDiagStatus expected, std::chrono::milliseconds timeout) {
+        auto const deadline = std::chrono::steady_clock::now() + timeout;
+        while (lastStatus != expected && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(pollInterval);
+        }
+        return lastStatus == expected;
+    };
+
+    GIVEN("a zero time_to_run in pair mode")
+    {
+        constexpr auto timeToRun = std::chrono::seconds(0);
+
+        WHEN("the startup allowance is zero and resources are reserved")
+        {
+            stateMachine.SetProcessExecutionTimeout(timeToRun, std::chrono::seconds(0), true);
+            REQUIRE(stateMachine.NotifyToReserve());
+
+            THEN("the reservation is released without waiting for the default allowance")
+            {
+                CHECK(waitForStatus(MnDiagStatus::READY, releaseTimeout));
+                CHECK(releaseResourcesCalls > 0);
+            }
+        }
+
+        WHEN("the startup allowance is the default and resources are reserved")
+        {
+            stateMachine.SetProcessExecutionTimeout(
+                timeToRun, MnDiagStateMachine::TimeoutValues::DEFAULT_STARTUP_ALLOWANCE_SEC, true);
+            REQUIRE(stateMachine.NotifyToReserve());
+
+            THEN("the reservation is still held after a wait that releases a zero-allowance reservation")
+            {
+                CHECK_FALSE(waitForStatus(MnDiagStatus::READY, holdCheckWait));
+                CHECK(lastStatus == MnDiagStatus::RESERVED);
+                CHECK(releaseResourcesCalls == 0);
+            }
+        }
+    }
+
+    stateMachine.Stop();
 }
 
 SCENARIO("MnDiagStateMachine can transition through states correctly", "[mndiag][statemachine]")

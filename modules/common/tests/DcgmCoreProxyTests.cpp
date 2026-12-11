@@ -18,9 +18,12 @@
 #include "DcgmFvBuffer.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <DcgmStringHelpers.h>
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -73,6 +76,18 @@ struct CudaVersionPostState : CorePostState
 {
     int cudaVersion          = 0;
     dcgmReturn_t responseRet = DCGM_ST_OK;
+};
+
+struct ErrorThresholdsPostState : CorePostState
+{
+    std::vector<dcgmCoreErrorThreshold_t> thresholds;
+    unsigned int overstatedCount = 0; //!< When non-zero, the count the response claims.
+};
+
+struct ErrorThresholdsChecksumPostState : CorePostState
+{
+    std::string checksum;
+    bool fillBufferWithoutTerminator = false; //!< When set, the response fills the buffer with no NUL.
 };
 
 template <typename StateT>
@@ -169,6 +184,73 @@ dcgmReturn_t PostCudaVersion(dcgm_module_command_header_t *header, void *poster)
     auto *msg         = reinterpret_cast<dcgmCoreGetCudaVersion_v1 *>(header);
     msg->cudaVersion  = state.cudaVersion;
     msg->response.ret = state.responseRet;
+
+    return state.postReturn;
+}
+
+/**
+ * The transport form of a threshold, as the core would place it in a response.
+ */
+dcgmCoreErrorThreshold_t MakeCoreThreshold(DcgmNs::ErrorThresholds::Threshold const &threshold)
+{
+    dcgmCoreErrorThreshold_t entry {};
+    SafeCopyTo(entry.name, threshold.name.c_str());
+    entry.value        = threshold.value;
+    entry.fieldIdCount = static_cast<unsigned int>(threshold.fieldIds.size());
+    std::copy(threshold.fieldIds.begin(), threshold.fieldIds.end(), entry.fieldIds);
+    entry.comparison = static_cast<unsigned int>(threshold.comparison);
+    entry.system     = threshold.system;
+    entry.severity   = threshold.severity;
+    return entry;
+}
+
+/**
+ * Checks a threshold the proxy returned against the one it was given, field by field.
+ */
+void CheckThresholdsMatch(DcgmNs::ErrorThresholds::Threshold const &actual,
+                          DcgmNs::ErrorThresholds::Threshold const &expected)
+{
+    CAPTURE(expected.name);
+    CHECK(actual.name == expected.name);
+    CHECK(actual.value == expected.value);
+    CHECK(actual.fieldIds == expected.fieldIds);
+    CHECK(actual.comparison == expected.comparison);
+    CHECK(actual.system == expected.system);
+    CHECK(actual.severity == expected.severity);
+}
+
+dcgmReturn_t PostErrorThresholds(dcgm_module_command_header_t *header, void *poster)
+{
+    auto &state = *static_cast<ErrorThresholdsPostState *>(poster);
+    RecordHeader(state, *header);
+
+    auto *msg = reinterpret_cast<dcgmCoreGetErrorThresholds_t *>(header);
+    msg->response.count
+        = state.overstatedCount != 0 ? state.overstatedCount : static_cast<unsigned int>(state.thresholds.size());
+
+    auto const writeCount = std::min(state.thresholds.size(), static_cast<size_t>(DCGM_CORE_MAX_THRESHOLDS));
+    for (size_t i = 0; i < writeCount; ++i)
+    {
+        msg->response.thresholds[i] = state.thresholds[i];
+    }
+
+    return state.postReturn;
+}
+
+dcgmReturn_t PostErrorThresholdsChecksum(dcgm_module_command_header_t *header, void *poster)
+{
+    auto &state = *static_cast<ErrorThresholdsChecksumPostState *>(poster);
+    RecordHeader(state, *header);
+
+    auto *msg = reinterpret_cast<dcgmCoreGetErrorThresholdsChecksum_t *>(header);
+    if (state.fillBufferWithoutTerminator)
+    {
+        std::memset(msg->response.checksum, 'a', sizeof(msg->response.checksum));
+    }
+    else
+    {
+        SafeCopyTo(msg->response.checksum, state.checksum.c_str());
+    }
 
     return state.postReturn;
 }
@@ -692,7 +774,6 @@ dcgmReturn_t PostExtendedCore(dcgm_module_command_header_t *header, void *poster
             SafeCopyTo(msg->logFile, state.configuredLogFile.c_str());
             break;
         }
-
         case DcgmCoreReqGetServiceAccount:
         {
             auto *msg = reinterpret_cast<dcgmCoreGetServiceAccount_t *>(header);
@@ -1206,7 +1287,204 @@ SCENARIO("DcgmCoreProxy forwards sample and status query requests", "[core][comm
     }
 }
 
-class ConfiguredLogPathTestFixture
+SCENARIO("DcgmCoreProxy error-threshold routing unpacks the response", "[core][common]")
+{
+    ErrorThresholdsPostState state;
+    auto callbacks = MakeCallbacks(state, PostErrorThresholds);
+    DcgmCoreProxy proxy(callbacks);
+    std::vector<DcgmNs::ErrorThresholds::Threshold> thresholds;
+
+    GIVEN("a proxy with two thresholds in the callback response")
+    {
+        DcgmNs::ErrorThresholds::Threshold const c_multiField {
+            .name       = "a_multi_field_threshold",
+            .value      = 63.0,
+            .fieldIds   = { DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL, DCGM_FI_DEV_PAGE_RETIRED_SBE_TOTAL },
+            .comparison = DcgmNs::ErrorThresholds::Comparison::GT,
+            .system     = DCGM_FR_EC_HARDWARE_MEMORY,
+            .severity   = DCGM_ERROR_ISOLATE,
+        };
+
+        DcgmNs::ErrorThresholds::Threshold const c_singleField {
+            .name       = "a_single_field_threshold",
+            .value      = 0.0,
+            .fieldIds   = { DCGM_FI_DEV_INFOROM_VALID },
+            .comparison = DcgmNs::ErrorThresholds::Comparison::GT,
+            .system     = DCGM_FR_EC_HARDWARE_OTHER,
+            .severity   = DCGM_ERROR_MONITOR,
+        };
+
+        state.thresholds = { MakeCoreThreshold(c_multiField), MakeCoreThreshold(c_singleField) };
+
+        WHEN("the error thresholds are requested")
+        {
+            auto const ret = proxy.GetErrorThresholds(thresholds);
+
+            THEN("every field of every entry survives the round trip")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(state.lastSubCommand == DcgmCoreReqIdGetErrorThresholds);
+                CHECK(state.lastVersion == dcgmCoreGetErrorThresholds_version1);
+                CHECK(state.lastLength == sizeof(dcgmCoreGetErrorThresholds_t));
+
+                REQUIRE(thresholds.size() == 2);
+                CheckThresholdsMatch(thresholds[0], c_multiField);
+                CheckThresholdsMatch(thresholds[1], c_singleField);
+            }
+        }
+    }
+
+    GIVEN("a proxy whose callback rejects the request")
+    {
+        constexpr auto c_postFailure = DCGM_ST_MODULE_NOT_LOADED;
+        constexpr size_t c_priorSize = 1;
+
+        state.postReturn = c_postFailure;
+        thresholds.resize(c_priorSize);
+
+        WHEN("the error thresholds are requested")
+        {
+            auto const ret = proxy.GetErrorThresholds(thresholds);
+
+            THEN("the error is returned and the caller's vector is untouched")
+            {
+                CHECK(ret == c_postFailure);
+                CHECK(thresholds.size() == c_priorSize);
+            }
+        }
+    }
+
+    GIVEN("a proxy returning a threshold name that fills the transport buffer with no terminator")
+    {
+        constexpr size_t c_longestName = DCGM_CORE_THRESHOLD_NAME_LEN - 1;
+        std::string const c_bufferFillingName(DCGM_CORE_THRESHOLD_NAME_LEN, 'a');
+
+        dcgmCoreErrorThreshold_t entry {};
+        std::memcpy(entry.name, c_bufferFillingName.data(), sizeof(entry.name));
+
+        state.thresholds = { entry };
+
+        WHEN("the error thresholds are requested")
+        {
+            auto const ret = proxy.GetErrorThresholds(thresholds);
+
+            THEN("the name is truncated to the longest one the transport can hold")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                REQUIRE(thresholds.size() == 1);
+                CHECK(thresholds[0].name.size() == c_longestName);
+                CHECK(thresholds[0].name == c_bufferFillingName.substr(0, c_longestName));
+            }
+        }
+    }
+
+    GIVEN("a proxy whose callback overstates how many thresholds it returned")
+    {
+        state.thresholds.resize(DCGM_CORE_MAX_THRESHOLDS);
+        state.overstatedCount = DCGM_CORE_MAX_THRESHOLDS + 32;
+
+        WHEN("the error thresholds are requested")
+        {
+            auto const ret = proxy.GetErrorThresholds(thresholds);
+
+            THEN("no more thresholds are read than the response can hold")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(thresholds.size() == DCGM_CORE_MAX_THRESHOLDS);
+            }
+        }
+    }
+
+    GIVEN("a proxy whose callback overstates how many field ids a threshold has")
+    {
+        dcgmCoreErrorThreshold_t entry {};
+        SafeCopyTo(entry.name, "a_threshold");
+        entry.fieldIdCount = DCGM_CORE_THRESHOLD_MAX_FIELD_IDS + 16;
+
+        state.thresholds = { entry };
+
+        WHEN("the error thresholds are requested")
+        {
+            auto const ret = proxy.GetErrorThresholds(thresholds);
+
+            THEN("no more field ids are read than the entry can hold")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                REQUIRE(thresholds.size() == 1);
+                CHECK(thresholds[0].fieldIds.size() == DCGM_CORE_THRESHOLD_MAX_FIELD_IDS);
+            }
+        }
+    }
+}
+
+SCENARIO("DcgmCoreProxy error-threshold checksum routing unpacks the response", "[core][common]")
+{
+    ErrorThresholdsChecksumPostState state;
+    auto callbacks = MakeCallbacks(state, PostErrorThresholdsChecksum);
+    DcgmCoreProxy proxy(callbacks);
+    std::string checksum;
+
+    GIVEN("a proxy with a checksum in the callback response")
+    {
+        std::string const c_checksum = "0123456789abcdef0123456789abcdef";
+
+        state.checksum = c_checksum;
+
+        WHEN("the error-threshold checksum is requested")
+        {
+            auto const ret = proxy.GetErrorThresholdsChecksum(checksum);
+
+            THEN("the checksum survives the round trip")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(state.lastSubCommand == DcgmCoreReqIdGetErrorThresholdsChecksum);
+                CHECK(state.lastVersion == dcgmCoreGetErrorThresholdsChecksum_version1);
+                CHECK(state.lastLength == sizeof(dcgmCoreGetErrorThresholdsChecksum_t));
+                CHECK(checksum == c_checksum);
+            }
+        }
+    }
+
+    GIVEN("a proxy whose callback rejects the request")
+    {
+        constexpr auto c_postFailure      = DCGM_ST_MODULE_NOT_LOADED;
+        std::string const c_priorChecksum = "a-previous-value";
+
+        state.postReturn = c_postFailure;
+        checksum         = c_priorChecksum;
+
+        WHEN("the error-threshold checksum is requested")
+        {
+            auto const ret = proxy.GetErrorThresholdsChecksum(checksum);
+
+            THEN("the error is returned and the caller's string is untouched")
+            {
+                CHECK(ret == c_postFailure);
+                CHECK(checksum == c_priorChecksum);
+            }
+        }
+    }
+
+    GIVEN("a proxy returning a checksum that fills the transport buffer with no terminator")
+    {
+        constexpr size_t c_longestChecksum = DCGM_CORE_THRESHOLD_CHECKSUM_LEN - 1;
+
+        state.fillBufferWithoutTerminator = true;
+
+        WHEN("the error-threshold checksum is requested")
+        {
+            auto const ret = proxy.GetErrorThresholdsChecksum(checksum);
+
+            THEN("the checksum is read only up to the buffer's last usable byte")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(checksum.size() == c_longestChecksum);
+            }
+        }
+    }
+}
+
+class DcgmCoreProxyConfiguredLogPathTestFixture
 {
 protected:
     ExtendedCorePostState state;
@@ -1214,25 +1492,37 @@ protected:
     DcgmCoreProxy proxy { callbacks };
 };
 
-SCENARIO_METHOD(ConfiguredLogPathTestFixture, "DcgmCoreProxy: configured log path query carries paths up to 255 bytes")
+SCENARIO_METHOD(DcgmCoreProxyConfiguredLogPathTestFixture,
+                "DcgmCoreProxy: configured log path query carries paths up to 255 bytes")
 {
-    for (size_t const length : { 1, 127, 128, 150, 254, 255, 256, 257 })
+    auto const length = GENERATE(1U, 127U, 128U, 150U, 254U, 255U, 256U, 257U);
+    CAPTURE(length);
+
+    GIVEN("a configured pathname returned by the core callback")
     {
-        CAPTURE(length);
         state.configuredLogFile = "/" + std::string(length - 1, 'a');
         std::string result      = "unchanged";
 
-        auto const status = proxy.GetConfiguredLogFilePath(result);
+        WHEN("the configured pathname is queried")
+        {
+            auto const status = proxy.GetConfiguredLogFilePath(result);
 
-        if (length < 256)
-        {
-            CHECK(status == DCGM_ST_OK);
-            CHECK(result == state.configuredLogFile);
-        }
-        else
-        {
-            CHECK(status == DCGM_ST_BADPARAM);
-            CHECK(result == "unchanged");
+            THEN("the query preserves complete paths and propagates core failures without modifying output")
+            {
+                CHECK(state.lastSubCommand == DcgmCoreReqIdGetConfiguredLogFilePath);
+                CHECK(state.lastVersion == dcgmCoreGetConfiguredLogFilePath_version1);
+                CHECK(state.lastLength == sizeof(dcgmCoreGetConfiguredLogFilePath_v1));
+                if (length < 256)
+                {
+                    CHECK(status == DCGM_ST_OK);
+                    CHECK(result == state.configuredLogFile);
+                }
+                else
+                {
+                    CHECK(status == DCGM_ST_BADPARAM);
+                    CHECK(result == "unchanged");
+                }
+            }
         }
     }
 }

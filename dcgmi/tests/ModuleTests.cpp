@@ -86,7 +86,7 @@ void AddStatus(dcgmModuleGetStatuses_t &statuses, unsigned int index, dcgmModule
 TEST_CASE("Module conversion helpers")
 {
     DcgmNs::MockDcgmOps mockDcgmOps;
-    Module module(&mockDcgmOps);
+    Module module(mockDcgmOps);
 
     SECTION("Known module IDs map to names")
     {
@@ -144,7 +144,7 @@ TEST_CASE("DenylistModule::DoExecuteConnected")
     {
         CoutCapture capture;
         TestDenylistModule command(
-            "localhost", std::to_string(static_cast<unsigned int>(DcgmModuleIdHealth)), false, &mockDcgmOps);
+            "localhost", std::to_string(static_cast<unsigned int>(DcgmModuleIdHealth)), false, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_OK);
         CHECK(mockDcgmOps.m_moduleState.denylistCallCount == 1);
@@ -157,7 +157,7 @@ TEST_CASE("DenylistModule::DoExecuteConnected")
     SECTION("Module name is matched case-insensitively")
     {
         CoutCapture capture;
-        TestDenylistModule command("localhost", "pOlIcY", true, &mockDcgmOps);
+        TestDenylistModule command("localhost", "pOlIcY", true, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_OK);
         CHECK(mockDcgmOps.m_moduleState.lastDenylistId == DcgmModuleIdPolicy);
@@ -177,7 +177,7 @@ TEST_CASE("DenylistModule::DoExecuteConnected")
             {
                 DcgmNs::MockDcgmOps sectionDcgmOps;
                 CoutCapture capture;
-                TestDenylistModule command("localhost", std::string(testCase.moduleName), true, &sectionDcgmOps);
+                TestDenylistModule command("localhost", std::string(testCase.moduleName), true, sectionDcgmOps);
 
                 CHECK(command.RunWithHandle(handle) == DCGM_ST_OK);
                 CHECK(sectionDcgmOps.m_moduleState.denylistCallCount == 1);
@@ -189,7 +189,7 @@ TEST_CASE("DenylistModule::DoExecuteConnected")
 
     SECTION("Unknown module name throws command-line parse exception")
     {
-        TestDenylistModule command("localhost", "not-a-module", false, &mockDcgmOps);
+        TestDenylistModule command("localhost", "not-a-module", false, mockDcgmOps);
 
         CHECK_THROWS_AS(command.RunWithHandle(handle), TCLAP::CmdLineParseException);
         CHECK(mockDcgmOps.m_moduleState.denylistCallCount == 0);
@@ -198,7 +198,7 @@ TEST_CASE("DenylistModule::DoExecuteConnected")
     SECTION("Out-of-range numeric module ID throws command-line parse exception")
     {
         TestDenylistModule command(
-            "localhost", std::to_string(static_cast<unsigned int>(DcgmModuleIdCount)), false, &mockDcgmOps);
+            "localhost", std::to_string(static_cast<unsigned int>(DcgmModuleIdCount)), false, mockDcgmOps);
 
         CHECK_THROWS_AS(command.RunWithHandle(handle), TCLAP::CmdLineParseException);
         CHECK(mockDcgmOps.m_moduleState.denylistCallCount == 0);
@@ -208,7 +208,7 @@ TEST_CASE("DenylistModule::DoExecuteConnected")
     {
         CoutCapture capture;
         mockDcgmOps.m_moduleState.denylistReturn = DCGM_ST_IN_USE;
-        TestDenylistModule command("localhost", "Health", false, &mockDcgmOps);
+        TestDenylistModule command("localhost", "Health", false, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_IN_USE);
         CHECK(mockDcgmOps.m_moduleState.denylistCallCount == 1);
@@ -229,7 +229,7 @@ TEST_CASE("ListModule::DoExecuteConnected")
         AddStatus(statuses, 0, DcgmModuleIdCore, DcgmModuleStatusLoaded);
         AddStatus(statuses, 1, DcgmModuleIdPolicy, DcgmModuleStatusDenylisted);
         mockDcgmOps.m_moduleState.statuses = statuses;
-        TestListModule command("localhost", false, &mockDcgmOps);
+        TestListModule command("localhost", false, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_OK);
         CHECK(mockDcgmOps.m_moduleState.statusesCallCount == 1);
@@ -248,7 +248,7 @@ TEST_CASE("ListModule::DoExecuteConnected")
         statuses.version = dcgmModuleGetStatuses_version;
         AddStatus(statuses, 0, DcgmModuleIdSysmon, DcgmModuleStatusPaused);
         mockDcgmOps.m_moduleState.statuses = statuses;
-        TestListModule command("localhost", true, &mockDcgmOps);
+        TestListModule command("localhost", true, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_OK);
         CHECK(capture.str().find("SysMon") != std::string::npos);
@@ -262,7 +262,7 @@ TEST_CASE("ListModule::DoExecuteConnected")
         statuses.version = dcgmModuleGetStatuses_version;
         AddStatus(statuses, 0, DcgmModuleIdCount, DcgmModuleStatusLoaded);
         mockDcgmOps.m_moduleState.statuses = statuses;
-        TestListModule command("localhost", false, &mockDcgmOps);
+        TestListModule command("localhost", false, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_GENERIC_ERROR);
         CHECK(capture.str().find("Could not find module name") != std::string::npos);
@@ -275,7 +275,7 @@ TEST_CASE("ListModule::DoExecuteConnected")
         statuses.version = dcgmModuleGetStatuses_version;
         AddStatus(statuses, 0, DcgmModuleIdCore, static_cast<dcgmModuleStatus_t>(99));
         mockDcgmOps.m_moduleState.statuses = statuses;
-        TestListModule command("localhost", false, &mockDcgmOps);
+        TestListModule command("localhost", false, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_GENERIC_ERROR);
         CHECK(capture.str().find("Could not find status string") != std::string::npos);
@@ -285,7 +285,7 @@ TEST_CASE("ListModule::DoExecuteConnected")
     {
         CoutCapture capture;
         mockDcgmOps.m_moduleState.statusesReturn = DCGM_ST_BADPARAM;
-        TestListModule command("localhost", false, &mockDcgmOps);
+        TestListModule command("localhost", false, mockDcgmOps);
 
         CHECK(command.RunWithHandle(handle) == DCGM_ST_GENERIC_ERROR);
         CHECK(mockDcgmOps.m_moduleState.statusesCallCount == 1);
@@ -300,7 +300,7 @@ TEST_CASE("Module command connection failures")
     SECTION("Denylist command reports connection failure")
     {
         CerrCapture cerrCapture;
-        TestDenylistModule command("localhost", "Health", false, &mockDcgmOps);
+        TestDenylistModule command("localhost", "Health", false, mockDcgmOps);
 
         CHECK(command.RunConnectionFailure(DCGM_ST_CONNECTION_NOT_VALID) == DCGM_ST_CONNECTION_NOT_VALID);
         CHECK(cerrCapture.str().find("Unable to connect to host engine") != std::string::npos);
@@ -309,7 +309,7 @@ TEST_CASE("Module command connection failures")
     SECTION("List command reports connection failure")
     {
         CerrCapture cerrCapture;
-        TestListModule command("localhost", false, &mockDcgmOps);
+        TestListModule command("localhost", false, mockDcgmOps);
 
         CHECK(command.RunConnectionFailure(DCGM_ST_CONNECTION_NOT_VALID) == DCGM_ST_CONNECTION_NOT_VALID);
         CHECK(cerrCapture.str().find("Unable to connect to host engine") != std::string::npos);
