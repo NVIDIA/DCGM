@@ -18,7 +18,7 @@
 
 #include "Command.h"
 #include "CommandOutputController.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmThread.h>
 #include <dcgm_structs.h>
 #include <json/json.h>
@@ -29,7 +29,7 @@
 class MnDiag
 {
 public:
-    MnDiag(std::string_view hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    MnDiag(std::string_view hostname, DcgmNs::DcgmOpsAnyRef dcgmOps);
     ~MnDiag() = default;
 
     dcgmReturn_t RunStartMnDiag(dcgmHandle_t handle);
@@ -59,7 +59,7 @@ private:
     void HelperJsonAddErrors(Json::Value &output, dcgmMnDiagResponse_v2 const &response);
 
     dcgmRunMnDiag_v2 m_drmnd {};
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
     std::string m_hostName;
     bool m_jsonOutput { false };
     Json::Value m_jsonTmpValue;
@@ -83,13 +83,13 @@ private:
 class RemoteMnDiagExecutor : public DcgmThread
 {
 public:
-    RemoteMnDiagExecutor(dcgmHandle_t handle, dcgmRunMnDiag_v2 const &drmnd, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    RemoteMnDiagExecutor(dcgmHandle_t handle, dcgmRunMnDiag_v2 const &drmnd, DcgmNs::DcgmOpsAnyRef dcgmOps);
     void run() override;
     dcgmReturn_t GetResult() const;
     dcgmMnDiagResponse_v2 const &GetResponse() const;
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
     dcgmHandle_t m_handle;
     dcgmRunMnDiag_v2 m_drmnd {};
     std::unique_ptr<dcgmMnDiagResponse_v2> m_response;
@@ -105,7 +105,7 @@ public:
     StartMnDiag(std::string_view hostname,
                 dcgmRunMnDiag_v2 const &drmnd,
                 bool jsonOutput,
-                DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -121,7 +121,7 @@ private:
 class AbortMnDiag : public Command
 {
 public:
-    AbortMnDiag(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    AbortMnDiag(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

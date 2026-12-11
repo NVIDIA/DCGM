@@ -17,7 +17,7 @@
 #pragma once
 
 #include "misc.h"
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <DcgmUtilities.h>
 #include <cuda_runtime.h>
 #include <memory>
@@ -28,9 +28,9 @@ struct CudaMemoryDeleter
 {
     bool isMapped;
     void *hostPtr; // Only used for mapped memory
-    CudaOpsAnyPtr cudaOps;
+    CudaOpsAnyRef cudaOps;
 
-    CudaMemoryDeleter(bool mapped, void *host, CudaOpsAnyPtr cudaOpsPtr)
+    CudaMemoryDeleter(bool mapped, void *host, CudaOpsAnyRef cudaOpsPtr)
         : isMapped(mapped)
         , hostPtr(host)
         , cudaOps(cudaOpsPtr)
@@ -43,16 +43,16 @@ struct CudaMemoryDeleter
             auto cudaOpsPtr = cudaOps;
             if (isMapped && hostPtr)
             {
-                if (auto st = cudaOpsPtr->cudaFreeHost(hostPtr); st != cudaSuccess)
+                if (auto st = cudaOpsPtr.cudaFreeHost(hostPtr); st != cudaSuccess)
                 {
-                    log_error("cudaFreeHost failed: {}", cudaOpsPtr->cudaGetErrorString(st));
+                    log_error("cudaFreeHost failed: {}", cudaOpsPtr.cudaGetErrorString(st));
                 }
             }
             else
             {
-                if (auto st = cudaOpsPtr->cudaFree(ptr); st != cudaSuccess)
+                if (auto st = cudaOpsPtr.cudaFree(ptr); st != cudaSuccess)
                 {
-                    log_error("cudaFree failed: {}", cudaOpsPtr->cudaGetErrorString(st));
+                    log_error("cudaFree failed: {}", cudaOpsPtr.cudaGetErrorString(st));
                 }
             }
         }
@@ -69,12 +69,12 @@ private:
     size_t m_blocksPerChunk { 1 };
     size_t m_totalBlocks { 1 };
     bool m_useMappedMemory { false };
-    CudaOpsAnyPtr m_cudaOps;
+    CudaOpsAnyRef m_cudaOps;
 
 public:
     static constexpr size_t DEFAULT_NUM_CHUNKS = 8; // Configurable
 
-    explicit MemoryChunkManager(CudaOpsAnyPtr cudaOps);
+    explicit MemoryChunkManager(CudaOpsAnyRef cudaOps);
 
     // Initialize with the total number of blocks we want to allocate
     cudaError_t Initialize(size_t tot_num_blocks,

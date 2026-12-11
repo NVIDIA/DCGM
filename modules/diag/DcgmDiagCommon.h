@@ -37,14 +37,14 @@ bool dcgm_diag_common_is_valid_log_filename(std::string_view filename);
  * Resolve a diagnostic log basename beside the configured hostengine log.
  *
  * @param[in] configuredHostengineLogFile Absolute pathname configured for the hostengine log.
- * @param[in] filename Requested diagnostic log basename.
+ * @param[in] filename Requested diagnostic log basename; empty selects nvvs.log.
  * @return Path under the sibling nvvs directory, or no value for invalid input.
  */
 std::optional<std::string> dcgm_diag_common_resolve_log_filename(std::string_view configuredHostengineLogFile,
                                                                  std::string_view filename);
 
 /*****************************************************************************/
-dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
+dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v12 &drd,
                                                 const std::string &testNames,
                                                 const std::string &parms,
                                                 const std::string &configFileContents,
@@ -53,7 +53,7 @@ dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
                                                 bool verbose,
                                                 bool statsOnFail,
                                                 const std::string &debugLogFile,
-                                                const std::string &statsPath,
+                                                const std::string &statsPrefix,
                                                 unsigned int debugLevel,
                                                 const std::string &clocksEventMask,
                                                 unsigned int groupId,
@@ -68,4 +68,46 @@ dcgmReturn_t dcgm_diag_common_populate_run_diag(dcgmRunDiag_v10 &drd,
                                                 std::string &error);
 
 /*****************************************************************************/
-void dcgm_diag_common_set_config_file_contents(const std::string &configFileContents, dcgmRunDiag_v10 &drd);
+void dcgm_diag_common_set_config_file_contents(const std::string &configFileContents, dcgmRunDiag_v12 &drd);
+
+/*****************************************************************************/
+/**
+ * Convert a dcgmRunDiag_v7 request to the latest dcgmRunDiag_v12 shape.
+ *
+ * @param[in] legacyDrd Legacy diagnostic run request. Its gpuList takes
+ * precedence over groupId when entity selection is converted.
+ * @return Converted dcgmRunDiag_v12 request. This conversion does not report
+ * runtime errors. The caller must reject a nonempty legacy statsPath before conversion; statsPrefix is left empty.
+ */
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v7 const &legacyDrd);
+
+/*****************************************************************************/
+/**
+ * Convert a dcgmRunDiag_v8 request to the latest dcgmRunDiag_v12 shape.
+ *
+ * @param[in] legacyDrd Legacy diagnostic run request. Its gpuList takes
+ * precedence over groupId and expectedNumEntities is preserved.
+ * @return Converted dcgmRunDiag_v12 request. This conversion does not report
+ * runtime errors. The caller must reject a nonempty legacy statsPath before conversion; statsPrefix is left empty.
+ */
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v8 const &legacyDrd);
+
+/*****************************************************************************/
+/**
+ * Convert a dcgmRunDiag_v9 request to the latest dcgmRunDiag_v12 shape.
+ *
+ * @param[in] legacyDrd Legacy diagnostic run request. Its entityIds,
+ * expectedNumEntities, and watchFrequency fields are preserved.
+ * @return Converted dcgmRunDiag_v12 request. This conversion does not report
+ * runtime errors. The caller must reject a nonempty legacy statsPath before conversion; statsPrefix is left empty.
+ */
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v9 const &legacyDrd);
+
+/*****************************************************************************/
+/**
+ * Convert a dcgmRunDiag_v10 or version 11 request to the latest dcgmRunDiag_v12 shape.
+ *
+ * @param[in] legacyDrd Legacy request whose statsPath has already been checked to be empty.
+ * @return Converted request with version 12, its supported fields preserved, and an empty statsPrefix.
+ */
+dcgmRunDiag_v12 dcgm_diag_common_convert_to_latest_run_diag(dcgmRunDiag_v10 const &legacyDrd);

@@ -20,6 +20,7 @@ import dcgm_structs_internal
 import dcgm_agent
 import logger
 import test_utils
+from test_globals import DCGM_ALT_PORT_A
 import dcgm_fields
 import dcgmvalue
 import time
@@ -72,8 +73,9 @@ def helper_dcgm_config_standalone_get_devices(handle):
 
 
 @test_utils.run_with_standalone_host_engine(20)
+@test_utils.run_only_with_live_gpus()
 @test_utils.run_only_with_nvml()
-def test_dcgm_config_standalone_get_devices(handle):
+def test_dcgm_config_standalone_get_devices(handle, gpuIds):
     helper_dcgm_config_standalone_get_devices(handle)
 
 
@@ -549,7 +551,7 @@ def helper_dcgm_port_standalone(handle, gpuIds):
 
 
 @test_utils.run_with_standalone_host_engine(
-    20, "127.0.0.1:5545", ["--port", "5545"])
+    20, f"127.0.0.1:{DCGM_ALT_PORT_A}", ["--port", str(DCGM_ALT_PORT_A)])
 @test_utils.run_only_with_live_gpus()
 def test_dcgm_port_standalone(handle, gpuIds):
     helper_dcgm_port_standalone(handle, gpuIds)

@@ -19,6 +19,8 @@
 #include "DcgmLogging.h"
 #include "Gpu.h"
 #include "NvvsPluginResult.h"
+#include <DcgmErrorThresholds.hpp>
+#include <PluginStrings.h>
 #include <fmt/format.h>
 
 #include <atomic>
@@ -38,8 +40,58 @@
 
 #define NVVS_ENV_LOG_PREFIX "__NVVS_DBG"
 
-/* Has the user requested a stop? 1=yes. 0=no. Defined in main.cpp */
+/* Latched stop reasons shared by the scheduler and plugin workers. */
 extern std::atomic_int32_t main_should_stop;
+
+namespace DcgmNs::Nvvs
+{
+/** Reasons for stopping diagnostic work. Multiple reasons may be requested concurrently. */
+enum class StopReason : int32_t
+{
+    ExternalCancellation = 1,
+    GpuTemperature       = 2,
+};
+
+static_assert(std::atomic_int32_t::is_always_lock_free);
+
+/** Atomically latch a stop reason. Safe to call from the NVVS signal handler.
+ * @param[in] reason Reason to add without clearing existing requests.
+ */
+inline void RequestStop(StopReason reason) noexcept
+{
+    main_should_stop.fetch_or(static_cast<int32_t>(reason), std::memory_order_relaxed);
+}
+
+/** Check whether a stop reason has been requested.
+ * @param[in] reason Reason to check.
+ * @return True when the requested reason is latched.
+ */
+[[nodiscard]] inline bool HasStopReason(StopReason reason) noexcept
+{
+    return (main_should_stop.load(std::memory_order_relaxed) & static_cast<int32_t>(reason)) != 0;
+}
+
+/** Identify tests that may run after a GPU exceeds its maximum operating temperature.
+ * @param[in] testName Exact diagnostic test name.
+ * @return True for CPU EUD, NIC EUD, and CPU SDC.
+ */
+[[nodiscard]] inline constexpr bool CanRunAfterGpuTemperatureStop(std::string_view testName) noexcept
+{
+    return testName == CPU_EUD_TEST_NAME || testName == NIC_EUD_PLUGIN_NAME || testName == CPU_SDC_PLUGIN_NAME;
+}
+
+/** Check whether a test should stop, respecting the GPU temperature exemptions.
+ * @param[in] testName Exact diagnostic test name.
+ * @return True for a stop request that applies to the named test.
+ */
+[[nodiscard]] inline bool ShouldStopTest(std::string_view testName) noexcept
+{
+    auto const reasons = main_should_stop.load(std::memory_order_relaxed);
+    return CanRunAfterGpuTemperatureStop(testName) ? (reasons & ~static_cast<int32_t>(StopReason::GpuTemperature)) != 0
+                                                   : reasons != 0;
+}
+} // namespace DcgmNs::Nvvs
+
 /* MAIN_RET_? #define of the error to return or MAIN_RET_OK if no errors have occured */
 extern int mainReturnCode;
 
@@ -86,6 +138,7 @@ public:
     void SetStatsPath(const std::string &statsPath);
 
     std::string logFile;                            /* file prefix for statistics */
+    std::optional<std::string> statsPrefix;         //!< Command-line statistics prefix, overriding configuration.
     std::string m_statsPath;                        /* Path where statistics files should be saved */
     logFileType_enum logFileType;                   /* format for statistics to log */
     bool parse;                                     /* output parseable format */
@@ -104,6 +157,7 @@ public:
     std::string indexString;                        /* A potentially comma-separated list of GPUs to run NVVS on */
     std::string fakegpusString;                     /* run diagnostics on fake gpus only */
     std::string parmsString;                        /* unparsed subtest parameters */
+    unsigned int matrixSeed = 10; //!< Hostengine's default seed; explicit diagnostic parameters take precedence.
     std::map<std::string, std::map<std::string, std::string>> parms; /* test parameters to set from the command line */
     std::string dcgmHostname;                                        /* Host name where DCGM is running */
     uint64_t clocksEventIgnoreMask;                                  // Mask of clocks event reasons to ignore.
@@ -120,10 +174,11 @@ public:
     unsigned int watchFrequency;        // The watch frequency for fields being watched
     std::string ignoreErrorCodesString; // String of error codes to be ignored on different entities
     std::map<dcgmGroupEntityPair_t, std::unordered_set<unsigned int>>
-        parsedIgnoreErrorCodes;       // String of error codes to be ignored on different entities
-    bool hangDetectDisable;           // Flag indicating if hang detect is disabled
-    unsigned int hangDetectExpirySec; // The hang detect expiry in seconds
-    bool genericMode;                 // true if the user has requested generic mode
+        parsedIgnoreErrorCodes;                      // String of error codes to be ignored on different entities
+    bool hangDetectDisable;                          // Flag indicating if hang detect is disabled
+    unsigned int hangDetectExpirySec;                // The hang detect expiry in seconds
+    bool genericMode;                                // true if the user has requested generic mode
+    DcgmNs::ErrorThresholds::Loader errorThresholds; // Thresholds loaded from the DCGM error-threshold YAML file.
 
 private:
     static unsigned int constexpr DEFAULT_WATCH_FREQUENCY_IN_MICROSECONDS { 5000000 };
@@ -172,4 +227,16 @@ std::string_view NvvsPluginResultToString(nvvsPluginResult_t result);
                        NvvsPluginResultToString(result),
                        seconds.count(),
                        configless);
+}
+
+/**
+ * Value the DCGM error-threshold YAML file declares for a threshold.
+ *
+ * @param[in] name Name of the threshold entry.
+ *
+ * @return The declared value, or 0.0 when the file declares no such threshold.
+ */
+[[nodiscard]] inline double ErrorThresholdValue(NvvsCommon const &nvvsCommon, std::string_view name)
+{
+    return nvvsCommon.errorThresholds.GetThresholdValueByName(name);
 }

@@ -15,8 +15,11 @@
  */
 #include <DcgmWatchTable.h>
 #include <ScopedDcgmFields.hpp>
+#include <dcgm_fields.h>
+#include <dcgm_structs.h>
 
 #include <catch2/catch_all.hpp>
+#include <string>
 
 
 TEST_CASE("WatchTable: adding a few watches")
@@ -267,4 +270,58 @@ TEST_CASE("WatchTable: Removing watches recalculates updateInterval")
     wt.GetMinAndMaxUpdateInterval(minUpdateInterval, maxUpdateInterval);
     CHECK(minUpdateInterval == 2);
     CHECK(maxUpdateInterval == 3);
+}
+
+SCENARIO("WatchTable: ConnectX bandwidth follows legacy speed watch routing")
+{
+    auto const fieldId = GENERATE(DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_SPEED,
+                                  DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_SPEED,
+                                  DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND,
+                                  DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND);
+    CAPTURE(fieldId);
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(fieldId, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(fieldId, DcgmModuleIdNvSwitch));
+}
+
+TEST_CASE("WatchTable: NvSwitch module owns fields outside the historical ID block")
+{
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS, DcgmModuleIdNvSwitch));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT, DcgmModuleIdNvSwitch));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS, DcgmModuleIdNvSwitch));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS, DcgmModuleIdNvSwitch));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS, DcgmModuleIdNvSwitch));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL, DcgmModuleIdNvSwitch));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL, DcgmModuleIdCore));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL, DcgmModuleIdNvSwitch));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND, DcgmModuleIdCore));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND, DcgmModuleIdNvSwitch));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_GPU_TEMP_CELSIUS, DcgmModuleIdCore));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_GPU_TEMP_CELSIUS, DcgmModuleIdNvSwitch));
+}
+
+TEST_CASE("WatchTable: profiling module owns ratio fields outside the historical ID block")
+{
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO, DcgmModuleIdProfiling));
+}
+
+SCENARIO("WatchTable: Sysmon owns the Hertz CPU clock field")
+{
+    ScopedDcgmFields fields;
+    auto const *meta = DcgmFieldGetById(DCGM_FI_DEV_CPU_CLOCK_HERTZ);
+    REQUIRE(meta != nullptr);
+    CHECK(meta->fieldType == DCGM_FT_INT64);
+    CHECK(meta->entityLevel == DCGM_FE_CPU_CORE);
+    CHECK(std::string(meta->tag) == "cpu_clock_hertz");
+
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_CPU_CLOCK_CURRENT, DcgmModuleIdSysmon));
+    CHECK_FALSE(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_CPU_CLOCK_HERTZ, DcgmModuleIdSysmon));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_CPU_CLOCK_HERTZ, DcgmModuleIdNvSwitch));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_CPU_CLOCK_HERTZ, DcgmModuleIdProfiling));
+    CHECK(DcgmWatchTable::IsFieldIgnored(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL, DcgmModuleIdSysmon));
 }

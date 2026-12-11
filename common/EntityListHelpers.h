@@ -19,9 +19,10 @@
 #include "DcgmUtilities.h"
 #include "MigIdParser.hpp"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs.h>
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -97,7 +98,7 @@ EntityMap &operator<<(EntityMap &entityMap, dcgmMigHierarchyInfo_v2 const &info)
  */
 [[nodiscard]] std::tuple<std::vector<dcgmGroupEntityPair_t>, std::string> TryParseEntityList(dcgmHandle_t dcgmHandle,
                                                                                              std::string const &ids,
-                                                                                             DcgmOpsAnyPtr dcgmOps);
+                                                                                             DcgmOpsAnyRef dcgmOps);
 
 /**
  * This function acquires list of valid Entity Ids for GPUs and MIG instances from a hostengine and tries to
@@ -166,16 +167,32 @@ struct EntityListParseLimits
 };
 
 /**
+ * Callable that returns the CPU entity IDs a `cpu:*` wildcard expands to.
+ */
+using CpuIdsProvider = std::function<std::vector<dcgm_field_eid_t>()>;
+
+/**
+ * Query the hostengine for the CPU entities it manages.
+ *
+ * @param[in] dcgmHandle    A handle to a live connection to the hostengine
+ * @param[in] dcgmOps       DCGM API adapter used to query hostengine state
+ * @return CPU entity IDs on success, or the dcgmReturn_t reported by dcgmGetEntityGroupEntities.
+ */
+[[nodiscard]] DcgmResult<std::vector<dcgm_field_eid_t>> GetCpuEntityIds(dcgmHandle_t dcgmHandle, DcgmOpsAnyRef dcgmOps);
+
+/**
  * Parse entity list string to entity group vector.
  *
  * @param[in] entityList        Entity list
  * @param[out] entityGroups     Parsed results
  * @param[in] limits            Expansion budgets (defaults: group-aligned 1024)
+ * @param[in] cpuIdsProvider    Source of CPU IDs for `cpu:*`. When empty, the local system is inspected directly.
  * @return A string to indicate error message.
  */
 std::string EntityListParser(std::string const &entityList,
                              std::vector<dcgmGroupEntityPair_t> &entityGroups,
-                             EntityListParseLimits const &limits = {});
+                             EntityListParseLimits const &limits  = {},
+                             CpuIdsProvider const &cpuIdsProvider = {});
 
 /**
  * Parse entity list string to entity group vector. This function will use dcgmHandle to get the system current known
@@ -190,7 +207,7 @@ std::string EntityListParser(std::string const &entityList,
 std::string EntityListWithMigAndUuidParser(dcgmHandle_t dcgmHandle,
                                            std::string const &entityList,
                                            std::vector<dcgmGroupEntityPair_t> &entityGroups,
-                                           DcgmOpsAnyPtr dcgmOps);
+                                           DcgmOpsAnyRef dcgmOps);
 
 /**
  * Parse entity-id text and return the GPU entity IDs present in the result.
@@ -219,6 +236,21 @@ DcgmResult<std::vector<std::uint32_t>> ParseEntityIdsAndFilterGpu(
 std::string ParseExpectedNumEntitiesForGpus(std::string const &expectedNumEntities, unsigned int &gpuCount);
 
 void TopologicalSort(dcgmMigHierarchy_v2 &hierarchy);
+
+/** dcgmi diag default for `-i` when the user does not specify `--entity-id`. */
+inline constexpr std::string_view c_defaultDiagEntityIds = "*,cpu:*";
+
+/**
+ * True when @p entityIds is empty or the dcgmi default wildcard (no explicit `-i`).
+ *
+ * The CLI always copies the TCLAP default `*,cpu:*` into run-diag requests even
+ * when the user did not pass `-i`. Treat that sentinel as "no entity selection"
+ * for ConnectX dispatch and nic_eud validation.
+ */
+[[nodiscard]] inline bool IsDefaultDiagEntitySelection(std::string_view entityIds) noexcept
+{
+    return entityIds.empty() || entityIds == c_defaultDiagEntityIds;
+}
 
 } //namespace DcgmNs
 

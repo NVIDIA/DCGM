@@ -51,6 +51,7 @@ public:
         bool notifyDiagnosticFinishedCalled       = false;
         bool setProcessExecutionTimeoutCalled     = false;
         std::chrono::seconds lastTimeoutInSeconds = std::chrono::seconds(0);
+        std::chrono::seconds lastStartupAllowance = std::chrono::seconds(0);
         bool lastKeepReserved                     = false;
         bool setExpectedBinaryPathCalled          = false;
         std::string lastExpectedBinaryPath;
@@ -126,15 +127,18 @@ public:
         return m_config.notifyDiagnosticFinishedReturn;
     }
 
-    void SetProcessExecutionTimeout(std::chrono::seconds timeoutInSeconds, bool keepReserved = false) override
+    void SetProcessExecutionTimeout(std::chrono::seconds timeToRun,
+                                    std::chrono::seconds startupAllowance,
+                                    bool keepReserved) override
     {
         m_stats.setProcessExecutionTimeoutCalled = true;
-        m_stats.lastTimeoutInSeconds             = timeoutInSeconds;
+        m_stats.lastTimeoutInSeconds             = timeToRun;
+        m_stats.lastStartupAllowance             = startupAllowance;
         m_stats.lastKeepReserved                 = keepReserved;
 
         if (m_processExecutionTimeoutCallback)
         {
-            m_processExecutionTimeoutCallback(timeoutInSeconds);
+            m_processExecutionTimeoutCallback(timeToRun, startupAllowance);
         }
     }
 
@@ -171,8 +175,8 @@ public:
         m_config = config;
     }
 
-    // Set callback for SetProcessExecutionTimeout
-    void SetProcessExecutionTimeoutCallback(std::function<void(std::chrono::seconds)> callback)
+    // Set callback for SetProcessExecutionTimeout; receives the time to run and the startup allowance
+    void SetProcessExecutionTimeoutCallback(std::function<void(std::chrono::seconds, std::chrono::seconds)> callback)
     {
         m_processExecutionTimeoutCallback = std::move(callback);
     }
@@ -190,7 +194,7 @@ public:
 
 private:
     std::function<void(MnDiagStatus)> m_statusCallback;
-    std::function<void(std::chrono::seconds)> m_processExecutionTimeoutCallback;
+    std::function<void(std::chrono::seconds, std::chrono::seconds)> m_processExecutionTimeoutCallback;
     std::function<void(std::string const &)> m_expectedBinaryPathCallback;
 
     // Configuration and statistics

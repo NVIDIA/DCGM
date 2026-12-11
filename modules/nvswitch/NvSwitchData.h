@@ -24,7 +24,11 @@
 #include <nscq.h>
 
 #include <DcgmFvBuffer.h>
+#include <DcgmStringHelpers.h>
 #include <dcgm_structs.h>
+
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
 /**
  * Here we find data storage wrapper classes for NSCQ-provided
@@ -67,6 +71,26 @@ struct Uint64Data
     Uint64Data(void);
     Uint64Data(uint64_t value);
     ~Uint64Data() = default;
+
+    void BufferAdd(dcgm_field_entity_group_t entityGroupId,
+                   dcgm_field_eid_t entityId,
+                   unsigned short fieldId,
+                   timelib64_t now,
+                   DcgmFvBuffer &buf) const;
+
+    std::string Str(void) const;
+};
+
+/**
+ * This holds double data.
+ */
+struct DoubleData
+{
+    double value;
+
+    DoubleData(void);
+    DoubleData(double value);
+    ~DoubleData() = default;
 
     void BufferAdd(dcgm_field_entity_group_t entityGroupId,
                    dcgm_field_eid_t entityId,
@@ -122,20 +146,25 @@ struct ErrorData
 };
 
 /**
- * This holds uuid data.
+ * This holds uuid data as "0x" followed by the lowercase hex digits of the UUID bytes.
+ * A null uuid pointer leaves the value empty.
  */
 struct UuidData
 {
-    char value[sizeof(nscq_uuid_t().bytes) + 1];
+    char value[2 + 2 * sizeof(nscq_uuid_t().bytes) + 1]; /* "0x" + 32 hex digits + null terminator */
 
     UuidData(void)
     {
         std::memset(value, 0, sizeof(value));
     }
 
-    UuidData(nscq_uuid_t _value)
+    UuidData(nscq_uuid_t const *_value)
     {
-        std::memcpy(value, _value.bytes, sizeof(value) - 1);
+        std::memset(value, 0, sizeof(value));
+        if (_value != nullptr)
+        {
+            SafeCopyTo(value, fmt::format("0x{:02x}", fmt::join(_value->bytes, "")).c_str());
+        }
     }
 
     ~UuidData() = default;

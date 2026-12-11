@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include <ConfigFileParser_v2.h>
+#include <MockDcgmOps.h>
 #include <NvvsCommon.h>
 #include <TempFile.hpp>
 #include <catch2/catch_all.hpp>
@@ -239,7 +240,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "Load Default Config")
     try
     {
         // We will throw an error if there's a problem with the default yaml
-        ConfigFileParser_v2 cfp(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 cfp(nvvsCommon, "", fc);
         cfp.Init();
     }
     catch (std::runtime_error &e)
@@ -265,7 +266,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 merges user SK
         auto const configFileName = configFile->Path().string();
 
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
 
         WHEN("the parser is initialized")
         {
@@ -297,14 +298,17 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 rejects unsupp
         auto const configFileName = configFile->Path().string();
 
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
 
         WHEN("the parser is initialized")
         {
             THEN("a runtime error identifies the invalid child node")
             {
-                REQUIRE_THROWS_WITH(parser.Init(),
-                                    Catch::Matchers::ContainsSubstring("A test's child node must be a param"));
+                REQUIRE_THROWS_WITH(
+                    parser.Init(),
+                    Catch::Matchers::ContainsSubstring("Config file error at line")
+                        && Catch::Matchers::ContainsSubstring(
+                            "Test 'diagnostic' child 'invalid' must be a scalar parameter or map subtest; found sequence"));
             }
         }
     }
@@ -323,15 +327,65 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 rejects unsupp
         auto const configFileName = configFile->Path().string();
 
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
 
         WHEN("the parser is initialized")
         {
             THEN("a runtime error identifies the invalid subtest child")
             {
-                REQUIRE_THROWS_WITH(parser.Init(),
-                                    Catch::Matchers::ContainsSubstring("Subtest child must be a scalar"));
+                REQUIRE_THROWS_WITH(
+                    parser.Init(),
+                    Catch::Matchers::ContainsSubstring("Config file error at line")
+                        && Catch::Matchers::ContainsSubstring(
+                            "Test 'diagnostic' subtest 'subtests' child 'fast' must be a scalar; found sequence"));
             }
+        }
+    }
+
+    GIVEN("a user config with a sequence as a SKU child key")
+    {
+        auto configFile           = TempFile::MakeUniqueRandom("%YAML 1.2\n"
+                                                               "---\n"
+                                                               "skus:\n"
+                                                               "- id: bad-sku-key\n"
+                                                               "  ? [diagnostic]\n"
+                                                               "  : {}\n",
+                                                               "bad-sku-key-yaml-");
+        auto const configFileName = configFile->Path().string();
+
+        FrameworkConfig fc;
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
+
+        THEN("a source-located error identifies the non-scalar key")
+        {
+            REQUIRE_THROWS_WITH(
+                parser.Init(),
+                Catch::Matchers::ContainsSubstring("Config file error at line")
+                    && Catch::Matchers::ContainsSubstring("SKU child key must be a scalar; found sequence"));
+        }
+    }
+
+    GIVEN("a user config with a sequence as a test child key")
+    {
+        auto configFile           = TempFile::MakeUniqueRandom("%YAML 1.2\n"
+                                                               "---\n"
+                                                               "skus:\n"
+                                                               "- id: bad-test-key\n"
+                                                               "  diagnostic:\n"
+                                                               "    ? [subparam]\n"
+                                                               "    : value\n",
+                                                               "bad-test-key-yaml-");
+        auto const configFileName = configFile->Path().string();
+
+        FrameworkConfig fc;
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
+
+        THEN("a source-located error identifies the non-scalar key")
+        {
+            REQUIRE_THROWS_WITH(parser.Init(),
+                                Catch::Matchers::ContainsSubstring("Config file error at line")
+                                    && Catch::Matchers::ContainsSubstring(
+                                        "Test 'diagnostic' child key must be a scalar; found sequence"));
         }
     }
 }
@@ -360,7 +414,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 applies determ
     auto const configFileName = configFile->Path().string();
 
     FrameworkConfig fc;
-    ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
+    ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
     REQUIRE(parser.Init());
 
     auto const &skus = parser.GetSkus();
@@ -386,8 +440,9 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 rejects invali
         auto const configFileName = configFile->Path().string();
 
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
-        REQUIRE_THROWS_WITH(parser.Init(), Catch::Matchers::ContainsSubstring("Key must be scalar: name"));
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
+        REQUIRE_THROWS_WITH(parser.Init(),
+                            Catch::Matchers::ContainsSubstring("SKU 'name' must be a scalar; found map"));
     }
 
     SECTION("test children must be maps")
@@ -401,9 +456,9 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 rejects invali
         auto const configFileName = configFile->Path().string();
 
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
-        REQUIRE_THROWS_WITH(
-            parser.Init(), Catch::Matchers::ContainsSubstring("A SKU's child that is not in {name, id} must be a map"));
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
+        REQUIRE_THROWS_WITH(parser.Init(),
+                            Catch::Matchers::ContainsSubstring("SKU child 'diagnostic' must be a map; found scalar"));
     }
 }
 
@@ -421,7 +476,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture,
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GLOBAL_OVERRIDESERIAL, true));
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GLOBAL_SCRIPTABLE, false));
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GLOBAL_PERSISTENCE, false));
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
         WHEN("legacy globals are copied to the injected NvvsCommon")
         {
@@ -454,7 +509,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture,
         auto const configFileName = configFile->Path().string();
 
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
 
         WHEN("the parser is initialized")
         {
@@ -478,7 +533,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 handles user f
     GIVEN("a parser constructed without a user config")
     {
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
         auto configFile           = TempFile::MakeUniqueRandom("%YAML 1.2\n"
                                                                "---\n"
                                                                "skus:\n"
@@ -509,7 +564,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 handles user f
         FrameworkConfig fc;
         auto missingBase         = TempFile::Random("", "missing-user-config-");
         auto const missingConfig = missingBase.Path().string() + ".missing";
-        ConfigFileParser_v2 parser(&nvvsCommon, missingConfig, fc);
+        ConfigFileParser_v2 parser(nvvsCommon, missingConfig, fc);
 
         WHEN("the parser is initialized")
         {
@@ -526,7 +581,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 handles user f
             "%YAML 1.2\n---\nskus:\n- id: broken\n  diagnostic: [unterminated\n", "invalid-yaml-");
         auto const configFileName = configFile->Path().string();
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
 
         WHEN("the parser is initialized")
         {
@@ -550,7 +605,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture,
                                                                "bad-skus-root-yaml-");
         auto const configFileName = configFile->Path().string();
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, configFileName, fc);
+        ConfigFileParser_v2 parser(nvvsCommon, configFileName, fc);
 
         WHEN("the parser is initialized")
         {
@@ -608,7 +663,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 prepares GPU e
         WHEN("the legacy GPU index selector is present")
         {
             nvvsCommon.indexString = "1,3";
-            ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
             parser.PrepareEntitySets(static_cast<dcgmHandle_t>(0));
 
@@ -627,7 +682,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 prepares GPU e
         {
             nvvsCommon.indexString    = "1,3";
             nvvsCommon.fakegpusString = "8,9";
-            ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
             parser.PrepareEntitySets(static_cast<dcgmHandle_t>(0));
 
@@ -650,7 +705,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture,
         nvvsCommon.entityIds.clear();
         nvvsCommon.fakegpusString = "2,2";
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
         WHEN("entity sets are prepared")
         {
@@ -670,7 +725,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture,
         nvvsCommon.entityIds.clear();
         FrameworkConfig fc;
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GPU_INDEX, std::vector<unsigned int> { 4, 4 }));
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
         WHEN("entity sets are prepared")
         {
@@ -692,7 +747,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 handles empty 
     {
         nvvsCommon.desiredTest.clear();
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
         WHEN("entity sets are prepared")
         {
@@ -710,7 +765,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 handles empty 
     {
         nvvsCommon.entityIds = "dcgm:0";
         FrameworkConfig fc;
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
         WHEN("entity sets are prepared")
         {
@@ -738,7 +793,7 @@ SCENARIO_METHOD(ConfigFileParserTestFixture,
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GPUSET_NAME, std::string("framework-gpus")));
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_TEST_NAME, std::string("memtest")));
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GPU_INDEX, std::vector<unsigned int> { 2, 5 }));
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
         WHEN("entity sets are prepared")
         {
@@ -758,23 +813,144 @@ SCENARIO_METHOD(ConfigFileParserTestFixture,
 
     GIVEN("framework GPU properties without explicit indexes")
     {
+        auto const suiteName = GENERATE("Long", "xlong", "production_testing", "PRODUCTION_TESTING");
+        CAPTURE(suiteName);
         nvvsCommon.entityIds.clear();
         FrameworkConfig fc;
+        REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_TEST_NAME, std::string(suiteName)));
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GPU_BRAND, std::string("NVIDIA")));
         REQUIRE(fc.SetFrameworkConfigValue(NVVS_FWCFG_GPU_NAME, std::string("A100")));
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fc);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fc);
 
         WHEN("entity sets are prepared")
         {
             parser.PrepareEntitySets(static_cast<dcgmHandle_t>(0));
 
-            THEN("a property-selected GPU set is published even when the concrete IDs are deferred")
+            THEN("a property-selected GPU set and an empty ConnectX set are published for the suite")
+            {
+                auto &sets = parser.GetEntitySets();
+                REQUIRE(sets.size() == 2);
+                CHECK(sets[0]->GetEntityGroup() == DCGM_FE_GPU);
+                CHECK(sets[0]->GetEntityIds().empty());
+                CHECK(sets[1]->GetEntityGroup() == DCGM_FE_CONNECTX);
+                CHECK(sets[1]->GetEntityIds().empty());
+                CHECK(nvvsCommon.desiredTest.contains(suiteName));
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(ConfigFileParserTestFixture, "ConfigFileParser_v2 resolves CPU entity sets through the hostengine")
+{
+    DcgmNs::MockDcgmOps mockDcgmOps;
+    dcgmHandle_t dcgmHandle {};
+    REQUIRE(mockDcgmOps.dcgmConnect_v2(nullptr, nullptr, &dcgmHandle) == DCGM_ST_OK);
+    FrameworkConfig fc;
+
+    GIVEN("a hostengine that reports two CPUs")
+    {
+        std::vector<dcgm_field_eid_t> const c_cpuIds { 0, 1 };
+        for (auto const cpuId : c_cpuIds)
+        {
+            mockDcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_CPU, cpuId }));
+        }
+
+        WHEN("the CPU wildcard is requested")
+        {
+            nvvsCommon.entityIds = "cpu:*";
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
+
+            parser.PrepareEntitySets(dcgmHandle, mockDcgmOps);
+
+            THEN("a CPU set with the hostengine CPUs is published")
             {
                 auto &sets = parser.GetEntitySets();
                 REQUIRE(sets.size() == 1);
-                CHECK(sets[0]->GetEntityGroup() == DCGM_FE_GPU);
-                CHECK(sets[0]->GetEntityIds().empty());
-                CHECK(nvvsCommon.desiredTest.contains("Long"));
+                CHECK(sets[0]->GetEntityGroup() == DCGM_FE_CPU);
+                CHECK(sets[0]->GetEntityIds() == c_cpuIds);
+            }
+        }
+
+        WHEN("all CPUs are requested explicitly")
+        {
+            nvvsCommon.entityIds = "cpu:1,cpu:0";
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
+
+            parser.PrepareEntitySets(dcgmHandle, mockDcgmOps);
+
+            THEN("a CPU set with the requested CPUs is published")
+            {
+                auto &sets = parser.GetEntitySets();
+                REQUIRE(sets.size() == 1);
+                CHECK(sets[0]->GetEntityGroup() == DCGM_FE_CPU);
+                CHECK(sets[0]->GetEntityIds() == c_cpuIds);
+            }
+        }
+
+        WHEN("only a subset of the CPUs is requested")
+        {
+            nvvsCommon.entityIds = "cpu:0";
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
+
+            THEN("the selection is rejected because it does not cover every CPU")
+            {
+                CHECK_THROWS_MATCHES(
+                    parser.PrepareEntitySets(dcgmHandle, mockDcgmOps),
+                    std::runtime_error,
+                    Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("does not align with system")));
+                CHECK(parser.GetEntitySets().empty());
+            }
+        }
+    }
+
+    GIVEN("a hostengine that reports no CPUs")
+    {
+        WHEN("the CPU wildcard is requested")
+        {
+            nvvsCommon.entityIds = "cpu:*";
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
+
+            parser.PrepareEntitySets(dcgmHandle, mockDcgmOps);
+
+            THEN("no CPU set is published")
+            {
+                CHECK(parser.GetEntitySets().empty());
+            }
+        }
+
+        WHEN("a CPU is requested explicitly")
+        {
+            nvvsCommon.entityIds = "cpu:0";
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
+
+            THEN("the selection is rejected as unsupported")
+            {
+                CHECK_THROWS_MATCHES(
+                    parser.PrepareEntitySets(dcgmHandle, mockDcgmOps),
+                    std::runtime_error,
+                    Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("Only support Nvidia CPUs")));
+                CHECK(parser.GetEntitySets().empty());
+            }
+        }
+    }
+
+    GIVEN("a hostengine whose CPU query fails")
+    {
+        mockDcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_CPU, 0 }));
+        dcgmHandle_t const c_unknownHandle = dcgmHandle + 1;
+
+        WHEN("a CPU is requested explicitly")
+        {
+            nvvsCommon.entityIds = "cpu:0";
+            ConfigFileParser_v2 parser(nvvsCommon, "", fc);
+
+            THEN("the selection is rejected as unsupported")
+            {
+                CHECK_THROWS_MATCHES(
+                    parser.PrepareEntitySets(c_unknownHandle, mockDcgmOps),
+                    std::runtime_error,
+                    Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("Only support Nvidia CPUs")));
+                CHECK(parser.GetEntitySets().empty());
             }
         }
     }

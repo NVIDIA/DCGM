@@ -28,3 +28,13 @@ install(
     PROGRAMS "systemd/nvidia-dcgm-multinode-diagnostics-generator.sh"
     DESTINATION "lib/systemd/system-generators"
     COMPONENT Multinode)
+
+install(
+    FILES "dcgm-policy.schema.yaml"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/${PROJECT_NAME}"
+    COMPONENT libdcgmmodulepolicy)
+
+install(
+    FILES "dcgm-policy.schema.yaml"
+    DESTINATION "${DCGM_TESTS_INSTALL_DIR}"
+    COMPONENT Tests)

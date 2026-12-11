@@ -29,7 +29,7 @@
 #include "PluginCommon.h"
 #include "PluginDevice.h"
 #include <CudaCommon.h>
-#include <CudaCommonAnyPtr.hpp>
+#include <CudaCommonAnyRef.hpp>
 #include <CudaCommonAnyUniquePtr.hpp>
 
 #include <CublasOpsAnyUniquePtr.hpp>
@@ -55,7 +55,7 @@
 class CPDevice : public PluginDevice
 {
 public:
-    CublasOpsAnyPtr cublasOps;
+    CublasOpsAnyRef cublasOps;
     /* Power details */
     double maxPowerTarget; /* Maximum power we can target in watts */
 
@@ -94,7 +94,7 @@ public:
 
     bool m_lowPowerLimit;
 
-    CPDevice(DcgmNs::DcgmOpsAnyPtr dcgmOps, CudaOpsAnyPtr cudaOps, CublasOpsAnyPtr cublasOps)
+    CPDevice(DcgmNs::DcgmOpsAnyRef const &dcgmOps, CudaOpsAnyRef const &cudaOps, CublasOpsAnyRef const &cublasOps)
         : PluginDevice(dcgmOps, cudaOps)
         , cublasOps(cublasOps)
         , maxPowerTarget(0)
@@ -117,10 +117,10 @@ public:
              unsigned int ndi,
              const char *pciBusId,
              Plugin *p,
-             DcgmNs::DcgmOpsAnyPtr dcgmOps,
+             DcgmNs::DcgmOpsAnyRef const &dcgmOps,
              dcgmHandle_t handle,
-             CudaOpsAnyPtr cudaOps,
-             CublasOpsAnyPtr cublasOps)
+             CudaOpsAnyRef const &cudaOps,
+             CublasOpsAnyRef const &cublasOps)
         : PluginDevice(testName, ndi, pciBusId, p, dcgmOps, handle, cudaOps)
         , cublasOps(cublasOps)
         , maxPowerTarget(0)
@@ -143,17 +143,17 @@ public:
     {
         if (allocatedCublasHandle)
         {
-            cublasOps->cublasDestroy_v2(cublasHandle);
+            cublasOps.cublasDestroy_v2(cublasHandle);
             cublasHandle          = 0;
             allocatedCublasHandle = 0;
         }
 
         for (int i = 0; i < NcudaStreams; i++)
         {
-            cudaError_t cuSt = cudaOps->cudaStreamDestroy(cudaStream[i]);
+            cudaError_t cuSt = cudaOps.cudaStreamDestroy(cudaStream[i]);
             if (cuSt != cudaSuccess)
             {
-                DCGM_LOG_ERROR << "cudaStreamDestroy returned " << cudaOps->cudaGetErrorString(cuSt) << " at index "
+                DCGM_LOG_ERROR << "cudaStreamDestroy returned " << cudaOps.cudaGetErrorString(cuSt) << " at index "
                                << i;
             }
         }
@@ -162,12 +162,12 @@ public:
 
         if (deviceA)
         {
-            cudaOps->cudaFree(deviceA);
+            cudaOps.cudaFree(deviceA);
             deviceA = 0;
         }
         if (deviceB)
         {
-            cudaOps->cudaFree(deviceB);
+            cudaOps.cudaFree(deviceB);
             deviceB = 0;
         }
 
@@ -175,19 +175,19 @@ public:
         {
             if (deviceC[i])
             {
-                cudaOps->cudaFree(deviceC[i]);
+                cudaOps.cudaFree(deviceC[i]);
                 deviceC[i] = 0;
             }
         }
 
         if (deviceA_fp16)
         {
-            cudaOps->cudaFree(deviceA_fp16);
+            cudaOps.cudaFree(deviceA_fp16);
             deviceA_fp16 = 0;
         }
         if (deviceB_fp16)
         {
-            cudaOps->cudaFree(deviceB_fp16);
+            cudaOps.cudaFree(deviceB_fp16);
             deviceB_fp16 = 0;
         }
 
@@ -195,7 +195,7 @@ public:
         {
             if (deviceC_fp16[i])
             {
-                cudaOps->cudaFree(deviceC_fp16[i]);
+                cudaOps.cudaFree(deviceC_fp16[i]);
                 deviceC_fp16[i] = 0;
             }
         }
@@ -212,7 +212,7 @@ public:
                   CudaOpsAnyUniquePtr cudaOps,
                   CublasOpsAnyUniquePtr cublasOps,
                   CudaCommonAnyUniquePtr cudaCommon,
-                  NvvsCommon *nvvsCommon);
+                  NvvsCommon &nvvsCommon);
     ~ConstantPower();
 
     /*************************************************************************/

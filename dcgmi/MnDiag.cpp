@@ -204,7 +204,7 @@ PairSummary ParsePairSummary(std::string_view auxData)
 } //namespace
 
 /*****************************************************************************/
-MnDiag::MnDiag(std::string_view hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+MnDiag::MnDiag(std::string_view hostname, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
     , m_hostName(hostname)
 {}
@@ -231,6 +231,7 @@ dcgmReturn_t MnDiag::RunStartMnDiag(dcgmHandle_t handle)
     // Initialize response
     memset(&response, 0, sizeof(response));
     response.version = dcgmMnDiagResponse_version2;
+    g_mndiagSignalExit.store(false, std::memory_order_relaxed);
 
     // Setup signal handlers
     if (auto ret = DcgmNs::Dcgmi::InstallSigHandlers(
@@ -254,7 +255,7 @@ dcgmReturn_t MnDiag::RunStartMnDiag(dcgmHandle_t handle)
         if (result == DCGM_ST_TIMEOUT)
         {
             // If there was a timeout, we attempt to stop the launched diagnostic before returning.
-            if (dcgmReturn_t ret = m_dcgmOps->dcgmStopMnDiagnostic(handle); ret != DCGM_ST_OK)
+            if (dcgmReturn_t ret = m_dcgmOps.dcgmStopMnDiagnostic(handle); ret != DCGM_ST_OK)
             {
                 errMsg += "\nError: Could not stop the launched multi-node diagnostic.";
                 log_error("There was an error stopping the launched multi-node diagnostic. Return: {}", ret);
@@ -285,7 +286,12 @@ dcgmReturn_t MnDiag::ExecuteMnDiagOnServer(dcgmHandle_t handle, dcgmMnDiagRespon
     mndiag_stopDiagOnSignal.store(true, std::memory_order_relaxed);
 
     // Start the multi-node diagnostic
-    rmde->Start();
+    if (rmde->Start() != 0)
+    {
+        mndiag_stopDiagOnSignal.store(false, std::memory_order_relaxed);
+        log_error("Unable to start the multi-node diagnostic worker thread.");
+        return DCGM_ST_GENERIC_ERROR;
+    }
 
     while (1)
     {
@@ -293,6 +299,7 @@ dcgmReturn_t MnDiag::ExecuteMnDiagOnServer(dcgmHandle_t handle, dcgmMnDiagRespon
         // even if a termination signal arrived simultaneously
         if (rmde->HasExited())
         {
+            rmde->Wait(0);
             result   = rmde->GetResult();
             response = rmde->GetResponse();
             break;
@@ -300,8 +307,17 @@ dcgmReturn_t MnDiag::ExecuteMnDiagOnServer(dcgmHandle_t handle, dcgmMnDiagRespon
         else if (g_mndiagSignalExit.load(std::memory_order_relaxed))
         {
             AbortMnDiag ad(m_hostName, m_dcgmOps);
-            ad.Execute();
-            rmde->Stop();
+            if (dcgmReturn_t ret = ad.Execute(); ret != DCGM_ST_OK)
+            {
+                log_error("Unable to stop the multi-node diagnostic. Disconnecting the original request. Return: {}",
+                          ret);
+                if (dcgmReturn_t disconnectRet = m_dcgmOps.dcgmDisconnect(handle); disconnectRet != DCGM_ST_OK)
+                {
+                    log_error("Unable to disconnect the interrupted multi-node diagnostic request. Return: {}",
+                              disconnectRet);
+                }
+            }
+            rmde->StopAndWait(0);
             result = DCGM_ST_GENERIC_ERROR;
             break;
         }
@@ -330,7 +346,10 @@ void MnDiag::HelperDisplayFailureMessage(std::string_view errMsg,
     else
     {
         std::cout << errMsg << std::endl;
-        HelperDisplayAsCli(response, true);
+        if (response.numTests > 0)
+        {
+            HelperDisplayAsCli(response, true);
+        }
     }
 
     if (result != DCGM_ST_OK)
@@ -948,7 +967,7 @@ dcgmReturn_t MnDiag::HelperDisplayErrorSummary(dcgmMnDiagResponse_v2 const &resp
 /*****************************************************************************/
 RemoteMnDiagExecutor::RemoteMnDiagExecutor(dcgmHandle_t handle,
                                            dcgmRunMnDiag_v2 const &drmnd,
-                                           DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                           DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
     , m_handle(handle)
     , m_drmnd(drmnd)
@@ -962,7 +981,7 @@ RemoteMnDiagExecutor::RemoteMnDiagExecutor(dcgmHandle_t handle,
 /*****************************************************************************/
 void RemoteMnDiagExecutor::run()
 {
-    m_result = m_dcgmOps->dcgmRunMnDiagnostic(m_handle, &m_drmnd, m_response.get());
+    m_result = m_dcgmOps.dcgmRunMnDiagnostic(m_handle, &m_drmnd, m_response.get());
 }
 
 /*****************************************************************************/
@@ -981,7 +1000,7 @@ dcgmMnDiagResponse_v2 const &RemoteMnDiagExecutor::GetResponse() const
 StartMnDiag::StartMnDiag(std::string_view hostname,
                          dcgmRunMnDiag_v2 const &drmnd,
                          bool jsonOutput,
-                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                         DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , m_mndiagObj(hostname, dcgmOps)
 {
@@ -1003,7 +1022,7 @@ dcgmReturn_t StartMnDiag::DoExecuteConnectionFailure(dcgmReturn_t connectionStat
 }
 
 /*****************************************************************************/
-AbortMnDiag::AbortMnDiag(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+AbortMnDiag::AbortMnDiag(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
 {
     m_hostName = std::move(hostname);
@@ -1012,5 +1031,5 @@ AbortMnDiag::AbortMnDiag(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
 /*****************************************************************************/
 dcgmReturn_t AbortMnDiag::DoExecuteConnected()
 {
-    return m_dcgmOps->dcgmStopMnDiagnostic(m_dcgmHandle);
+    return m_dcgmOps.dcgmStopMnDiagnostic(m_dcgmHandle);
 }

@@ -97,12 +97,33 @@ class Managers:
                 item.item.start(kwargs, item.kwargs)
 
     # Call reset methods.
+    #
+    # A test may stop the hostengine, and the manager that restarts it and
+    # replaces kwargs['handle'] may be registered after managers that need a
+    # live handle to reset. So a reset that fails because the connection is no
+    # longer valid is retried once, after the other managers have been reset.
     @classmethod
     def Reset(cls, kwargs):
-        for name, item in cls.items.items():
+        # Not at the top of the file, as dcgm_structs leads back to this one.
+        import dcgm_structs
+
+        connectionNotValid = dcgm_structs.dcgmExceptionClass(
+            dcgm_structs.DCGM_ST_CONNECTION_NOT_VALID)
+        retries = []
+
+        for name, item in list(cls.items.items()):
             if item and item.item:
                 logger.debug(f"fast_run_utils.Managers resetting {name}.")
-                item.item.reset(kwargs, item.kwargs)
+                try:
+                    item.item.reset(kwargs, item.kwargs)
+                except connectionNotValid:
+                    logger.debug(
+                        f"fast_run_utils.Managers will retry resetting {name}, as the connection is not valid.")
+                    retries.append((name, item))
+
+        for name, item in retries:
+            logger.debug(f"fast_run_utils.Managers retrying resetting {name}.")
+            item.item.reset(kwargs, item.kwargs)
 
     # This should be called if an amortized decorator throws an exception.
     # All decorators should cleanup after themselves in that case.

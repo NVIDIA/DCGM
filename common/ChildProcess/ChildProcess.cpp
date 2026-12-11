@@ -30,6 +30,8 @@
 #include <DcgmLogging.h>
 #include <Defer.hpp>
 #include <FileHandle.hpp>
+#include <LogHelpers.h>
+#include <ProcFdCloseOnExec.hpp>
 #include <UserCredentials.hpp>
 
 #include <algorithm>
@@ -39,17 +41,29 @@
 #include <boost/asio/thread_pool.hpp>
 #include <boost/process.hpp>
 #include <boost/process/extend.hpp>
+#include <cassert>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <fcntl.h>
+#include <fmt/ranges.h>
 #include <latch>
 #include <set>
 #include <stdexcept>
-#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
+// Older sysroot headers lack the macro. The number is shared by all architectures that use the unified syscall table
+// (x86_64, aarch64).
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+
+#ifndef CLOSE_RANGE_CLOEXEC
+#define CLOSE_RANGE_CLOEXEC 4U
+#endif
 
 namespace DcgmNs::Common::Subprocess
 {
@@ -102,6 +116,25 @@ ChildProcessFds BuildChildProcessAllowedFds(ChildProcessFds allowedFds, ChildPro
     allowedFds.insert(additionalFds.begin(), additionalFds.end());
     return allowedFds;
 }
+
+namespace
+{
+
+    std::string FormatChildProcessCommandForLog(boost::filesystem::path const &executable,
+                                                std::vector<std::string> const &args)
+    {
+        std::vector<std::string> formattedArgs;
+        formattedArgs.reserve(args.size());
+        for (auto const &arg : args)
+        {
+            formattedArgs.emplace_back(DcgmNs::Logging::QuoteAndEscapeLogString(arg));
+        }
+        return fmt::format("executable={} args=[{}]",
+                           DcgmNs::Logging::QuoteAndEscapeLogString(executable.string()),
+                           fmt::join(formattedArgs, ", "));
+    }
+
+} // namespace
 
 namespace detail
 {
@@ -175,7 +208,7 @@ namespace detail
         ::_exit(EXIT_FAILURE);
     }
 
-} //namespace detail
+} // namespace detail
 
 void ChannelTimeoutState::Arm(std::chrono::milliseconds duration, TimePoint now)
 {
@@ -507,58 +540,57 @@ struct ChildProcess::Impl
         }
     }
 
-    static std::optional<int> GetMaxFileDescriptor()
+    /**
+     * Mark every descriptor outside allowedFds close-on-exec using close_range(2).
+     *
+     * This is O(allowedFds) syscalls regardless of RLIMIT_NOFILE, which can be ~2^31 in containers. Marking instead of
+     * closing keeps descriptors that launch machinery may still need to report exec failure usable until exec.
+     * Runs post-fork in the child; only async-signal-safe calls are used.
+     *
+     * @pre allowedFds contains no negative descriptors.
+     * @return true if every range was applied, false if the caller must fall back to /proc/self/fd (for example
+     *         ENOSYS, or EINVAL on kernels that lack CLOSE_RANGE_CLOEXEC).
+     */
+    static bool CloseFdsExceptWithCloseRange(ChildProcessFds const &allowedFds) noexcept
     {
-        rlimit limit {};
-        if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY)
+        assert(allowedFds.empty() || *allowedFds.begin() >= 0);
+
+        // Marks the descriptors strictly between lowerBound and upperBound. long long keeps the arithmetic from
+        // overflowing for any int descriptor and for the UINT_MAX sentinel used below.
+        auto markRange = [](long long lowerBound, long long upperBound) {
+            return (upperBound - lowerBound > 1) ? (0
+                                                    == ::syscall(__NR_close_range,
+                                                                 static_cast<unsigned int>(lowerBound + 1),
+                                                                 static_cast<unsigned int>(upperBound - 1),
+                                                                 CLOSE_RANGE_CLOEXEC))
+                                                 : true;
+        };
+
+        bool success         = true;
+        long long lowerBound = -1;
+
+        for (int const upperBound : allowedFds)
         {
-            return limit.rlim_cur > static_cast<rlim_t>(INT_MAX) ? INT_MAX : static_cast<int>(limit.rlim_cur);
+            success &= markRange(lowerBound, upperBound);
+            lowerBound = upperBound;
         }
 
-        auto const openMax = ::sysconf(_SC_OPEN_MAX);
-        if (openMax > 0)
-        {
-            return openMax > INT_MAX ? INT_MAX : static_cast<int>(openMax);
-        }
-
-        return std::nullopt;
+        return success && markRange(lowerBound, static_cast<long long>(UINT_MAX) + 1);
     }
 
     static void CloseFdsExcept(ChildProcessFds const &allowedFds)
     {
-        auto const maxFd = GetMaxFileDescriptor();
-        if (!maxFd.has_value())
+        auto const isAllowed = [&allowedFds](int fd) {
+            return allowedFds.contains(fd);
+        };
+        if (CloseFdsExceptWithCloseRange(allowedFds)
+            || DcgmNs::Utils::MarkOpenFdsCloseOnExecViaProcSelfFd(isAllowed).has_value())
         {
-            detail::ExitExecSetupFailure("Unable to determine child fd close bound [", "getrlimit/sysconf unavailable");
+            return;
         }
-        for (int fd = 0; fd < *maxFd; ++fd)
-        {
-            if (allowedFds.contains(fd))
-            {
-                continue;
-            }
-            auto const flags = ::fcntl(fd, F_GETFD);
-            if (flags < 0)
-            {
-                if (errno == EBADF)
-                {
-                    continue;
-                }
-                detail::ExitExecSetupFailure("Unable to inspect child fd [", fd);
-            }
-            /*
-             * Close-on-exec descriptors cannot leak into the final child image,
-             * but launch machinery may still need them to report exec failure.
-             */
-            if ((flags & FD_CLOEXEC) != 0)
-            {
-                continue;
-            }
-            if (::close(fd) != 0 && errno != EBADF)
-            {
-                detail::ExitExecSetupFailure("Unable to close child fd [", fd);
-            }
-        }
+
+        detail::ExitExecSetupFailure("Unable to mark child fds close-on-exec [",
+                                     "close_range and /proc/self/fd failed");
     }
 
     static auto FdProcess(ChildProcess::Impl &self, int fd) -> boost::asio::awaitable<int>
@@ -736,7 +768,6 @@ struct ChildProcess::Impl
                         std::unique_lock<std::mutex> lock(self->lockProcessStatus);
                         self->running.store(false, std::memory_order_relaxed);
                         self->exited.store(true, std::memory_order_relaxed);
-                        self->pid            = -1;
                         self->exitCode       = self->process.exit_code();
                         self->nativeExitCode = self->process.native_exit_code();
                     }
@@ -766,10 +797,21 @@ struct ChildProcess::Impl
                                         bp::extend::on_success(bp_on_success),
                                         ioContext.Get());
                 }
+                {
+                    // Publish the launch identity before yielding the IoContext thread; an immediately exiting child
+                    // may dispatch bp_on_exit as soon as this handler returns.
+                    std::unique_lock<std::mutex> lock(lockProcessStatus);
+                    pid = process.id();
+                    running.store(true, std::memory_order_relaxed);
+                }
             }
             catch (bp::process_error const &e)
             {
                 log_error("Child process {} failed to launch, error: {}", executable.string(), e.what());
+                {
+                    std::unique_lock<std::mutex> lock(lockProcessStatus);
+                    pid = -1;
+                }
 
                 // If a child was forked before exec failed, our on_exec_setup wrote the child's
                 // pid to pidPipeWrite. By the time we get here, the child has finished writing
@@ -808,16 +850,7 @@ struct ChildProcess::Impl
             return;
         }
 
-        log_info("Process {} spawned with pid: {}", executable.string(), process.id());
-        {
-            std::unique_lock<std::mutex> lock(lockProcessStatus);
-            // If the process has not already exited, update the following
-            if (!exited.load(std::memory_order_relaxed))
-            {
-                running.store(true, std::memory_order_relaxed);
-                pid = process.id();
-            }
-        }
+        log_info("Process {} spawned with pid: {}", executable.string(), GetPid().value_or(-1));
 
         for (auto const &[fd, channel] : channels)
         {
@@ -931,7 +964,7 @@ struct ChildProcess::Impl
     std::optional<pid_t> GetPid() const
     {
         std::unique_lock<std::mutex> lock(lockProcessStatus);
-        if (!running.load(std::memory_order_relaxed))
+        if (pid <= 0)
         {
             return std::nullopt;
         }
@@ -1014,6 +1047,7 @@ struct ChildProcess::Impl
 
     boost::filesystem::path executable;
     std::vector<std::string> args;
+    bool commandLineLoggingEnabled = false;
     std::optional<std::string> userName;
     boost::process::environment environment;
     std::optional<ChildProcessFds> allowedFds;
@@ -1085,6 +1119,10 @@ void ChildProcess::GetStdOutBuffer(fmt::memory_buffer &outString, bool block)
 void ChildProcess::Run()
 {
     Validate();
+    if (m_impl->commandLineLoggingEnabled)
+    {
+        log_debug("Launching child process {}", FormatChildProcessCommandForLog(m_impl->executable, m_impl->args));
+    }
     m_impl->runStarted.store(true, std::memory_order_relaxed);
     m_impl->Run();
 }
@@ -1106,10 +1144,12 @@ void ChildProcess::Create(IoContext &ioContext,
                           std::optional<std::string> const &userName,
                           std::optional<int> channelFd,
                           ChildProcessEnvironmentMode environmentMode,
-                          std::optional<ChildProcessFds> const &allowedFds)
+                          std::optional<ChildProcessFds> const &allowedFds,
+                          bool commandLineLoggingEnabled)
 {
-    m_impl             = std::make_unique<ChildProcess::Impl>(ioContext);
-    m_impl->executable = executable;
+    m_impl                            = std::make_unique<ChildProcess::Impl>(ioContext);
+    m_impl->executable                = executable;
+    m_impl->commandLineLoggingEnabled = commandLineLoggingEnabled;
 
     if (args.has_value())
     {

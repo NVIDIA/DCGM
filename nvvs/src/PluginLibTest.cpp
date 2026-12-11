@@ -17,6 +17,7 @@
 #include "PluginLibTest.h"
 #include "DcgmStringHelpers.h"
 #include "NvvsCommon.h"
+#include "PluginStrings.h"
 #include "ResultHelpers.h"
 #include "dcgm_structs.h"
 
@@ -109,7 +110,28 @@ nvvsPluginResult_t PluginLibTest::GetResult() const
         return NVVS_RESULT_SKIP;
     }
 
-    return DcgmResultToNvvsResult(GetOverallDiagResult(m_entityResult));
+    auto result = GetOverallDiagResult(m_entityResult);
+    if (m_testName == NIC_EUD_PLUGIN_NAME && m_auxData)
+    {
+        try
+        {
+            auto const &auxData = std::any_cast<Json::Value const &>(*m_auxData);
+            if (auto const auxResult = GetNicEudAuxResult(auxData); auxResult)
+            {
+                result = CombineDiagResults(result, *auxResult);
+            }
+            else
+            {
+                log_error("Ignoring invalid or missing NIC EUD auxiliary result for test [{}].", m_testName);
+            }
+        }
+        catch (std::bad_any_cast const &)
+        {
+            log_error("Ignoring NIC EUD auxiliary data with an unexpected type for test [{}].", m_testName);
+        }
+    }
+
+    return DcgmResultToNvvsResult(result);
 }
 
 dcgm_field_entity_group_t PluginLibTest::GetTargetEntityGroup() const

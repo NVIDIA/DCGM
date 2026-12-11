@@ -20,12 +20,20 @@
 #include "DcgmPolicyUtils.h"
 #include "dcgm_policy_structs.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include <timelib.h>
+
+struct DcgmPolicyEntity
+{
+    dcgm_field_entity_group_t entityGroupId; //!< Entity group for the stable component identity.
+    dcgm_field_eid_t entityId;               //!< Current runtime entity ID, or DCGM_ENTITY_ID_BAD if unavailable.
+    std::array<char, NVML_DEVICE_UUID_V2_BUFFER_SIZE> componentUuid; //!< Stable component UUID.
+};
 
 class DcgmPolicy
 {
@@ -48,7 +56,7 @@ public:
                double value,
                double threshold,
                dcgmPolicyOperator_t policyOperator,
-               std::vector<dcgmGroupEntityPair_t> entities,
+               std::vector<DcgmPolicyEntity> entities,
                unsigned int channelMask,
                dcgmPolicyState_t state,
                unsigned int rateLimit)
@@ -95,7 +103,7 @@ public:
                double value,
                double threshold,
                dcgmPolicyOperator_t policyOperator,
-               std::vector<dcgmGroupEntityPair_t> entities,
+               std::vector<DcgmPolicyEntity> entities,
                unsigned int channelMask,
                dcgmPolicyState_t state,
                unsigned int rateLimit,
@@ -179,7 +187,7 @@ public:
      *
      * @return Vector of target entities.
      */
-    [[nodiscard]] std::vector<dcgmGroupEntityPair_t> const &GetEntities() const;
+    [[nodiscard]] std::vector<DcgmPolicyEntity> const &GetEntities() const;
 
     /**
      * Get the channel mask
@@ -254,7 +262,7 @@ private:
     double m_value;
     double m_threshold;
     dcgmPolicyOperator_t m_operator;
-    std::vector<dcgmGroupEntityPair_t> m_entities;
+    std::vector<DcgmPolicyEntity> m_entities;
     unsigned int m_channelMask;
     dcgmPolicyState_t m_state;
     std::chrono::seconds m_rateLimit;

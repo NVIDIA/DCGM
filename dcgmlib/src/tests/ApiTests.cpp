@@ -17,6 +17,7 @@
 #include <DcgmRequest.h>
 #include <DcgmStatus.h>
 #include <DcgmStringHelpers.h>
+#include <DcgmStructConversions.hpp>
 #include <Defer.hpp>
 #include <UniquePtrUtil.h>
 #include <config/dcgm_config_structs.h>
@@ -33,6 +34,7 @@
 #include <introspect/dcgm_introspect_structs.h>
 #include <mndiag/dcgm_mndiag_structs.hpp>
 #include <mocks/MockModuleSendFake.hpp>
+#include <nvcmvalue.h>
 #include <policy/dcgm_policy_structs.h>
 #include <profiling/dcgm_profiling_structs.h>
 #include <sysmon/dcgm_sysmon_structs.h>
@@ -41,13 +43,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <climits>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 dcgmGpuTopologyLevel_t GetSlowestPath(dcgmTopology_t &topology);
@@ -159,7 +164,7 @@ dcgmReturn_t helperHealthSetV3(dcgmHandle_t dcgmHandle, dcgmHealthSetParams_v2 c
 dcgmReturn_t helperHealthGet(dcgmHandle_t dcgmHandle, dcgmGpuGrp_t groupId, dcgmHealthSystems_t *systems);
 dcgmReturn_t helperHealthGetSupportedSystems(dcgmHandle_t dcgmHandle, dcgmHealthSupportedSystems_t *supportedSystems);
 dcgmReturn_t helperActionManager(dcgmHandle_t dcgmHandle,
-                                 dcgmRunDiag_v10 *drd,
+                                 dcgmRunDiag_v12 *drd,
                                  dcgmPolicyAction_t action,
                                  dcgmDiagResponse_v12 *response);
 dcgmReturn_t helperStopDiag(dcgmHandle_t dcgmHandle);
@@ -169,7 +174,6 @@ extern "C" dcgmReturn_t dcgmInjectEntityFieldValueToNvml(dcgmHandle_t dcgmHandle
                                                          dcgm_field_entity_group_t entityGroupId,
                                                          dcgm_field_eid_t entityId,
                                                          dcgmInjectFieldValue_t *value);
-extern "C" dcgmReturn_t dcgmCreateNvmlInjectionGpu(dcgmHandle_t dcgmHandle, unsigned int index);
 #ifdef INJECTION_LIBRARY_AVAILABLE
 extern "C" dcgmReturn_t dcgmInjectNvmlDevice(dcgmHandle_t dcgmHandle,
                                              unsigned int gpuId,
@@ -593,7 +597,7 @@ SCENARIO("DcgmApi: helper validation rejects bad inputs before dispatch")
             {
                 CHECK(helperConfigSet(handle, groupId, nullptr, 0) == DCGM_ST_BADPARAM);
 
-                config.version = 0;
+                config.version = GENERATE(0U, dcgmConfig_version1);
                 CHECK(helperConfigSet(handle, groupId, &config, 0) == DCGM_ST_VER_MISMATCH);
 
                 CHECK(helperConfigGet(handle, groupId, DCGM_CONFIG_CURRENT_STATE, 1, nullptr, 0) == DCGM_ST_BADPARAM);
@@ -605,7 +609,7 @@ SCENARIO("DcgmApi: helper validation rejects bad inputs before dispatch")
                 CHECK(helperConfigGet(handle, groupId, DCGM_CONFIG_CURRENT_STATE, configCount, configs.data(), 0)
                       == DCGM_ST_VER_MISMATCH);
                 configs[1].version = dcgmConfig_version;
-                configs[0].version = 0;
+                configs[0].version = config.version;
                 CHECK(helperConfigGet(handle, groupId, DCGM_CONFIG_CURRENT_STATE, 1, configs.data(), 0)
                       == DCGM_ST_VER_MISMATCH);
 
@@ -1117,6 +1121,7 @@ TEST_CASE("DcgmApi: public entry points validate parameters after dcgmInit")
         CHECK(dcgmHealthGet(handle, groupId, nullptr) == DCGM_ST_BADPARAM);
         CHECK(dcgmHealthGetSupportedSystems(handle, nullptr) == DCGM_ST_BADPARAM);
         CHECK(dcgmHealthSet_v3(handle, nullptr) == DCGM_ST_BADPARAM);
+        CHECK(dcgmHealthClearXidHistory(handle, nullptr, 1) == DCGM_ST_BADPARAM);
         CHECK(dcgmHealthCheck(handle, groupId, nullptr) == DCGM_ST_BADPARAM);
         CHECK(dcgmActionValidate_v2(handle, nullptr, &diagResponse) == DCGM_ST_BADPARAM);
         CHECK(dcgmActionValidate_v2(handle, &runDiag, nullptr) == DCGM_ST_BADPARAM);
@@ -1232,6 +1237,8 @@ TEST_CASE("DcgmApi: public entry points validate parameters after dcgmInit")
         CHECK(dcgmPolicyGetViolations(handle, 0, policyViolations, nullptr) == DCGM_ST_BADPARAM);
         CHECK(dcgmPolicyImport(handle, nullptr) == DCGM_ST_BADPARAM);
         CHECK(dcgmPolicyImport(handle, emptyPath) == DCGM_ST_BADPARAM);
+        CHECK(dcgmPolicyImport_v2(handle, nullptr, nullptr, nullptr) == DCGM_ST_BADPARAM);
+        CHECK(dcgmPolicyImport_v2(handle, emptyPath, nullptr, nullptr) == DCGM_ST_BADPARAM);
         CHECK(dcgmPolicyRegister_v3(handle, 0, 0, nullptr, 0) == DCGM_ST_BADPARAM);
 
         CHECK(dcgmPolicyDelete(handle, 0, 0, 0) == DCGM_ST_BADPARAM);
@@ -1484,7 +1491,7 @@ SCENARIO("DcgmApi: helpers reject invalid local inputs and preserve caller buffe
         WHEN("the FV1 conversion helper is called")
         {
             auto ret = helperGetMultipleValuesForFieldFV1s(
-                handle, DCGM_FE_GPU, 0, DCGM_FI_MAX_FIELDS, &count, 0, 0, DCGM_ORDER_ASCENDING, values);
+                handle, DCGM_FE_GPU, 0, DCGM_FI_SYSTEM_FIELD_MAX_IDS, &count, 0, 0, DCGM_ORDER_ASCENDING, values);
 
             THEN("the field is rejected locally, the count is consumed, and output values are cleared")
             {
@@ -1505,7 +1512,8 @@ SCENARIO("DcgmApi: helpers reject invalid local inputs and preserve caller buffe
             THEN("both paths return bad parameters before module dispatch")
             {
                 CHECK(helperWatchFieldValue(handle, 0, 0, 1000, 10.0, 1) == DCGM_ST_BADPARAM);
-                CHECK(helperWatchFieldValue(handle, 0, DCGM_FI_MAX_FIELDS, 1000, 10.0, 1) == DCGM_ST_BADPARAM);
+                CHECK(helperWatchFieldValue(handle, 0, DCGM_FI_SYSTEM_FIELD_MAX_IDS, 1000, 10.0, 1)
+                      == DCGM_ST_BADPARAM);
             }
         }
     }
@@ -2110,11 +2118,15 @@ SCENARIO("DcgmApi: helper envelopes validate local-only failure cases")
                 = dcgmPolicyRegister_v2(handle, groupId, DCGM_POLICY_COND_DBE, nullptr, 0);
             auto const unregisterInvalidConditionRet
                 = dcgmPolicyUnregister(handle, groupId, static_cast<dcgmPolicyCondition_t>(0));
-            auto const healthSetNullRet     = dcgmHealthSet_v2(handle, nullptr);
-            auto const strictSetNullRet     = dcgmHealthSet_v3(handle, nullptr);
-            auto const healthSetBadGroupRet = dcgmHealthSet(handle, DCGM_GROUP_NULL, systems);
-            auto const healthGetNullRet     = dcgmHealthGet(handle, groupId, nullptr);
-            auto const supportedNullRet     = dcgmHealthGetSupportedSystems(handle, nullptr);
+            auto const healthSetNullRet        = dcgmHealthSet_v2(handle, nullptr);
+            auto const strictSetNullRet        = dcgmHealthSet_v3(handle, nullptr);
+            auto const healthSetBadGroupRet    = dcgmHealthSet(handle, DCGM_GROUP_NULL, systems);
+            auto const healthGetNullRet        = dcgmHealthGet(handle, groupId, nullptr);
+            auto const supportedNullRet        = dcgmHealthGetSupportedSystems(handle, nullptr);
+            auto const clearXidNullGpuIdsRet   = dcgmHealthClearXidHistory(handle, nullptr, 1);
+            unsigned int const gpuIds[1]       = { 0 };
+            auto const clearXidZeroCountRet    = dcgmHealthClearXidHistory(handle, gpuIds, 0);
+            auto const clearXidTooManyCountRet = dcgmHealthClearXidHistory(handle, gpuIds, DCGM_MAX_NUM_DEVICES + 1);
 
             THEN("public entry points report local validation failures consistently")
             {
@@ -2125,6 +2137,9 @@ SCENARIO("DcgmApi: helper envelopes validate local-only failure cases")
                 CHECK(healthSetBadGroupRet != DCGM_ST_OK);
                 CHECK(healthGetNullRet == DCGM_ST_BADPARAM);
                 CHECK(supportedNullRet == DCGM_ST_BADPARAM);
+                CHECK(clearXidNullGpuIdsRet == DCGM_ST_BADPARAM);
+                CHECK(clearXidZeroCountRet == DCGM_ST_BADPARAM);
+                CHECK(clearXidTooManyCountRet == DCGM_ST_BADPARAM);
             }
         }
     }
@@ -2158,7 +2173,45 @@ SCENARIO("DcgmApi: helper envelopes validate local-only failure cases")
 }
 
 
-SCENARIO("DcgmApi: diagnostic helper validates version compatibility before dispatch")
+class DiagRequestTestFixture
+{
+protected:
+    using Request = std::variant<dcgmRunDiag_v7, dcgmRunDiag_v8, dcgmRunDiag_v9, dcgmRunDiag_v10, dcgmRunDiag_v12>;
+
+    static Request MakeRequest(unsigned int version)
+    {
+        Request request;
+        switch (version)
+        {
+            case dcgmRunDiag_version7:
+                request.emplace<dcgmRunDiag_v7>();
+                break;
+            case dcgmRunDiag_version8:
+                request.emplace<dcgmRunDiag_v8>();
+                break;
+            case dcgmRunDiag_version9:
+                request.emplace<dcgmRunDiag_v9>();
+                break;
+            case dcgmRunDiag_version10:
+            case dcgmRunDiag_version11:
+                request.emplace<dcgmRunDiag_v10>();
+                break;
+            default:
+                REQUIRE(version == dcgmRunDiag_version12);
+                request.emplace<dcgmRunDiag_v12>();
+                break;
+        }
+        std::visit([version](auto &value) { value.version = version; }, request);
+        return request;
+    }
+
+    static dcgmRunDiag_v12 *RequestPointer(Request &request)
+    {
+        return std::visit([](auto &value) { return reinterpret_cast<dcgmRunDiag_v12 *>(&value); }, request);
+    }
+};
+
+SCENARIO_METHOD(DiagRequestTestFixture, "DcgmApi: diagnostic helper validates version compatibility before dispatch")
 {
     dcgmHandle_t handle = static_cast<dcgmHandle_t>(0);
 
@@ -2174,7 +2227,9 @@ SCENARIO("DcgmApi: diagnostic helper validates version compatibility before disp
             THEN("null inputs are rejected before constructing a module request")
             {
                 CHECK(helperActionManager(handle, nullptr, DCGM_POLICY_ACTION_NONE, &response) == DCGM_ST_BADPARAM);
-                CHECK(helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, nullptr) == DCGM_ST_BADPARAM);
+                CHECK(helperActionManager(
+                          handle, reinterpret_cast<dcgmRunDiag_v12 *>(&runDiag), DCGM_POLICY_ACTION_NONE, nullptr)
+                      == DCGM_ST_BADPARAM);
             }
         }
     }
@@ -2182,46 +2237,39 @@ SCENARIO("DcgmApi: diagnostic helper validates version compatibility before disp
     GIVEN("diagnostic request and response versions that cannot be paired")
     {
         dcgmRunDiag_v10 runDiag {};
+        dcgmRunDiag_v8 runDiag8 {};
+        dcgmRunDiag_v9 runDiag9 {};
+        dcgmRunDiag_v7 runDiag7 {};
         dcgmDiagResponse_v12 response {};
 
         WHEN("unknown and incompatible versions are supplied")
         {
             runDiag.version          = 0;
             response.version         = dcgmDiagResponse_version12;
-            auto const unknownRunRet = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
+            auto const unknownRunRet = helperActionManager(
+                handle, reinterpret_cast<dcgmRunDiag_v12 *>(&runDiag), DCGM_POLICY_ACTION_NONE, &response);
 
-            runDiag.version              = dcgmRunDiag_version8;
+            runDiag8.version             = dcgmRunDiag_version8;
             response.version             = dcgmDiagResponse_version12;
-            auto const responseTooNewRet = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
+            auto const responseTooNewRet = helperActionManager(
+                handle, reinterpret_cast<dcgmRunDiag_v12 *>(&runDiag8), DCGM_POLICY_ACTION_NONE, &response);
 
-            runDiag.version              = dcgmRunDiag_version9;
-            response.version             = dcgmDiagResponse_version12;
-            auto const responseTooOldRet = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
+            runDiag9.version             = dcgmRunDiag_version9;
+            response.version             = dcgmDiagResponse_version10;
+            auto const responseTooOldRet = helperActionManager(
+                handle, reinterpret_cast<dcgmRunDiag_v12 *>(&runDiag9), DCGM_POLICY_ACTION_NONE, &response);
 
-            runDiag.version      = dcgmRunDiag_version7;
-            response.version     = dcgmDiagResponse_version12;
-            auto const oldRunRet = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
-
-            runDiag.version               = dcgmRunDiag_version10;
+            runDiag7.version              = dcgmRunDiag_version7;
             response.version              = 0;
-            auto const unknownResponseRet = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
-
-            response.version          = dcgmDiagResponse_version10;
-            auto const oldResponseRet = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
-
-            runDiag.version                 = dcgmRunDiag_version11;
-            response.version                = dcgmDiagResponse_version11;
-            auto const newRunOldResponseRet = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
+            auto const unknownResponseRet = helperActionManager(
+                handle, reinterpret_cast<dcgmRunDiag_v12 *>(&runDiag7), DCGM_POLICY_ACTION_NONE, &response);
 
             THEN("the helper returns version mismatches without module dispatch")
             {
                 CHECK(unknownRunRet == DCGM_ST_VER_MISMATCH);
                 CHECK(responseTooNewRet == DCGM_ST_VER_MISMATCH);
                 CHECK(responseTooOldRet == DCGM_ST_VER_MISMATCH);
-                CHECK(oldRunRet == DCGM_ST_VER_MISMATCH);
-                CHECK(oldResponseRet == DCGM_ST_VER_MISMATCH);
                 CHECK(unknownResponseRet == DCGM_ST_VER_MISMATCH);
-                CHECK(newRunOldResponseRet == DCGM_ST_VER_MISMATCH);
             }
         }
     }
@@ -2236,8 +2284,17 @@ SCENARIO("DcgmApi: diagnostic helper validates version compatibility before disp
         };
 
         auto const versionPair
-            = GENERATE(VersionPair { dcgmRunDiag_version11, dcgmDiagResponse_version12, dcgmDiagResponse_version12 },
-                       VersionPair { dcgmRunDiag_version10, dcgmDiagResponse_version12, dcgmDiagResponse_version12 });
+            = GENERATE(VersionPair { dcgmRunDiag_version12, dcgmDiagResponse_version12, dcgmDiagResponse_version12 },
+                       VersionPair { dcgmRunDiag_version11, dcgmDiagResponse_version12, dcgmDiagResponse_version12 },
+                       VersionPair { dcgmRunDiag_version10, dcgmDiagResponse_version12, dcgmDiagResponse_version12 },
+                       VersionPair { dcgmRunDiag_version10, dcgmDiagResponse_version11, dcgmDiagResponse_version11 },
+                       VersionPair { dcgmRunDiag_version9, dcgmDiagResponse_version12, dcgmDiagResponse_version11 },
+                       VersionPair { dcgmRunDiag_version9, dcgmDiagResponse_version11, dcgmDiagResponse_version11 },
+                       VersionPair { dcgmRunDiag_version8, dcgmDiagResponse_version10, dcgmDiagResponse_version10 },
+                       VersionPair { dcgmRunDiag_version7, dcgmDiagResponse_version10, dcgmDiagResponse_version10 },
+                       VersionPair { dcgmRunDiag_version7, dcgmDiagResponse_version9, dcgmDiagResponse_version9 },
+                       VersionPair { dcgmRunDiag_version7, dcgmDiagResponse_version8, dcgmDiagResponse_version8 },
+                       VersionPair { dcgmRunDiag_version7, dcgmDiagResponse_version7, dcgmDiagResponse_version7 });
 
         WHEN("a compatible request reaches the dispatch boundary with an invalid handle")
         {
@@ -2245,12 +2302,12 @@ SCENARIO("DcgmApi: diagnostic helper validates version compatibility before disp
             {
                 CAPTURE(versionPair.runVersion, versionPair.responseVersion);
 
-                dcgmRunDiag_v10 runDiag {};
-                runDiag.version = versionPair.runVersion;
+                auto request = MakeRequest(versionPair.runVersion);
                 dcgmDiagResponse_v12 response {};
                 response.version = versionPair.responseVersion;
 
-                auto const ret = helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
+                auto const ret
+                    = helperActionManager(handle, RequestPointer(request), DCGM_POLICY_ACTION_NONE, &response);
                 CHECK(ret != DCGM_ST_OK);
                 CHECK(response.version == versionPair.copiedResponseVersion);
             }
@@ -2669,7 +2726,7 @@ SCENARIO("DcgmApi: watch-field helper builds GPU and global watch envelopes")
                 CHECK(helperWatchFieldValue(handle, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, updateFreqUsec, 0.0, 0)
                       == DCGM_ST_BADPARAM);
                 CHECK(helperWatchFieldValue(
-                          handle, gpuId, DCGM_FI_MAX_FIELDS + 1, updateFreqUsec, maxKeepAge, maxKeepSamples)
+                          handle, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS + 1, updateFreqUsec, maxKeepAge, maxKeepSamples)
                       == DCGM_ST_BADPARAM);
             }
         }
@@ -2692,7 +2749,7 @@ SCENARIO("DcgmApi: multinode request validates envelopes and preserves payloads 
     auto makeRequest = [headNodeId](dcgmMultinodeRequestType_t requestType,
                                     dcgmMultinodeTestType_t testType = dcgmMultinodeTestType_t::mnubergemm) {
         dcgmMultinodeRequest_t request {};
-        request.version                         = dcgmMultinodeRequest_version3;
+        request.version                         = dcgmMultinodeRequest_version5;
         request.testType                        = testType;
         request.requestType                     = requestType;
         request.requestData.resource.headNodeId = headNodeId;
@@ -2708,6 +2765,8 @@ SCENARIO("DcgmApi: multinode request validates envelopes and preserves payloads 
 
             auto badVersion            = makeRequest(ReserveResources);
             badVersion.version         = dcgmMultinodeRequest_version1;
+            auto previousVersion       = makeRequest(ReserveResources);
+            previousVersion.version    = dcgmMultinodeRequest_version4;
             auto badTestType           = makeRequest(ReserveResources);
             badTestType.testType       = static_cast<dcgmMultinodeTestType_t>(invalidMultinodeType);
             auto badRequestType        = makeRequest(ReserveResources);
@@ -2717,6 +2776,7 @@ SCENARIO("DcgmApi: multinode request validates envelopes and preserves payloads 
             {
                 CHECK(dcgmMultinodeRequest(handle, nullptr) == DCGM_ST_BADPARAM);
                 CHECK(dcgmMultinodeRequest(handle, &badVersion) == DCGM_ST_VER_MISMATCH);
+                CHECK(dcgmMultinodeRequest(handle, &previousVersion) == DCGM_ST_VER_MISMATCH);
                 CHECK(dcgmMultinodeRequest(handle, &badTestType) == DCGM_ST_BADPARAM);
                 CHECK(dcgmMultinodeRequest(handle, &badRequestType) == DCGM_ST_BADPARAM);
             }
@@ -2750,6 +2810,35 @@ SCENARIO("DcgmApi: multinode request validates envelopes and preserves payloads 
                 CHECK(request.version == originalVersion);
                 CHECK(request.testType == originalType);
                 CHECK(request.requestType == originalRequest);
+            }
+        }
+    }
+
+    GIVEN("a run-parameter broadcast carrying a maximum-size workload")
+    {
+        auto request                      = makeRequest(BroadcastRunParameters);
+        auto &runParams                   = request.requestData.runParams;
+        runParams.headNodeId              = headNodeId;
+        runParams.startupAllowanceSeconds = 180;
+        SafeCopyTo(runParams.sessionUserName, "alice");
+        SafeCopyTo(runParams.workloadFileName, "dcgm_mndiag_ubergemm2_Ab12Cd.json");
+        runParams.workloadSize = DCGM_MNDIAG_MAX_WORKLOAD_SIZE;
+        std::fill(std::begin(runParams.workloadContent), std::end(runParams.workloadContent), 'x');
+        auto const original = runParams;
+
+        WHEN("the request reaches dispatch without a live hostengine")
+        {
+            auto const ret = dcgmMultinodeRequest(handle, &request);
+
+            THEN("dispatch fails and the caller-owned workload fields are unchanged")
+            {
+                CHECK(ret != DCGM_ST_OK);
+                CHECK(runParams.headNodeId == original.headNodeId);
+                CHECK(runParams.startupAllowanceSeconds == original.startupAllowanceSeconds);
+                CHECK(std::string_view(runParams.sessionUserName) == std::string_view(original.sessionUserName));
+                CHECK(std::string_view(runParams.workloadFileName) == std::string_view(original.workloadFileName));
+                CHECK(runParams.workloadSize == original.workloadSize);
+                CHECK(std::ranges::equal(runParams.workloadContent, original.workloadContent));
             }
         }
     }
@@ -2872,7 +2961,7 @@ SCENARIO("DcgmApi: command helpers validate parameters before dispatch and build
     GIVEN("field-watch helper inputs")
     {
         dcgm_field_eid_t constexpr gpuId        = 3;
-        unsigned short constexpr invalidFieldId = DCGM_FI_MAX_FIELDS + 1;
+        unsigned short constexpr invalidFieldId = DCGM_FI_SYSTEM_FIELD_MAX_IDS + 1;
 
         WHEN("valid public envelopes reach the module send boundary without a hostengine")
         {
@@ -3098,20 +3187,6 @@ SCENARIO("DcgmApi: NVML injection wrappers validate local envelopes before dispa
         }
     }
 
-    GIVEN("fake NVML GPU creation requests")
-    {
-        WHEN("the request reaches dispatch without a hostengine")
-        {
-            unsigned int constexpr injectedGpuIndex = 7;
-            auto const ret                          = dcgmCreateNvmlInjectionGpu(handle, injectedGpuIndex);
-
-            THEN("the dispatch-layer failure is reported through the public wrapper")
-            {
-                CHECK(ret == DCGM_ST_BADPARAM);
-            }
-        }
-    }
-
 #ifdef INJECTION_LIBRARY_AVAILABLE
     GIVEN("single-call NVML device injection requests")
     {
@@ -3228,18 +3303,52 @@ SCENARIO("DcgmApi: NVML injection wrappers validate local envelopes before dispa
 
 namespace
 {
+constexpr unsigned char c_diagResponseFillByte  = 0x5A;
+constexpr unsigned char c_callerStorageFillByte = 0xA5;
+
 constexpr dcgmHandle_t c_fakeModuleSendHandle = DcgmNs::Testing::FakeModuleSendHandle;
 
-constexpr unsigned int c_fakeGroupIdCount     = 3;
-constexpr dcgmGpuGrp_t c_fakeGroupId0         = 3;
-constexpr dcgmGpuGrp_t c_fakeGroupId1         = 5;
-constexpr dcgmGpuGrp_t c_fakeGroupId2         = 8;
-constexpr long long c_fakeGroupInfoTimestamp  = 123456789;
-constexpr char const *c_fakeGroupName         = "api-fake-group";
-constexpr unsigned int c_fakeGroupEntityCount = 2;
-constexpr dcgm_field_eid_t c_fakeGroupGpuId   = 11;
-constexpr long long c_fakeSlowdownTempCelsius = 81;
-constexpr long long c_fakeShutdownTempCelsius = 93;
+constexpr unsigned int c_fakeGroupIdCount                         = 3;
+constexpr dcgmGpuGrp_t c_fakeGroupId0                             = 3;
+constexpr dcgmGpuGrp_t c_fakeGroupId1                             = 5;
+constexpr dcgmGpuGrp_t c_fakeGroupId2                             = 8;
+constexpr long long c_fakeGroupInfoTimestamp                      = 123456789;
+constexpr char const *c_fakeGroupName                             = "api-fake-group";
+constexpr unsigned int c_fakeGroupEntityCount                     = 2;
+constexpr dcgm_field_eid_t c_fakeGroupGpuId                       = 11;
+constexpr long long c_fakeSlowdownTempCelsius                     = 81;
+constexpr long long c_fakeShutdownTempCelsius                     = 93;
+constexpr unsigned int c_fakeMemoryGpuId                          = 100;
+constexpr std::pair<long long, unsigned int> c_fakeMemoryValues[] = {
+    { 0, 0 },
+    { 1, 0 },
+    { 1024 * 1024 - 1, 0 },
+    { 1024 * 1024, 1 },
+    { 75LL * 1024 * 1024 + 1, 75 },
+    { static_cast<long long>(DCGM_INT32_BLANK) * 1024 * 1024 - 1, DCGM_INT32_BLANK - 1 },
+    { static_cast<long long>(DCGM_INT32_BLANK) * 1024 * 1024, DCGM_INT32_BLANK },
+    { DCGM_INT64_BLANK - 1, DCGM_INT32_BLANK },
+    { DCGM_INT64_BLANK, DCGM_INT32_BLANK },
+    { DCGM_INT64_NOT_FOUND, DCGM_INT32_NOT_FOUND },
+    { DCGM_INT64_NOT_SUPPORTED, DCGM_INT32_NOT_SUPPORTED },
+    { DCGM_INT64_NOT_PERMISSIONED, DCGM_INT32_NOT_PERMISSIONED },
+};
+
+constexpr unsigned int c_fakePid                         = 10000;
+constexpr std::pair<double, long long> c_fakePidValues[] = {
+    { 0.0, 0 },
+    { 0.125, 125000 },
+    { 0.29, 290000 },
+    { 0.28999999999999937, 290000 },
+    { 0.289, 289000 },
+    { 0.999, 999000 },
+    { 0.5, 500000 },
+    { 1.0, 1000000 },
+    { DCGM_FP64_BLANK, DCGM_INT64_BLANK },
+    { DCGM_FP64_NOT_FOUND, DCGM_INT64_NOT_FOUND },
+    { DCGM_FP64_NOT_SUPPORTED, DCGM_INT64_NOT_SUPPORTED },
+    { DCGM_FP64_NOT_PERMISSIONED, DCGM_INT64_NOT_PERMISSIONED },
+};
 
 void VerifyFakeGroupGetAllIds(unsigned int count, dcgmGpuGrp_t const *groupIds)
 {
@@ -3292,17 +3401,33 @@ struct ModuleSendFake
         dcgmModuleId_t moduleId {};
         unsigned int subCommand {};
         unsigned int version {};
+        unsigned int length {};
+        size_t maxResponseSize {};
     };
 
     static inline dcgmReturn_t m_transportReturn = DCGM_ST_OK;
     static inline std::vector<ObservedModuleCommand> m_commands {};
     static inline dcgmReturn_t m_createFakeEntitiesCmdRet = DCGM_ST_OK;
+    static inline unsigned int m_lastImportPathLength     = 0;
+    static inline dcgmConfig_t m_lastConfig {};
+    static inline unsigned int m_entityGroupEntityCount = 3;
+    static inline std::vector<unsigned int> m_entityGroupAcceptedVersions {
+        dcgm_core_msg_get_entity_group_entities_version2,
+        dcgm_core_msg_get_entity_group_entities_version3
+    };
+    static inline std::string m_lastStatsPrefix;
 
     static void Reset()
     {
         m_transportReturn = DCGM_ST_OK;
         m_commands.clear();
         m_createFakeEntitiesCmdRet = DCGM_ST_OK;
+        m_lastImportPathLength     = 0;
+        m_lastConfig               = {};
+        m_entityGroupEntityCount   = 3;
+        m_entityGroupAcceptedVersions
+            = { dcgm_core_msg_get_entity_group_entities_version2, dcgm_core_msg_get_entity_group_entities_version3 };
+        m_lastStatsPrefix.clear();
     }
 
     static bool CommandIs(size_t index, dcgmModuleId_t moduleId, unsigned int subCommand)
@@ -3313,7 +3438,7 @@ struct ModuleSendFake
 
     static dcgmReturn_t Hook(dcgmHandle_t /*handle*/,
                              dcgm_module_command_header_t *header,
-                             size_t /*maxResponseSize*/,
+                             size_t maxResponseSize,
                              unsigned int /*timeout*/)
     {
         if (header == nullptr)
@@ -3321,8 +3446,11 @@ struct ModuleSendFake
             return DCGM_ST_BADPARAM;
         }
 
-        m_commands.push_back(
-            { .moduleId = header->moduleId, .subCommand = header->subCommand, .version = header->version });
+        m_commands.push_back({ .moduleId        = header->moduleId,
+                               .subCommand      = header->subCommand,
+                               .version         = header->version,
+                               .length          = header->length,
+                               .maxResponseSize = maxResponseSize });
 
         if (m_transportReturn != DCGM_ST_OK)
         {
@@ -3363,6 +3491,40 @@ struct ModuleSendFake
     }
 
 private:
+    template <typename MsgT>
+    static dcgmReturn_t FillEntityGroupEntities(dcgm_module_command_header_t *header)
+    {
+        auto *msg = reinterpret_cast<MsgT *>(header);
+        if (m_entityGroupEntityCount > std::size(msg->entities.entities))
+        {
+            msg->entities.cmdRet = DCGM_ST_INSUFFICIENT_SIZE;
+            return DCGM_ST_OK;
+        }
+
+        msg->entities.cmdRet      = DCGM_ST_OK;
+        msg->entities.numEntities = m_entityGroupEntityCount;
+        auto const entriesToWrite = std::min<std::size_t>(m_entityGroupEntityCount, std::size(msg->entities.entities));
+        for (std::size_t i = 0; i < entriesToWrite; ++i)
+        {
+            msg->entities.entities[i] = 10 + static_cast<unsigned int>(i);
+        }
+        return DCGM_ST_OK;
+    }
+
+    static dcgmReturn_t HandleGetEntityGroupEntities(dcgm_module_command_header_t *header)
+    {
+        if (std::ranges::find(m_entityGroupAcceptedVersions, header->version) == m_entityGroupAcceptedVersions.end())
+        {
+            return DCGM_ST_VER_MISMATCH;
+        }
+
+        if (header->version == dcgm_core_msg_get_entity_group_entities_version2)
+        {
+            return FillEntityGroupEntities<dcgm_core_msg_get_entity_group_entities_v2>(header);
+        }
+        return FillEntityGroupEntities<dcgm_core_msg_get_entity_group_entities_v3>(header);
+    }
+
     static dcgmReturn_t HandleCore(dcgm_module_command_header_t *header)
     {
         switch (header->subCommand)
@@ -3460,15 +3622,7 @@ private:
                 return DCGM_ST_OK;
             }
             case DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES:
-            {
-                auto *msg                 = reinterpret_cast<dcgm_core_msg_get_entity_group_entities_t *>(header);
-                msg->entities.cmdRet      = DCGM_ST_OK;
-                msg->entities.numEntities = 3;
-                msg->entities.entities[0] = 10;
-                msg->entities.entities[1] = 11;
-                msg->entities.entities[2] = 12;
-                return DCGM_ST_OK;
-            }
+                return HandleGetEntityGroupEntities(header);
             case DCGM_CORE_SR_GET_GPU_CHIP_ARCHITECTURE:
             {
                 auto *msg        = reinterpret_cast<dcgm_core_msg_get_gpu_chip_architecture_t *>(header);
@@ -3565,12 +3719,6 @@ private:
             {
                 auto *msg      = reinterpret_cast<dcgm_core_msg_nvml_inject_field_value_t *>(header);
                 msg->iv.cmdRet = DCGM_ST_OK;
-                return DCGM_ST_OK;
-            }
-            case DCGM_CORE_SR_NVML_CREATE_FAKE_ENTITY:
-            {
-                auto *msg        = reinterpret_cast<dcgm_core_msg_nvml_create_injection_gpu_t *>(header);
-                msg->info.cmdRet = DCGM_ST_OK;
                 return DCGM_ST_OK;
             }
             case DCGM_CORE_SR_MIG_ENTITY_CREATE:
@@ -3774,7 +3922,7 @@ private:
                 msg->metricGroups.metricGroups[1].majorId     = 8;
                 msg->metricGroups.metricGroups[1].minorId     = 1;
                 msg->metricGroups.metricGroups[1].numFieldIds = 1;
-                msg->metricGroups.metricGroups[1].fieldIds[0] = DCGM_FI_PROF_NVLINK_TX_BYTES;
+                msg->metricGroups.metricGroups[1].fieldIds[0] = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
                 return DCGM_ST_OK;
             }
             case DCGM_CORE_SR_NVML_INJECT_DEVICE:
@@ -3805,12 +3953,89 @@ private:
 
             case DCGM_CORE_SR_PID_GET_INFO:
             {
-                auto *msg                       = reinterpret_cast<dcgm_core_msg_pid_get_info_t *>(header);
-                msg->info.cmdRet                = DCGM_ST_OK;
+                if (header->version == dcgm_core_msg_pid_get_info_version1)
+                {
+                    auto *legacy = reinterpret_cast<dcgm_core_msg_pid_get_info_v1 *>(header);
+                    CHECK(header->length == sizeof(*legacy));
+                    CHECK(legacy->info.pidInfo.version == dcgmPidInfo_version2);
+                    dcgm_core_msg_pid_get_info_t current {};
+                    current.header               = *header;
+                    current.header.length        = sizeof(current);
+                    current.header.version       = dcgm_core_msg_pid_get_info_version;
+                    current.info.pidInfo.version = dcgmPidInfo_version;
+                    current.info.pidInfo.pid     = legacy->info.pidInfo.pid;
+                    HandleCore(&current.header);
+                    legacy->info.cmdRet = current.info.cmdRet;
+                    if (legacy->info.cmdRet == DCGM_ST_OK)
+                    {
+                        legacy->info.cmdRet = DcgmNs::PopulateLegacyPidInfo(current.info.pidInfo, legacy->info.pidInfo);
+                    }
+                    return DCGM_ST_OK;
+                }
+                auto *msg = reinterpret_cast<dcgm_core_msg_pid_get_info_t *>(header);
+                CHECK(header->version == dcgm_core_msg_pid_get_info_version2);
+                CHECK(header->length == sizeof(*msg));
+                CHECK(msg->info.pidInfo.version == dcgmPidInfo_version3);
+                msg->info.cmdRet = DCGM_ST_OK;
+                auto const index = msg->info.pidInfo.pid - c_fakePid;
+                if (index < std::size(c_fakePidValues))
+                {
+                    auto &record                     = msg->info.pidInfo.summary;
+                    auto const [value, microseconds] = c_fakePidValues[index];
+                    auto const clock                 = DCGM_INT64_IS_BLANK(microseconds) ? microseconds : 5100000000LL;
+                    record.energyConsumed            = value;
+                    record.startTime                 = 1700000000.125;
+                    record.endTime                   = 0;
+                    record.processUtilization        = { 4242, value, value };
+                    record.smUtilization             = { value, value, value };
+                    record.memoryUtilization         = record.smUtilization;
+                    record.smClock                   = { clock, clock, clock };
+                    record.memoryClock               = record.smClock;
+                    record.pcieRxBandwidth           = { 1000, 3001, 2000 };
+                    record.pcieTxBandwidth
+                        = { DCGM_INT64_NOT_SUPPORTED, DCGM_INT64_NOT_SUPPORTED, DCGM_INT64_NOT_SUPPORTED };
+                    record.pcieReplays              = 7;
+                    record.eccDoubleBit             = 2;
+                    record.maxGpuMemoryUsed         = 8589934592LL;
+                    record.numXidCriticalErrors     = 1;
+                    record.xidCriticalErrorsTs[0]   = value;
+                    record.numOtherComputePids      = 1;
+                    record.otherComputePids[0]      = 123;
+                    record.numOtherGraphicsPids     = 1;
+                    record.otherGraphicsPids[0]     = 456;
+                    record.powerViolationTime       = value;
+                    record.thermalViolationTime     = value;
+                    record.reliabilityViolationTime = value;
+                    record.boardLimitViolationTime  = value;
+                    record.lowUtilizationTime       = value;
+                    record.syncBoostTime            = value;
+                    record.overallHealth            = DCGM_HEALTH_RESULT_WARN;
+                    record.incidentCount            = 1;
+                    record.systems[0]               = { DCGM_HEALTH_WATCH_PCIE, DCGM_HEALTH_RESULT_WARN };
+                    msg->info.pidInfo.gpus[0]       = record;
+                }
                 msg->info.pidInfo.version       = dcgmPidInfo_version;
                 msg->info.pidInfo.pid           = 4242;
                 msg->info.pidInfo.numGpus       = 1;
                 msg->info.pidInfo.gpus[0].gpuId = 3;
+                if (index == std::size(c_fakePidValues))
+                {
+                    msg->info.cmdRet = DCGM_ST_NO_DATA;
+                }
+                else if (index > std::size(c_fakePidValues) && index <= std::size(c_fakePidValues) + 4)
+                {
+                    constexpr int counts[]    = { -1, DCGM_MAX_NUM_DEVICES + 1, 0, DCGM_MAX_NUM_DEVICES };
+                    msg->info.pidInfo.numGpus = counts[index - std::size(c_fakePidValues) - 1];
+                }
+                if (index == std::size(c_fakePidValues) + 5 || index == std::size(c_fakePidValues) + 6)
+                {
+                    auto const overflow       = index == std::size(c_fakePidValues) + 6;
+                    auto &record              = msg->info.pidInfo.summary;
+                    record.powerViolationTime = overflow ? 10000000000.0 : 8000000000.0;
+                    auto const hz             = static_cast<long long>(DCGM_INT32_BLANK) * 1000000 - (overflow ? 0 : 1);
+                    record.smClock            = { hz, hz, hz };
+                    msg->info.pidInfo.gpus[0] = record;
+                }
                 return DCGM_ST_OK;
             }
             case DCGM_CORE_SR_FIELDGROUP_CREATE:
@@ -3877,6 +4102,16 @@ private:
         }
     }
 
+    template <typename Message>
+    static dcgmReturn_t FillDiagnosticResponse(dcgm_module_command_header_t *header)
+    {
+        auto &response     = reinterpret_cast<Message *>(header)->diagResponse;
+        auto const version = response.version;
+        std::memset(&response, c_diagResponseFillByte, sizeof(response));
+        response.version = version;
+        return DCGM_ST_OK;
+    }
+
     static dcgmReturn_t HandleDiag(dcgm_module_command_header_t *header)
     {
         switch (header->subCommand)
@@ -3884,7 +4119,31 @@ private:
             case DCGM_DIAG_SR_SEND_HEARTBEAT:
                 return DCGM_ST_OK;
             case DCGM_DIAG_SR_RUN:
-                return DCGM_ST_OK;
+                switch (header->version)
+                {
+                    case dcgm_diag_msg_run_version14:
+                        m_lastStatsPrefix = reinterpret_cast<dcgm_diag_msg_run_v14 *>(header)->runDiag.statsPrefix;
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v14>(header);
+                    case dcgm_diag_msg_run_version13:
+                    case dcgm_diag_msg_run_version12:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v12>(header);
+                    case dcgm_diag_msg_run_version11:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v11>(header);
+                    case dcgm_diag_msg_run_version10:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v10>(header);
+                    case dcgm_diag_msg_run_version9:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v9>(header);
+                    case dcgm_diag_msg_run_version8:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v8>(header);
+                    case dcgm_diag_msg_run_version7:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v7>(header);
+                    case dcgm_diag_msg_run_version6:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v6>(header);
+                    case dcgm_diag_msg_run_version5:
+                        return FillDiagnosticResponse<dcgm_diag_msg_run_v5>(header);
+                    default:
+                        return DCGM_ST_VER_MISMATCH;
+                }
             case DCGM_DIAG_SR_STOP:
                 return DCGM_ST_OK;
             default:
@@ -3899,6 +4158,7 @@ private:
             case DCGM_CONFIG_SR_SET:
             {
                 auto *msg                       = reinterpret_cast<dcgm_config_msg_set_t *>(header);
+                m_lastConfig                    = msg->config;
                 msg->numStatuses                = 0;
                 msg->config.gpuId               = 17;
                 msg->config.perfState.syncBoost = 1;
@@ -3906,16 +4166,20 @@ private:
             }
             case DCGM_CONFIG_SR_GET:
             {
-                auto *msg                       = reinterpret_cast<dcgm_config_msg_get_t *>(header);
-                msg->numStatuses                = 0;
-                msg->numConfigs                 = 2;
-                msg->configs[0].version         = dcgmConfig_version;
-                msg->configs[0].gpuId           = 7;
-                msg->configs[0].eccMode         = 1;
-                msg->configs[1].version         = dcgmConfig_version;
-                msg->configs[1].gpuId           = 9;
-                msg->configs[1].powerLimit.type = DCGM_CONFIG_POWER_CAP_INDIVIDUAL;
-                msg->configs[1].powerLimit.val  = 275;
+                auto *msg                                       = reinterpret_cast<dcgm_config_msg_get_t *>(header);
+                msg->numStatuses                                = 0;
+                msg->numConfigs                                 = 2;
+                msg->configs[0].version                         = dcgmConfig_version;
+                msg->configs[0].perfState.targetClocks.memClock = 5100000000LL;
+                msg->configs[0].perfState.targetClocks.smClock  = DCGM_INT64_NOT_SUPPORTED;
+                msg->configs[0].gpuId                           = 7;
+                msg->configs[0].eccMode                         = 1;
+                msg->configs[1].version                         = dcgmConfig_version;
+                msg->configs[1].perfState.targetClocks.memClock = DCGM_INT64_BLANK;
+                msg->configs[1].perfState.targetClocks.smClock  = 1500000000LL;
+                msg->configs[1].gpuId                           = 9;
+                msg->configs[1].powerLimit.type                 = DCGM_CONFIG_POWER_CAP_INDIVIDUAL;
+                msg->configs[1].powerLimit.val                  = 275;
                 return DCGM_ST_OK;
             }
             case DCGM_CONFIG_SR_ENFORCE_GROUP:
@@ -3979,6 +4243,12 @@ private:
             case DCGM_POLICY_SR_ENABLE:
             case DCGM_POLICY_SR_DISABLE:
                 return DCGM_ST_OK;
+            case DCGM_POLICY_SR_IMPORT:
+            {
+                auto const *msg        = reinterpret_cast<dcgm_policy_msg_import_v1 *>(header);
+                m_lastImportPathLength = msg->pathLength;
+                return DCGM_ST_OK;
+            }
             default:
                 return DCGM_ST_OK;
         }
@@ -4098,7 +4368,7 @@ private:
                 dcgmDeviceSupportedClockSets_t clocks {};
                 clocks.version              = dcgmDeviceSupportedClockSets_version;
                 clocks.count                = 1;
-                clocks.clockSet[0].version  = dcgmClockSet_version;
+                clocks.clockSet[0].version  = dcgmClockSet_version1;
                 clocks.clockSet[0].memClock = 5001;
                 clocks.clockSet[0].smClock  = 1601;
                 buffer.AddBlobValue(entityGroupId, entityId, fieldId, &clocks, sizeof(clocks), 1007, DCGM_ST_OK);
@@ -4134,17 +4404,22 @@ private:
             case DCGM_FI_DEV_PCI_SUBSYS_ID:
                 buffer.AddInt64Value(entityGroupId, entityId, fieldId, 0x90ABCDEF, 1017, DCGM_ST_OK);
                 break;
-            case DCGM_FI_DEV_BAR1_TOTAL:
-                buffer.AddInt64Value(entityGroupId, entityId, fieldId, 100, 1018, DCGM_ST_OK);
+            case DCGM_FI_DEV_BAR1_CAPACITY_BYTES:
+                buffer.AddInt64Value(entityGroupId, entityId, fieldId, 8192LL * 1024 * 1024, 1018, DCGM_ST_OK);
                 break;
-            case DCGM_FI_DEV_FB_TOTAL:
-                buffer.AddInt64Value(entityGroupId, entityId, fieldId, 200, 1019, DCGM_ST_OK);
+            case DCGM_FI_DEV_FB_CAPACITY_BYTES:
+                buffer.AddInt64Value(entityGroupId, entityId, fieldId, 16384LL * 1024 * 1024, 1019, DCGM_ST_OK);
                 break;
-            case DCGM_FI_DEV_FB_USED:
-                buffer.AddInt64Value(entityGroupId, entityId, fieldId, 75, 1020, DCGM_ST_OK);
+            case DCGM_FI_DEV_FB_USED_BYTES:
+            {
+                auto const index = entityId - c_fakeMemoryGpuId;
+                auto const bytes
+                    = index < std::size(c_fakeMemoryValues) ? c_fakeMemoryValues[index].first : 75LL * 1024 * 1024;
+                buffer.AddInt64Value(entityGroupId, entityId, fieldId, bytes, 1020, DCGM_ST_OK);
                 break;
-            case DCGM_FI_DEV_FB_FREE:
-                buffer.AddInt64Value(entityGroupId, entityId, fieldId, 125, 1021, DCGM_ST_OK);
+            }
+            case DCGM_FI_DEV_FB_FREE_BYTES:
+                buffer.AddInt64Value(entityGroupId, entityId, fieldId, 125LL * 1024 * 1024, 1021, DCGM_ST_OK);
                 break;
             case DCGM_FI_DEV_GPU_VIRTUAL_MODE:
                 buffer.AddInt64Value(entityGroupId, entityId, fieldId, 2, 1022, DCGM_ST_OK);
@@ -4309,7 +4584,7 @@ public:
     }
 };
 
-class ModuleSendHookTestFixture
+class ModuleSendHookTestFixture : public DiagRequestTestFixture
 {
 protected:
     ModuleSendHookTestFixture()
@@ -4816,7 +5091,21 @@ DispatchCase const c_copyBackCases[] = {
           runDiag.version = dcgmRunDiag_version10;
           dcgmDiagResponse_v12 response {};
           response.version = dcgmDiagResponse_version12;
-          return helperActionManager(dcgmHandle, &runDiag, DCGM_POLICY_ACTION_NONE, &response);
+          return helperActionManager(
+              dcgmHandle, reinterpret_cast<dcgmRunDiag_v12 *>(&runDiag), DCGM_POLICY_ACTION_NONE, &response);
+      } },
+    { "action manager v11",
+      DcgmModuleIdDiag,
+      DCGM_DIAG_SR_RUN,
+      [](dcgmHandle_t dcgmHandle) {
+          dcgmRunDiag_v10 runDiag {};
+          runDiag.version = dcgmRunDiag_version10;
+          dcgmDiagResponse_v11 response {};
+          response.version = dcgmDiagResponse_version11;
+          return helperActionManager(dcgmHandle,
+                                     reinterpret_cast<dcgmRunDiag_v12 *>(&runDiag),
+                                     DCGM_POLICY_ACTION_NONE,
+                                     reinterpret_cast<dcgmDiagResponse_v12 *>(&response));
       } },
     { "group add remove",
       DcgmModuleIdCore,
@@ -4849,6 +5138,129 @@ dcgmReturn_t DcgmNs::Testing::DispatchModuleSendFake(dcgmHandle_t pDcgmHandle,
     return ModuleSendFake::DispatchAtHostEngine(pDcgmHandle, moduleCommand, maxResponseSize, timeout);
 }
 
+SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: diagnostic API preserves supported version pairings and payloads")
+{
+    struct VersionPair
+    {
+        unsigned int requestVersion;
+        unsigned int responseVersion;
+        unsigned int wireVersion;
+        unsigned int wireLength;
+        unsigned int copiedVersion;
+        size_t copiedLength;
+    };
+    auto const pair        = GENERATE(VersionPair { dcgmRunDiag_version12,
+                                                    dcgmDiagResponse_version12,
+                                                    dcgm_diag_msg_run_version14,
+                                                    sizeof(dcgm_diag_msg_run_v14),
+                                                    dcgmDiagResponse_version12,
+                                                    sizeof(dcgmDiagResponse_v12) },
+                                      VersionPair { dcgmRunDiag_version10,
+                                                    dcgmDiagResponse_version12,
+                                                    dcgm_diag_msg_run_version12,
+                                                    sizeof(dcgm_diag_msg_run_v12),
+                                                    dcgmDiagResponse_version12,
+                                                    sizeof(dcgmDiagResponse_v12) },
+                                      VersionPair { dcgmRunDiag_version10,
+                                                    dcgmDiagResponse_version11,
+                                                    dcgm_diag_msg_run_version11,
+                                                    sizeof(dcgm_diag_msg_run_v11),
+                                                    dcgmDiagResponse_version11,
+                                                    sizeof(dcgmDiagResponse_v11) },
+                                      VersionPair { dcgmRunDiag_version9,
+                                                    dcgmDiagResponse_version12,
+                                                    dcgm_diag_msg_run_version10,
+                                                    sizeof(dcgm_diag_msg_run_v10),
+                                                    dcgmDiagResponse_version11,
+                                                    sizeof(dcgmDiagResponse_v11) },
+                                      VersionPair { dcgmRunDiag_version9,
+                                                    dcgmDiagResponse_version11,
+                                                    dcgm_diag_msg_run_version10,
+                                                    sizeof(dcgm_diag_msg_run_v10),
+                                                    dcgmDiagResponse_version11,
+                                                    sizeof(dcgmDiagResponse_v11) },
+                                      VersionPair { dcgmRunDiag_version8,
+                                                    dcgmDiagResponse_version10,
+                                                    dcgm_diag_msg_run_version9,
+                                                    sizeof(dcgm_diag_msg_run_v9),
+                                                    dcgmDiagResponse_version10,
+                                                    sizeof(dcgmDiagResponse_v10) },
+                                      VersionPair { dcgmRunDiag_version7,
+                                                    dcgmDiagResponse_version10,
+                                                    dcgm_diag_msg_run_version8,
+                                                    sizeof(dcgm_diag_msg_run_v8),
+                                                    dcgmDiagResponse_version10,
+                                                    sizeof(dcgmDiagResponse_v10) },
+                                      VersionPair { dcgmRunDiag_version7,
+                                                    dcgmDiagResponse_version9,
+                                                    dcgm_diag_msg_run_version7,
+                                                    sizeof(dcgm_diag_msg_run_v7),
+                                                    dcgmDiagResponse_version9,
+                                                    sizeof(dcgmDiagResponse_v9) },
+                                      VersionPair { dcgmRunDiag_version7,
+                                                    dcgmDiagResponse_version8,
+                                                    dcgm_diag_msg_run_version6,
+                                                    sizeof(dcgm_diag_msg_run_v6),
+                                                    dcgmDiagResponse_version8,
+                                                    sizeof(dcgmDiagResponse_v8) },
+                                      VersionPair { dcgmRunDiag_version7,
+                                                    dcgmDiagResponse_version7,
+                                                    dcgm_diag_msg_run_version5,
+                                                    sizeof(dcgm_diag_msg_run_v5),
+                                                    dcgmDiagResponse_version7,
+                                                    sizeof(dcgmDiagResponse_v7) },
+                                      VersionPair { MAKE_DCGM_VERSION(dcgmRunDiag_v10, 11),
+                                                    dcgmDiagResponse_version12,
+                                                    MAKE_DCGM_VERSION(dcgm_diag_msg_run_v12, 13),
+                                                    sizeof(dcgm_diag_msg_run_v12),
+                                                    dcgmDiagResponse_version12,
+                                                    sizeof(dcgmDiagResponse_v12) });
+    auto const statsPrefix = GENERATE("", "test_stats");
+    CAPTURE(pair.requestVersion, pair.responseVersion, statsPrefix);
+
+    GIVEN("a supported request and caller-owned response storage")
+    {
+        STATIC_REQUIRE(sizeof(dcgmRunDiag_v12) == sizeof(dcgmRunDiag_v10));
+        STATIC_REQUIRE(offsetof(dcgmRunDiag_v12, statsPrefix) == offsetof(dcgmRunDiag_v10, statsPath));
+        auto request = MakeRequest(pair.requestVersion);
+        if (pair.requestVersion == dcgmRunDiag_version12)
+        {
+            SafeCopyTo(std::get<dcgmRunDiag_v12>(request).statsPrefix, statsPrefix);
+        }
+        auto response = MakeUniqueZero<dcgmDiagResponse_v12>();
+        std::memset(response.get(), c_callerStorageFillByte, sizeof(*response));
+        response->version = pair.responseVersion;
+
+        WHEN("the API dispatches the diagnostic")
+        {
+            auto const ret = dcgmActionValidate_v2(
+                handle, reinterpret_cast<dcgmRunDiag_v10 *>(RequestPointer(request)), response.get());
+
+            THEN("the supported wire layout and complete response payload are preserved")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                REQUIRE(ModuleSendFake::m_commands.size() == 1);
+                auto const &command = ModuleSendFake::m_commands[0];
+                CHECK(command.moduleId == DcgmModuleIdDiag);
+                CHECK(command.subCommand == DCGM_DIAG_SR_RUN);
+                CHECK(command.version == pair.wireVersion);
+                CHECK(command.length == pair.wireLength);
+                CHECK(command.maxResponseSize == pair.wireLength);
+                CHECK(ModuleSendFake::m_lastStatsPrefix
+                      == (pair.requestVersion == dcgmRunDiag_version12 ? statsPrefix : ""));
+                CHECK(response->version == pair.copiedVersion);
+                auto const *bytes = reinterpret_cast<unsigned char const *>(response.get());
+                CHECK(std::all_of(bytes + sizeof(response->version), bytes + pair.copiedLength, [](auto value) {
+                    return value == c_diagResponseFillByte;
+                }));
+                CHECK(std::all_of(bytes + pair.copiedLength, bytes + sizeof(*response), [](auto value) {
+                    return value == c_callerStorageFillByte;
+                }));
+            }
+        }
+    }
+}
+
 SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: module-send hook dispatches wrappers without a hostengine")
 {
     for (auto const &testCase : c_dispatchCases)
@@ -4862,19 +5274,24 @@ SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: module-send hook dispatches
     }
 }
 
-SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: supported diagnostic requests use only the current run message")
+SCENARIO_METHOD(ModuleSendHookTestFixture,
+                "DcgmApi: current diagnostic requests reject older response versions before dispatch")
 {
-    auto const requestVersion = GENERATE(dcgmRunDiag_version10, dcgmRunDiag_version11);
-    CAPTURE(requestVersion);
+    auto const responseVersion = GENERATE(dcgmDiagResponse_version7,
+                                          dcgmDiagResponse_version8,
+                                          dcgmDiagResponse_version9,
+                                          dcgmDiagResponse_version10,
+                                          dcgmDiagResponse_version11);
+    CAPTURE(responseVersion);
+    dcgmRunDiag_v12 request {};
+    request.version   = dcgmRunDiag_version12;
+    auto response     = MakeUniqueZero<dcgmDiagResponse_v12>();
+    response->version = responseVersion;
 
-    dcgmRunDiag_v10 runDiag {};
-    dcgmDiagResponse_v12 response {};
-    response.version = dcgmDiagResponse_version12;
-    runDiag.version  = requestVersion;
-
-    CHECK(helperActionManager(handle, &runDiag, DCGM_POLICY_ACTION_NONE, &response) == DCGM_ST_OK);
-    REQUIRE(ModuleSendFake::m_commands.size() == 1);
-    CHECK(ModuleSendFake::m_commands[0].version == dcgm_diag_msg_run_version13);
+    CHECK(dcgmActionValidate_v2(handle, reinterpret_cast<dcgmRunDiag_v10 *>(&request), response.get())
+          == DCGM_ST_VER_MISMATCH);
+    CHECK(ModuleSendFake::m_commands.empty());
+    CHECK(response->version == responseVersion);
 }
 
 
@@ -4888,6 +5305,77 @@ SCENARIO_METHOD(ModuleSendHookTestFixture,
             ModuleSendFake::Reset();
             CHECK(testCase.call(handle) == DCGM_ST_OK);
         }
+    }
+}
+
+SCENARIO_METHOD(ModuleSendHookTestFixture,
+                "DcgmApi: entity-group enumeration stays compatible with v2-only and v3-only host engines")
+{
+    auto constexpr v2 = dcgm_core_msg_get_entity_group_entities_version2;
+    auto constexpr v3 = dcgm_core_msg_get_entity_group_entities_version3;
+
+    std::vector<dcgm_field_eid_t> entities(DCGM_ENTITY_GROUP_ENTITIES_MAX, 0);
+    int count = static_cast<int>(entities.size());
+
+    auto const sentVersions = [] {
+        std::vector<unsigned int> versions;
+        for (auto const &command : ModuleSendFake::m_commands)
+        {
+            versions.push_back(command.version);
+        }
+        return versions;
+    };
+
+    SECTION("current host engine: one v3 request when the group fits")
+    {
+        CHECK(dcgmGetEntityGroupEntities(handle, DCGM_FE_GPU, entities.data(), &count, 0) == DCGM_ST_OK);
+        CHECK(count == 3);
+        CHECK(entities[2] == 12);
+        CHECK(sentVersions() == std::vector<unsigned int> { v3 });
+    }
+
+    SECTION("current host engine: one v3 request returns a group above the v2 capacity")
+    {
+        ModuleSendFake::m_entityGroupEntityCount = DCGM_GROUP_MAX_ENTITIES_V2 + 1;
+        CHECK(dcgmGetEntityGroupEntities(handle, DCGM_FE_LINK, entities.data(), &count, 0) == DCGM_ST_OK);
+        CHECK(count == DCGM_GROUP_MAX_ENTITIES_V2 + 1);
+        CHECK(sentVersions() == std::vector<unsigned int> { v3 });
+    }
+
+    SECTION("current host engine: small caller buffer receives the required count")
+    {
+        ModuleSendFake::m_entityGroupEntityCount = DCGM_GROUP_MAX_ENTITIES_V2 + 1;
+        count                                    = DCGM_GROUP_MAX_ENTITIES_V2;
+        CHECK(dcgmGetEntityGroupEntities(handle, DCGM_FE_LINK, entities.data(), &count, 0)
+              == DCGM_ST_INSUFFICIENT_SIZE);
+        CHECK(count == DCGM_GROUP_MAX_ENTITIES_V2 + 1);
+        CHECK(sentVersions() == std::vector<unsigned int> { v3 });
+    }
+
+    SECTION("pre-4.7.1 host engine: rejected v3 request is retried as v2")
+    {
+        ModuleSendFake::m_entityGroupAcceptedVersions = { v2 };
+        CHECK(dcgmGetEntityGroupEntities(handle, DCGM_FE_GPU, entities.data(), &count, 0) == DCGM_ST_OK);
+        CHECK(count == 3);
+        CHECK(entities[1] == 11);
+        CHECK(sentVersions() == std::vector<unsigned int> { v3, v2 });
+    }
+
+    SECTION("pre-4.7.1 host engine: a group above the v2 capacity reports insufficient size")
+    {
+        ModuleSendFake::m_entityGroupAcceptedVersions = { v2 };
+        ModuleSendFake::m_entityGroupEntityCount      = DCGM_GROUP_MAX_ENTITIES_V2 + 1;
+        CHECK(dcgmGetEntityGroupEntities(handle, DCGM_FE_LINK, entities.data(), &count, 0)
+              == DCGM_ST_INSUFFICIENT_SIZE);
+        CHECK(sentVersions() == std::vector<unsigned int> { v3, v2 });
+    }
+
+    SECTION("4.7.1 host engine: one v3 request")
+    {
+        ModuleSendFake::m_entityGroupAcceptedVersions = { v3 };
+        CHECK(dcgmGetEntityGroupEntities(handle, DCGM_FE_GPU, entities.data(), &count, 0) == DCGM_ST_OK);
+        CHECK(count == 3);
+        CHECK(sentVersions() == std::vector<unsigned int> { v3 });
     }
 }
 
@@ -4999,6 +5487,43 @@ SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: public wrappers reject inva
     }
 }
 
+SCENARIO_METHOD(ModuleSendHookTestFixture,
+                "DcgmApi: policy import path length is accepted at n-1 and rejected at n and n+1")
+{
+    unsigned int constexpr maxPath = DCGM_POLICY_MAX_PATH;
+    struct PathLengthCase
+    {
+        unsigned int length;
+        dcgmReturn_t expectedRet;
+        bool shouldDispatch;
+    };
+
+    PathLengthCase const cases[] = {
+        { maxPath - 1, DCGM_ST_OK, true },
+        { maxPath, DCGM_ST_BADPARAM, false },
+        { maxPath + 1, DCGM_ST_BADPARAM, false },
+    };
+
+    for (auto const &testCase : cases)
+    {
+        DYNAMIC_SECTION("path length " << testCase.length)
+        {
+            ModuleSendFake::Reset();
+            std::string const path(testCase.length, 'a');
+            CHECK(dcgmPolicyImport_v2(handle, path.c_str(), nullptr, nullptr) == testCase.expectedRet);
+            if (testCase.shouldDispatch)
+            {
+                RequireCommands({ { DcgmModuleIdPolicy, DCGM_POLICY_SR_IMPORT } });
+                CHECK(ModuleSendFake::m_lastImportPathLength == testCase.length);
+            }
+            else
+            {
+                CHECK(ModuleSendFake::m_commands.empty());
+            }
+        }
+    }
+}
+
 SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: fake-entity wrapper distinguishes transport and command failures")
 {
     GIVEN("a valid fake-entity creation request")
@@ -5038,5 +5563,270 @@ SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: fake-entity wrapper disting
                 RequireCommands({ { DcgmModuleIdCore, DCGM_CORE_SR_CREATE_FAKE_ENTITIES } });
             }
         }
+    }
+}
+
+SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: configuration versions preserve clock units and array strides")
+{
+    GIVEN("a hertz configuration")
+    {
+        dcgmConfig_t config {};
+        config.version                         = dcgmConfig_version;
+        config.perfState.targetClocks.memClock = 5100000000LL;
+        auto const blank
+            = GENERATE(DCGM_INT64_BLANK, DCGM_INT64_NOT_FOUND, DCGM_INT64_NOT_SUPPORTED, DCGM_INT64_NOT_PERMISSIONED);
+        config.perfState.targetClocks.smClock = blank;
+        config.powerLimit.val                 = 275;
+        CHECK(helperConfigSet(handle, 1, &config, 0) == DCGM_ST_OK);
+        CHECK(ModuleSendFake::m_lastConfig.version == dcgmConfig_version);
+        CHECK(ModuleSendFake::m_lastConfig.perfState.targetClocks.memClock == 5100000000LL);
+        CHECK(ModuleSendFake::m_lastConfig.perfState.targetClocks.smClock == blank);
+        CHECK(ModuleSendFake::m_lastConfig.powerLimit.val == 275);
+    }
+    GIVEN("a frequency that cannot be represented in the device's MHz interface")
+    {
+        dcgmConfig_t config {};
+        config.version = dcgmConfig_version;
+        config.perfState.targetClocks.memClock
+            = GENERATE(-1LL, 1LL, 5100000001LL, static_cast<long long>(DCGM_INT32_BLANK) * 1000000);
+        CHECK(helperConfigSet(handle, 1, &config, 0) == DCGM_ST_BADPARAM);
+        CHECK(ModuleSendFake::m_commands.empty());
+    }
+    GIVEN("a latest-version output array")
+    {
+        std::array<dcgmConfig_t, 2> configs {};
+        for (auto &config : configs)
+        {
+            config.version = dcgmConfig_version;
+        }
+        REQUIRE(helperConfigGet(handle, 1, DCGM_CONFIG_CURRENT_STATE, 2, configs.data(), 0) == DCGM_ST_OK);
+        CHECK(configs[0].perfState.targetClocks.memClock == 5100000000LL);
+        CHECK(configs[0].perfState.targetClocks.smClock == DCGM_INT64_NOT_SUPPORTED);
+        CHECK(configs[1].perfState.targetClocks.memClock == DCGM_INT64_BLANK);
+        CHECK(configs[1].perfState.targetClocks.smClock == 1500000000LL);
+        CHECK(configs[1].powerLimit.val == 275);
+    }
+    GIVEN("a legacy output array followed by a canary")
+    {
+        struct
+        {
+            dcgmConfig_v2 configs[2] {};
+            unsigned int canary = 0x12345678;
+        } output;
+        for (auto &config : output.configs)
+        {
+            config.version = dcgmConfig_version2;
+        }
+        auto *configs = reinterpret_cast<dcgmConfig_t *>(output.configs);
+        REQUIRE(helperConfigGet(handle, 1, DCGM_CONFIG_CURRENT_STATE, 2, configs, 0) == DCGM_ST_OK);
+        CHECK(output.configs[0].version == dcgmConfig_version2);
+        CHECK(output.configs[0].perfState.targetClocks.memClock == 5100);
+        CHECK(output.configs[0].perfState.targetClocks.smClock == DCGM_INT32_NOT_SUPPORTED);
+        CHECK(output.configs[1].perfState.targetClocks.memClock == DCGM_INT32_BLANK);
+        CHECK(output.configs[1].perfState.targetClocks.smClock == 1500);
+        CHECK(output.configs[1].powerLimit.val == 275);
+        CHECK(output.canary == 0x12345678);
+        CHECK(helperConfigSet(handle, 1, configs, 0) == DCGM_ST_OK);
+        CHECK(ModuleSendFake::m_lastConfig.version == dcgmConfig_version);
+        CHECK(ModuleSendFake::m_lastConfig.perfState.targetClocks.memClock == 5100000000LL);
+        CHECK(ModuleSendFake::m_lastConfig.perfState.targetClocks.smClock == DCGM_INT64_NOT_SUPPORTED);
+    }
+}
+
+SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: device attribute versions preserve memory units and sentinels")
+{
+    auto const index        = GENERATE(Catch::Generators::range(size_t { 0 }, std::size(c_fakeMemoryValues)));
+    auto const [bytes, mib] = c_fakeMemoryValues[index];
+    auto const gpuId        = c_fakeMemoryGpuId + static_cast<unsigned int>(index);
+    CAPTURE(bytes, mib);
+
+    dcgmDeviceAttributes_t attributes {};
+    attributes.version = dcgmDeviceAttributes_version;
+    REQUIRE(dcgmGetDeviceAttributes(handle, gpuId, &attributes) == DCGM_ST_OK);
+    CHECK(attributes.version == dcgmDeviceAttributes_version);
+    CHECK(attributes.memoryUsage.version == dcgmDeviceMemoryUsage_version);
+    CHECK(attributes.memoryUsage.bar1Total == 8192LL * 1024 * 1024);
+    CHECK(attributes.memoryUsage.fbTotal == 16384LL * 1024 * 1024);
+    CHECK(attributes.memoryUsage.fbFree == 125LL * 1024 * 1024);
+    CHECK(attributes.memoryUsage.fbUsed == bytes);
+    VerifyFakeDeviceAttributes(attributes);
+
+    struct
+    {
+        dcgmDeviceAttributes_v3 attributes {};
+        unsigned int canary = 0x12345678;
+    } legacy;
+    legacy.attributes.version = dcgmDeviceAttributes_version3;
+    REQUIRE(dcgmGetDeviceAttributes(handle, gpuId, reinterpret_cast<dcgmDeviceAttributes_t *>(&legacy.attributes))
+            == DCGM_ST_OK);
+    CHECK(legacy.attributes.version == dcgmDeviceAttributes_version3);
+    CHECK(legacy.attributes.memoryUsage.version == dcgmDeviceMemoryUsage_version1);
+    CHECK(legacy.attributes.memoryUsage.bar1Total == 8192);
+    CHECK(legacy.attributes.memoryUsage.fbTotal == 16384);
+    CHECK(legacy.attributes.memoryUsage.fbFree == 125);
+    CHECK(legacy.attributes.memoryUsage.fbUsed == mib);
+    CHECK(legacy.attributes.thermalSettings.slowdownTemp == attributes.thermalSettings.slowdownTemp);
+    CHECK(std::strcmp(legacy.attributes.identifiers.uuid, attributes.identifiers.uuid) == 0);
+    CHECK(legacy.attributes.settings.persistenceModeEnabled == 1);
+    CHECK(legacy.attributes.settings.migModeEnabled == 1);
+    CHECK(legacy.attributes.settings.confidentialComputeMode == 3);
+    CHECK(legacy.canary == 0x12345678);
+
+    ModuleSendFake::m_transportReturn    = DCGM_ST_CONNECTION_NOT_VALID;
+    legacy.attributes.memoryUsage.fbUsed = 42;
+    CHECK(dcgmGetDeviceAttributes(handle, gpuId, reinterpret_cast<dcgmDeviceAttributes_t *>(&legacy.attributes))
+          == DCGM_ST_CONNECTION_NOT_VALID);
+    CHECK(legacy.attributes.memoryUsage.fbUsed == 42);
+    CHECK(legacy.canary == 0x12345678);
+}
+
+SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: PID versions preserve units, sentinels and legacy buffers")
+{
+    auto const index                 = GENERATE(Catch::Generators::range(size_t { 0 }, std::size(c_fakePidValues)));
+    auto const [value, microseconds] = c_fakePidValues[index];
+    auto const pid                   = c_fakePid + static_cast<unsigned int>(index);
+    CAPTURE(value, microseconds);
+
+    dcgmPidInfo_t info {};
+    info.version = dcgmPidInfo_version;
+    info.pid     = pid;
+    REQUIRE(dcgmGetPidInfo(handle, 5, &info) == DCGM_ST_OK);
+    REQUIRE(ModuleSendFake::m_commands.size() == 1);
+    CHECK(ModuleSendFake::m_commands.back().version == dcgm_core_msg_pid_get_info_version2);
+    CHECK(info.version == dcgmPidInfo_version3);
+    CHECK(info.numGpus == 1);
+    for (auto const *record : { &info.summary, &info.gpus[0] })
+    {
+        CHECK(record->energyConsumed == value);
+        CHECK(record->startTime == 1700000000.125);
+        CHECK(record->processUtilization.smUtil == value);
+        CHECK(record->smUtilization.average == value);
+        CHECK(record->memoryUtilization.average == value);
+        CHECK(record->pcieRxBandwidth.average == 2000);
+        CHECK(record->powerViolationTime == value);
+    }
+
+    struct
+    {
+        dcgmPidInfo_v2 info {};
+        unsigned int canary = 0x12345678;
+    } legacy;
+    legacy.info.version = dcgmPidInfo_version2;
+    legacy.info.pid     = pid;
+    auto *output        = reinterpret_cast<dcgmPidInfo_t *>(&legacy.info);
+    REQUIRE(dcgmGetPidInfo(handle, 5, output) == DCGM_ST_OK);
+    REQUIRE(ModuleSendFake::m_commands.size() == 2);
+    CHECK(ModuleSendFake::m_commands.back().version == dcgm_core_msg_pid_get_info_version1);
+    CHECK(legacy.info.version == dcgmPidInfo_version2);
+    CHECK(legacy.info.pid == 4242);
+    CHECK(legacy.info.numGpus == 1);
+    CHECK(legacy.info.gpus[0].gpuId == 3);
+    auto const blank   = DCGM_FP64_IS_BLANK(value);
+    auto const percent = blank ? nvcmvalue_double_to_int32(value) : static_cast<int>((microseconds + 5000) / 10000);
+    auto const clock   = blank ? nvcmvalue_int64_to_int32(microseconds) : 5100;
+    for (auto const *record : { &legacy.info.summary, &legacy.info.gpus[0] })
+    {
+        CHECK(record->energyConsumed == (blank ? microseconds : microseconds / 1000));
+        CHECK(record->startTime == 1700000000125000LL);
+        CHECK(record->endTime == 0);
+        CHECK(record->processUtilization.pid == 4242);
+        CHECK(record->processUtilization.smUtil == (blank ? value : value * 100.0));
+        CHECK(record->processUtilization.memUtil == (blank ? value : value * 100.0));
+        CHECK(record->smUtilization.minValue == percent);
+        CHECK(record->smUtilization.maxValue == percent);
+        CHECK(record->smUtilization.average == percent);
+        CHECK(record->memoryUtilization.average == percent);
+        CHECK(record->smClock.minValue == clock);
+        CHECK(record->smClock.maxValue == clock);
+        CHECK(record->smClock.average == clock);
+        CHECK(record->memoryClock.average == clock);
+        CHECK(record->pcieRxBandwidth.minValue == 1);
+        CHECK(record->pcieRxBandwidth.maxValue == 3);
+        CHECK(record->pcieRxBandwidth.average == 2);
+        CHECK(record->pcieTxBandwidth.average == DCGM_INT64_NOT_SUPPORTED);
+        CHECK(record->pcieReplays == 7);
+        CHECK(record->eccDoubleBit == 2);
+        CHECK(record->maxGpuMemoryUsed == 8589934592LL);
+        CHECK(record->numXidCriticalErrors == 1);
+        CHECK(record->xidCriticalErrorsTs[0] == microseconds);
+        CHECK(record->numOtherComputePids == 1);
+        CHECK(record->otherComputePids[0] == 123);
+        CHECK(record->numOtherGraphicsPids == 1);
+        CHECK(record->otherGraphicsPids[0] == 456);
+        CHECK(record->powerViolationTime == (blank ? microseconds : microseconds * 1000));
+        CHECK(record->thermalViolationTime == (blank ? microseconds : microseconds * 1000));
+        CHECK(record->reliabilityViolationTime == (blank ? microseconds : microseconds * 1000));
+        CHECK(record->boardLimitViolationTime == (blank ? microseconds : microseconds * 1000));
+        CHECK(record->lowUtilizationTime == (blank ? microseconds : microseconds * 1000));
+        CHECK(record->syncBoostTime == (blank ? microseconds : microseconds * 1000));
+        CHECK(record->overallHealth == DCGM_HEALTH_RESULT_WARN);
+        CHECK(record->incidentCount == 1);
+        CHECK(record->systems[0].system == DCGM_HEALTH_WATCH_PCIE);
+        CHECK(record->systems[0].health == DCGM_HEALTH_RESULT_WARN);
+    }
+    CHECK(legacy.canary == 0x12345678);
+
+    ModuleSendFake::m_transportReturn  = DCGM_ST_CONNECTION_NOT_VALID;
+    legacy.info.pid                    = pid;
+    legacy.info.summary.energyConsumed = 42;
+    CHECK(dcgmGetPidInfo(handle, 5, output) == DCGM_ST_CONNECTION_NOT_VALID);
+    CHECK(legacy.info.summary.energyConsumed == 42);
+    CHECK(legacy.canary == 0x12345678);
+}
+
+SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: PID validation preserves legacy buffers on failure")
+{
+    CHECK(dcgmGetPidInfo(handle, 5, nullptr) == DCGM_ST_BADPARAM);
+    dcgmPidInfo_t invalid {};
+    invalid.pid = c_fakePid;
+    CHECK(dcgmGetPidInfo(handle, 5, &invalid) == DCGM_ST_VER_MISMATCH);
+    invalid.version = dcgmPidInfo_version;
+    invalid.pid     = 0;
+    CHECK(dcgmGetPidInfo(handle, 5, &invalid) == DCGM_ST_BADPARAM);
+    invalid.version = dcgmPidInfo_version2;
+    CHECK(dcgmGetPidInfo(handle, 5, &invalid) == DCGM_ST_BADPARAM);
+
+    auto const [index, expected, count] = GENERATE(
+        Catch::Generators::table<unsigned int, dcgmReturn_t, int>({ { 0, DCGM_ST_NO_DATA, 0 },
+                                                                    { 1, DCGM_ST_BADPARAM, -1 },
+                                                                    { 2, DCGM_ST_BADPARAM, DCGM_MAX_NUM_DEVICES + 1 },
+                                                                    { 3, DCGM_ST_OK, 0 },
+                                                                    { 4, DCGM_ST_OK, DCGM_MAX_NUM_DEVICES } }));
+    CAPTURE(index, count);
+    struct
+    {
+        dcgmPidInfo_v2 info {};
+        unsigned int canary = 0x12345678;
+    } legacy;
+    auto const pid                     = c_fakePid + static_cast<unsigned int>(std::size(c_fakePidValues)) + index;
+    legacy.info.version                = dcgmPidInfo_version2;
+    legacy.info.pid                    = pid;
+    legacy.info.summary.energyConsumed = 42;
+    CHECK(dcgmGetPidInfo(handle, 5, reinterpret_cast<dcgmPidInfo_t *>(&legacy.info)) == expected);
+    CHECK(legacy.info.version == dcgmPidInfo_version2);
+    CHECK(legacy.canary == 0x12345678);
+    if (expected == DCGM_ST_OK)
+    {
+        CHECK(legacy.info.numGpus == count);
+    }
+    else
+    {
+        CHECK(legacy.info.pid == pid);
+        CHECK(legacy.info.summary.energyConsumed == 42);
+    }
+}
+
+SCENARIO_METHOD(ModuleSendHookTestFixture, "DcgmApi: finite PID measurements respect legacy numeric limits")
+{
+    auto const overflow = GENERATE(false, true);
+    CAPTURE(overflow);
+    dcgmPidInfo_v2 info {};
+    info.version = dcgmPidInfo_version2;
+    info.pid     = c_fakePid + static_cast<unsigned int>(std::size(c_fakePidValues)) + (overflow ? 6 : 5);
+    REQUIRE(dcgmGetPidInfo(handle, 5, reinterpret_cast<dcgmPidInfo_t *>(&info)) == DCGM_ST_OK);
+    for (auto const *record : { &info.summary, &info.gpus[0] })
+    {
+        CHECK(record->powerViolationTime == (overflow ? DCGM_INT64_BLANK : 8000000000000000000LL));
+        CHECK(record->smClock.average == (overflow ? DCGM_INT32_BLANK : DCGM_INT32_BLANK - 1));
     }
 }

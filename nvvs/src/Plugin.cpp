@@ -18,14 +18,15 @@
 #include "IgnoreErrorCodesHelper.h"
 #include "dcgm_fields.h"
 #include "dcgm_structs.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <HangDetectMonitor.h>
+#include <NvvsCommon.h>
 
 #include <fstream>
 #include <sys/wait.h>
 #include <utility>
 
-Plugin::Plugin(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Plugin::Plugin(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_pluginAttr {}
     , m_infoStruct {}
     , m_dcgmOps(dcgmOps)
@@ -180,6 +181,46 @@ void Plugin::SetResultForGpu(std::string const &testName, unsigned int gpuId, nv
     m_tests.at(testName).SetResultForGpu(gpuId, res);
 }
 
+void Plugin::SetResultForStop(std::string const &testName)
+{
+    DcgmLockGuard lock(&m_dataMutex);
+    auto &test                   = m_tests.at(testName);
+    bool hasTemperatureViolation = false;
+
+    auto const gpuResults    = test.GetGpuResults();
+    auto const entityResults = test.GetEntityResults();
+    test.SetResult(NVVS_RESULT_SKIP);
+    for (auto const &[gpuId, result] : gpuResults)
+    {
+        if (result == NVVS_RESULT_FAIL)
+        {
+            test.SetResultForGpu(gpuId, result);
+        }
+    }
+    for (auto const &[entity, result] : entityResults)
+    {
+        if (result == NVVS_RESULT_FAIL)
+        {
+            test.SetResultForEntity(entity, result);
+        }
+    }
+    for (auto const &error : test.GetErrors())
+    {
+        if (error.GetCode() == DCGM_FR_TEMP_VIOLATION && error.GetEntity().entityGroupId == DCGM_FE_GPU)
+        {
+            test.SetResultForGpu(error.GetEntity().entityId, NVVS_RESULT_FAIL);
+            hasTemperatureViolation = true;
+        }
+    }
+
+    if (!hasTemperatureViolation || DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::ExternalCancellation))
+    {
+        DcgmError error { DcgmError::GpuIdTag::Unknown };
+        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, error);
+        test.AddError(error);
+    }
+}
+
 void Plugin::SetResultForEntity(std::string const &testName,
                                 dcgmGroupEntityPair_t const &entity,
                                 nvvsPluginResult_t res)
@@ -252,9 +293,9 @@ std::vector<dcgmTimeseriesInfo_t> Plugin::GetCustomGpuStat(std::string const &te
     return m_tests.at(testName).GetCustomGpuStat(gpuId, name);
 }
 
-void Plugin::PopulateCustomStats(std::string const &testName, dcgmDiagCustomStats_t &customStats)
+dcgmReturn_t Plugin::PopulateCustomStats(std::string const &testName, dcgmDiagCustomStats_t &customStats)
 {
-    m_tests.at(testName).PopulateCustomStats(customStats);
+    return m_tests.at(testName).PopulateCustomStats(customStats);
 }
 
 std::string Plugin::GetDisplayName()

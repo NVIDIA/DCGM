@@ -145,6 +145,7 @@ class DcgmCollectdPlugin(DcgmReader):
             'Initializing DCGM with interval={}s'.format(g_intervalSec))
         DcgmReader.__init__(
             self,
+            hostname=g_dcgmHostName,
             fieldIds=g_publishFieldIds,
             ignoreList=g_dcgmIgnoreFields,
             fieldGroupName='collectd_plugin',

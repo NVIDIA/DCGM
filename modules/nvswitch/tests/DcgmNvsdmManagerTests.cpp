@@ -16,9 +16,17 @@
 #include "nvsdm.h"
 #include <ScopedDcgmFields.hpp>
 #include <ScopedEnvVars.hpp>
-#include <catch2/catch_all.hpp>
+#include <algorithm>
+#include <array>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <fmt/core.h>
+#include <limits>
+#include <map>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <DcgmNvSwitchManagerBase.h>
@@ -92,6 +100,25 @@ inline std::vector<dcgmFieldValue_v2> NvsdmTestBufferedValues(DcgmFvBuffer &buf)
         values.push_back(fv2);
     }
     return values;
+}
+
+inline void NvsdmTestConnectXStringField(TestDcgmNvsdmManager &nsm,
+                                         unsigned short fieldId,
+                                         std::string_view expectedValue)
+{
+    DcgmFvBuffer buf;
+    timelib64_t const now = timelib_usecSince1970();
+    auto const entity     = NvsdmTestEntity(DCGM_FE_CONNECTX, 0, fieldId);
+
+    REQUIRE(nsm.UpdateFieldsFromNvswitchLibrary(fieldId, buf, { entity }, now) == DCGM_ST_OK);
+
+    auto const values = NvsdmTestBufferedValues(buf);
+    REQUIRE(values.size() == 1);
+    CHECK(values[0].entityGroupId == DCGM_FE_CONNECTX);
+    CHECK(values[0].entityId == 0);
+    CHECK(values[0].fieldId == fieldId);
+    CHECK(values[0].fieldType == DCGM_FT_STRING);
+    CHECK(std::string_view { values[0].value.str } == expectedValue);
 }
 
 inline nvsdmTelem_v1_t NvsdmTestTelemetryU64(uint64_t value)
@@ -352,9 +379,9 @@ SCENARIO("Validating num, LID, gid and guid of NvLink from stub Nvsdm lib")
             {
                 dcgm_link_t link {};
                 link.raw = nvLink.id;
-                REQUIRE(link.parsed.type == DCGM_FE_SWITCH);
-                REQUIRE(link.parsed.switchId == 0);
-                REQUIRE(link.parsed.index == nvLink.num);
+                REQUIRE(static_cast<dcgm_field_entity_group_t>(link.parsed.type) == DCGM_FE_SWITCH);
+                REQUIRE(static_cast<dcgm_field_eid_t>(link.parsed.switchId) == 0);
+                REQUIRE(static_cast<uint32_t>(link.parsed.index) == nvLink.num);
             }
         }
 
@@ -740,7 +767,7 @@ TEST_CASE("DcgmNvsdmManager::GetEntityList")
 
 TEST_CASE("DcgmNvsdmManager::UpdateFieldsFromNvswitchLibrary")
 {
-    NvsdmMockDevice ibCx0(NVSDM_DEV_TYPE_CA, 1, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+    NvsdmMockDevice ibCx0(NVSDM_DEV_TYPE_CA, 1, 0x80000001, NVSDM_DEVICE_STATE_HEALTHY);
     nvsdmTelem_v1_t val {};
     val.valType    = NVSDM_VAL_TYPE_UINT32;
     val.val.u32Val = 128;
@@ -785,6 +812,26 @@ TEST_CASE("DcgmNvsdmManager::UpdateFieldsFromNvswitchLibrary")
         REQUIRE(fv2.fieldId == DCGM_FI_DEV_CONNECTX_TEMP_CELSIUS);
         REQUIRE(fv2.fieldType == DCGM_FT_DOUBLE);
         REQUIRE(fv2.value.dbl == 128);
+    }
+
+    SECTION("DCGM_FE_CONNECTX GUID")
+    {
+        NvsdmTestConnectXStringField(nsm, DCGM_FI_DEV_CONNECTX_GUID, "0x8000000100010001");
+    }
+
+    SECTION("DCGM_FE_CONNECTX name")
+    {
+        NvsdmTestConnectXStringField(nsm, DCGM_FI_DEV_CONNECTX_NAME, "IB-CX-1");
+    }
+
+    SECTION("DCGM_FE_CONNECTX GUID rejects an invalid entity")
+    {
+        DcgmFvBuffer buf;
+        timelib64_t const now = timelib_usecSince1970();
+        auto const entity     = NvsdmTestEntity(DCGM_FE_CONNECTX, 1, DCGM_FI_DEV_CONNECTX_GUID);
+
+        CHECK(nsm.UpdateFieldsFromNvswitchLibrary(DCGM_FI_DEV_CONNECTX_GUID, buf, { entity }, now) == DCGM_ST_BADPARAM);
+        CHECK(NvsdmTestBufferedValues(buf).empty());
     }
 }
 
@@ -942,6 +989,65 @@ TEST_CASE("Pause & Resume")
         REQUIRE(count == 1);
         REQUIRE(ids[0] == 0);
         REQUIRE(ids[1] == 5566);
+    }
+}
+
+SCENARIO("DcgmNvsdmManager backend reports active state from connection status")
+{
+    dcgmCoreCallbacks_t dcc = {};
+    auto mockNvsdm          = std::make_unique<NvsdmMock>();
+    TestDcgmNvsdmManager nsm(&dcc, std::move(mockNvsdm));
+
+    GIVEN("a null backend response pointer")
+    {
+        THEN("bad parameter is returned")
+        {
+            CHECK(nsm.GetBackend(nullptr) == DCGM_ST_BADPARAM);
+        }
+    }
+
+    GIVEN("a manager before Init")
+    {
+        dcgm_nvswitch_msg_get_backend_t msg {};
+
+        THEN("the NVSDM backend name is returned as inactive")
+        {
+            REQUIRE(nsm.GetBackend(&msg) == DCGM_ST_OK);
+            CHECK(msg.active == false);
+            CHECK(std::string_view(msg.backendName) == "NVSDM");
+        }
+    }
+
+    GIVEN("an initialized manager")
+    {
+        REQUIRE(nsm.Init() == DCGM_ST_OK);
+        dcgm_nvswitch_msg_get_backend_t msg {};
+
+        WHEN("the backend is queried while connected")
+        {
+            auto const ret = nsm.GetBackend(&msg);
+
+            THEN("it reports NVSDM as active")
+            {
+                REQUIRE(ret == DCGM_ST_OK);
+                CHECK(msg.active == true);
+                CHECK(std::string_view(msg.backendName) == "NVSDM");
+            }
+        }
+
+        WHEN("the manager is paused")
+        {
+            REQUIRE(nsm.Pause() == DCGM_ST_OK);
+            auto const ret = nsm.GetBackend(&msg);
+
+            THEN("the same backend is reported as inactive without losing the paused state")
+            {
+                REQUIRE(ret == DCGM_ST_OK);
+                CHECK(msg.active == false);
+                CHECK(std::string_view(msg.backendName) == "NVSDM");
+                CHECK(nsm.CheckConnectionStatus() == TestDcgmNvsdmManager::ConnectionStatus::Paused);
+            }
+        }
     }
 }
 
@@ -1170,6 +1276,273 @@ TEST_CASE("DcgmNvsdmManager::HandleCompositeFieldId")
     }
 }
 
+class DcgmNvsdmBandwidthTestFixture
+{
+protected:
+    ScopedDcgmFields dcgmFields;
+    dcgmCoreCallbacks_t callbacks {};
+};
+
+SCENARIO_METHOD(DcgmNvsdmBandwidthTestFixture, "DcgmNvsdmManager: publishes ConnectX PCIe bandwidth and legacy speed")
+{
+    auto const [fieldId, legacyId, counter]
+        = GENERATE(table<unsigned short, unsigned short, nvsdmConnectXTelemCounter_t>({
+            { DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND,
+              DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_SPEED,
+              NVSDM_CONNECTX_TELEM_CTR_ACTIVE_PCIE_LINK_SPEED },
+            { DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND,
+              DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_SPEED,
+              NVSDM_CONNECTX_TELEM_CTR_EXPECT_PCIE_LINK_SPEED },
+        }));
+    auto const [rawValue, expectedBytes] = GENERATE(table<int64_t, int64_t>({
+        { -1, DCGM_INT64_BLANK },
+        { 0, 0 },
+        { 1, 123076 },
+        { 8000, 984615384 },
+        { 16000, 1969230769 },
+        { 32000, 3938461538 },
+        { 74939897799444, 9223372036854646784 },
+        { 74939897799445, 9223372036854770688 },
+        { 74939897799446, DCGM_INT64_BLANK },
+    }));
+    CAPTURE(fieldId, legacyId, rawValue);
+
+    NvsdmMockDevice device(NVSDM_DEV_TYPE_CA, 0, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+    auto telemetry = NvsdmTestTelemetryS64(rawValue);
+    SECTION("Integer telemetry")
+    {}
+    SECTION("Nonfinite or overflowing double telemetry")
+    {
+        auto const invalidValue = GENERATE(std::numeric_limits<double>::quiet_NaN(),
+                                           std::numeric_limits<double>::infinity(),
+                                           -std::numeric_limits<double>::infinity(),
+                                           std::numeric_limits<double>::max());
+        CAPTURE(invalidValue);
+        telemetry = NvsdmTestTelemetryDouble(invalidValue);
+    }
+    bool const invalidDouble = telemetry.valType == NVSDM_VAL_TYPE_DOUBLE;
+    device.SetFieldValue(counter, telemetry);
+    auto mock = std::make_unique<NvsdmMock>();
+    mock->InjectDevice(device);
+    NvsdmMockDevice healthyDevice(NVSDM_DEV_TYPE_CA, 1, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+    healthyDevice.SetFieldValue(counter, NvsdmTestTelemetryS64(8000));
+    mock->InjectDevice(healthyDevice);
+    DcgmNvsdmManager manager(&callbacks, std::move(mock));
+    REQUIRE(manager.Init() == DCGM_ST_OK);
+
+    DcgmFvBuffer buf;
+    for (auto id : { fieldId, legacyId })
+    {
+        if (invalidDouble && id == legacyId)
+        {
+            continue;
+        }
+        auto const entity = NvsdmTestEntity(DCGM_FE_CONNECTX, 0, id);
+        REQUIRE(entity.fieldMeta != nullptr);
+        CHECK(entity.fieldMeta->entityLevel == DCGM_FE_CONNECTX);
+        auto const healthyEntity = NvsdmTestEntity(DCGM_FE_CONNECTX, 1, id);
+        auto const status        = manager.UpdateFieldsFromNvswitchLibrary(id, buf, { entity, healthyEntity }, 123);
+        REQUIRE(status == DCGM_ST_OK);
+    }
+    REQUIRE(DcgmFieldGetById(fieldId)->valueFormat != nullptr);
+    CHECK(std::string_view(DcgmFieldGetById(fieldId)->valueFormat->unit) == "B/s");
+    auto const values = NvsdmTestBufferedValues(buf);
+    REQUIRE(values.size() == (invalidDouble ? 2 : 4));
+    CHECK(values[0].fieldId == fieldId);
+    CHECK(values[0].entityGroupId == DCGM_FE_CONNECTX);
+    CHECK(values[0].entityId == 0);
+    CHECK(values[0].status == (invalidDouble || expectedBytes == DCGM_INT64_BLANK ? DCGM_ST_MAX_LIMIT : DCGM_ST_OK));
+    CHECK(values[0].fieldType == DCGM_FT_INT64);
+    CHECK(values[0].value.i64 == (invalidDouble ? DCGM_INT64_BLANK : expectedBytes));
+    CHECK(values[1].fieldId == fieldId);
+    CHECK(values[1].entityId == 1);
+    CHECK(values[1].status == DCGM_ST_OK);
+    CHECK(values[1].value.i64 == 984615384);
+    if (invalidDouble)
+    {
+        return;
+    }
+    CHECK(values[2].fieldId == legacyId);
+    CHECK(values[2].fieldType == DCGM_FT_INT64);
+    CHECK(values[2].value.i64 == rawValue);
+    CHECK(values[3].fieldId == legacyId);
+    CHECK(values[3].value.i64 == 8000);
+}
+
+SCENARIO("DcgmNvsdmManager: publishes per-link byte totals from EXT_*_DATA")
+{
+    ScopedDcgmFields dcgmFields;
+
+    GIVEN("an active link with a raw EXT_*_DATA counter")
+    {
+        auto const [byteFieldId, deprecatedFieldId, telemCtr]
+            = GENERATE(table<unsigned short, unsigned short, nvsdmPortTelemCounter_t>({
+                { DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL,
+                  DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX,
+                  NVSDM_PORT_TELEM_CTR_EXT_XMIT_DATA },
+                { DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL,
+                  DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX,
+                  NVSDM_PORT_TELEM_CTR_EXT_RCV_DATA },
+            }));
+        auto const [rawValue, expectedByteStatus] = GENERATE(table<uint64_t, dcgmReturn_t>({
+            { 0ull, DCGM_ST_OK },
+            { 1ull, DCGM_ST_OK },
+            { 42ull, DCGM_ST_OK },
+            { static_cast<uint64_t>(INT64_MAX / 4) - 1ull, DCGM_ST_OK },
+            { static_cast<uint64_t>(INT64_MAX / 4), DCGM_ST_OK },
+            { static_cast<uint64_t>(INT64_MAX / 4) + 1ull, DCGM_ST_MAX_LIMIT },
+        }));
+        CAPTURE(byteFieldId, deprecatedFieldId, telemCtr, rawValue, expectedByteStatus);
+
+        constexpr unsigned int switchID = 0;
+        NvsdmMockDevice dev(NVSDM_DEV_TYPE_SWITCH, switchID, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+        NvsdmMockPort port(0, 5566);
+        port.SetPortState(NVSDM_PORT_STATE_ACTIVE);
+        port.SetFieldValue(telemCtr, NvsdmTestTelemetryU64(rawValue));
+        dev.AddPort(port);
+
+        auto mockNvsdm = std::make_unique<NvsdmMock>();
+        mockNvsdm->InjectDevice(dev);
+        dcgmCoreCallbacks_t dcc = {};
+        TestDcgmNvsdmManager nsm(&dcc, std::move(mockNvsdm));
+        REQUIRE(nsm.Init() == DCGM_ST_OK);
+
+        WHEN("the per-link byte-total field is updated")
+        {
+            DcgmFvBuffer buf;
+            auto entity = NvsdmTestEntity(DCGM_FE_LINK, NvsdmTestLinkEid(switchID, 0), byteFieldId);
+            auto const result
+                = nsm.UpdateFieldsFromNvswitchLibrary(byteFieldId, buf, { entity }, timelib_usecSince1970());
+            auto *fv = NvsdmTestFirstBufferedValue(buf);
+
+            THEN("representable values are scaled and overflow is rejected")
+            {
+                CHECK(result == expectedByteStatus);
+                if (expectedByteStatus == DCGM_ST_OK)
+                {
+                    REQUIRE(fv != nullptr);
+                    CHECK(fv->fieldId == byteFieldId);
+                    CHECK(fv->value.i64 == static_cast<int64_t>(rawValue) * 4);
+                }
+                else
+                {
+                    CHECK(fv == nullptr);
+                }
+            }
+        }
+
+        WHEN("the deprecated link throughput field is updated")
+        {
+            DcgmFvBuffer buf;
+            auto entity = NvsdmTestEntity(DCGM_FE_LINK, NvsdmTestLinkEid(switchID, 0), deprecatedFieldId);
+            REQUIRE(nsm.UpdateFieldsFromNvswitchLibrary(deprecatedFieldId, buf, { entity }, timelib_usecSince1970())
+                    == DCGM_ST_OK);
+            auto *fv = NvsdmTestFirstBufferedValue(buf);
+            REQUIRE(fv != nullptr);
+
+            THEN("the published value is left unscaled")
+            {
+                CHECK(fv->fieldId == deprecatedFieldId);
+                CHECK(fv->value.i64 == static_cast<int64_t>(rawValue));
+            }
+        }
+    }
+}
+
+SCENARIO("DcgmNvsdmManager: publishes switch byte totals from composite EXT_*_DATA counters")
+{
+    ScopedDcgmFields dcgmFields;
+
+    GIVEN("two active links with raw EXT_*_DATA counters")
+    {
+        auto const [byteFieldId, deprecatedFieldId, telemCtr]
+            = GENERATE(table<unsigned short, unsigned short, nvsdmPortTelemCounter_t>({
+                { DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL,
+                  DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX,
+                  NVSDM_PORT_TELEM_CTR_EXT_XMIT_DATA },
+                { DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL,
+                  DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX,
+                  NVSDM_PORT_TELEM_CTR_EXT_RCV_DATA },
+            }));
+        auto const [firstRawValue, secondRawValue, expectedByteStatus]
+            = GENERATE(table<uint64_t, uint64_t, dcgmReturn_t>({
+                { 0ull, 0ull, DCGM_ST_OK },
+                { 1ull, 0ull, DCGM_ST_OK },
+                { 11ull, 17ull, DCGM_ST_OK },
+                { static_cast<uint64_t>(INT64_MAX / 4) - 1ull, 1ull, DCGM_ST_OK },
+                { static_cast<uint64_t>(INT64_MAX / 4), 1ull, DCGM_ST_MAX_LIMIT },
+            }));
+        CAPTURE(byteFieldId, deprecatedFieldId, telemCtr, firstRawValue, secondRawValue, expectedByteStatus);
+
+        constexpr unsigned int switchID = 0;
+        NvsdmMockDevice dev(NVSDM_DEV_TYPE_SWITCH, switchID, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+
+        NvsdmMockPort firstPort(0, 5566);
+        firstPort.SetPortState(NVSDM_PORT_STATE_ACTIVE);
+        firstPort.SetFieldValue(telemCtr, NvsdmTestTelemetryU64(firstRawValue));
+        dev.AddPort(firstPort);
+
+        NvsdmMockPort secondPort(1, 5566);
+        secondPort.SetPortState(NVSDM_PORT_STATE_ACTIVE);
+        secondPort.SetFieldValue(telemCtr, NvsdmTestTelemetryU64(secondRawValue));
+        dev.AddPort(secondPort);
+
+        auto mockNvsdm = std::make_unique<NvsdmMock>();
+        mockNvsdm->InjectDevice(dev);
+        dcgmCoreCallbacks_t dcc = {};
+        TestDcgmNvsdmManager nsm(&dcc, std::move(mockNvsdm));
+        REQUIRE(nsm.Init() == DCGM_ST_OK);
+
+        uint64_t const rawTotal = firstRawValue + secondRawValue;
+
+        WHEN("the switch byte-total field is updated")
+        {
+            DcgmFvBuffer buf;
+            auto entity = NvsdmTestEntity(DCGM_FE_SWITCH, switchID, byteFieldId);
+            auto const result
+                = nsm.UpdateFieldsFromNvswitchLibrary(byteFieldId, buf, { entity }, timelib_usecSince1970());
+            auto const values = NvsdmTestBufferedValues(buf);
+
+            THEN("the active-link total is scaled and overflow is rejected")
+            {
+                CHECK(result == expectedByteStatus);
+                if (expectedByteStatus == DCGM_ST_OK)
+                {
+                    REQUIRE(values.size() == 1);
+                    CHECK(values[0].entityGroupId == DCGM_FE_SWITCH);
+                    CHECK(values[0].entityId == switchID);
+                    CHECK(values[0].fieldId == byteFieldId);
+                    CHECK(values[0].status == DCGM_ST_OK);
+                    CHECK(values[0].value.i64 == static_cast<int64_t>(rawTotal * 4));
+                }
+                else
+                {
+                    CHECK(values.empty());
+                }
+            }
+        }
+
+        WHEN("the deprecated switch throughput field is updated")
+        {
+            DcgmFvBuffer buf;
+            auto entity = NvsdmTestEntity(DCGM_FE_SWITCH, switchID, deprecatedFieldId);
+            REQUIRE(nsm.UpdateFieldsFromNvswitchLibrary(deprecatedFieldId, buf, { entity }, timelib_usecSince1970())
+                    == DCGM_ST_OK);
+            auto const values = NvsdmTestBufferedValues(buf);
+
+            THEN("the active-link total is left unscaled")
+            {
+                REQUIRE(values.size() == 1);
+                CHECK(values[0].entityGroupId == DCGM_FE_SWITCH);
+                CHECK(values[0].entityId == switchID);
+                CHECK(values[0].fieldId == deprecatedFieldId);
+                CHECK(values[0].status == DCGM_ST_OK);
+                CHECK(values[0].value.i64 == static_cast<int64_t>(rawTotal));
+            }
+        }
+    }
+}
+
 
 SCENARIO("DcgmNvsdmManager: handles deterministic telemetry edge cases")
 {
@@ -1317,6 +1690,35 @@ SCENARIO("DcgmNvsdmManager: rejects unsupported or invalid public field update i
                 CHECK(fv->entityGroupId == DCGM_FE_LINK);
                 CHECK(fv->entityId == NvsdmTestLinkEid(switchID, 0));
                 CHECK(fv->fieldId == DCGM_FI_DEV_NVSWITCH_LINK_FATAL_ERRORS);
+                CHECK(fv->status == DCGM_ST_OK);
+            }
+        }
+
+        WHEN("a switch requests a documented unsupported platform metric")
+        {
+            auto const fieldId = GENERATE(DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ,
+                                          DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_REV,
+                                          DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_DVDD,
+                                          DCGM_FI_DEV_NVSWITCH_POWER_DVDD_WATTS,
+                                          DCGM_FI_DEV_NVSWITCH_POWER_HVDD_WATTS,
+                                          DCGM_FI_DEV_NVSWITCH_TEMP_SLOWDOWN_CELSIUS,
+                                          DCGM_FI_DEV_NVSWITCH_TEMP_SHUTDOWN_CELSIUS,
+                                          DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS,
+                                          DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS,
+                                          DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS);
+            CAPTURE(fieldId);
+            DcgmFvBuffer buf;
+            auto entity = NvsdmTestEntity(DCGM_FE_SWITCH, switchID, fieldId);
+
+            THEN("the manager reports that NVSDM does not support the metric")
+            {
+                CHECK(nsm.UpdateFieldsFromNvswitchLibrary(fieldId, buf, { entity }, timelib_usecSince1970())
+                      == DCGM_ST_NOT_SUPPORTED);
+                auto *fv = NvsdmTestFirstBufferedValue(buf);
+                REQUIRE(fv != nullptr);
+                CHECK(fv->entityGroupId == DCGM_FE_SWITCH);
+                CHECK(fv->entityId == switchID);
+                CHECK(fv->fieldId == fieldId);
                 CHECK(fv->status == DCGM_ST_OK);
             }
         }
@@ -1483,6 +1885,151 @@ TEST_CASE("DcgmNvsdmManager::HandleInfoField")
         REQUIRE(fv->status == DCGM_ST_OK);
         REQUIRE(std::string(fv->value.str) == "35.2014.4770");
     }
+
+    SECTION("Switch name field returns cached device name")
+    {
+        DcgmFvBuffer buf;
+        timelib64_t const now = timelib_usecSince1970();
+        auto const entity     = NvsdmTestEntity(DCGM_FE_SWITCH, 0, DCGM_FI_DEV_NVSWITCH_NAME);
+
+        REQUIRE(nsm.UpdateFieldsFromNvswitchLibrary(DCGM_FI_DEV_NVSWITCH_NAME, buf, { entity }, now) == DCGM_ST_OK);
+
+        auto const values = NvsdmTestBufferedValues(buf);
+        REQUIRE(values.size() == 1);
+        CHECK(values[0].entityGroupId == DCGM_FE_SWITCH);
+        CHECK(values[0].entityId == 0);
+        CHECK(values[0].fieldId == DCGM_FI_DEV_NVSWITCH_NAME);
+        CHECK(values[0].fieldType == DCGM_FT_STRING);
+        CHECK(values[0].status == DCGM_ST_OK);
+        CHECK(std::string_view { values[0].value.str } == "SW-0");
+    }
+
+    SECTION("Switch name field rejects an invalid entity")
+    {
+        DcgmFvBuffer buf;
+        timelib64_t const now = timelib_usecSince1970();
+        auto const entity     = NvsdmTestEntity(DCGM_FE_SWITCH, 1, DCGM_FI_DEV_NVSWITCH_NAME);
+
+        CHECK(nsm.UpdateFieldsFromNvswitchLibrary(DCGM_FI_DEV_NVSWITCH_NAME, buf, { entity }, now) == DCGM_ST_BADPARAM);
+        CHECK(NvsdmTestBufferedValues(buf).empty());
+    }
+}
+
+SCENARIO("DcgmNvsdmManager: publishes the NvSwitch name for each switch entity")
+{
+    constexpr uint16_t c_portLid    = 1234;
+    constexpr uint32_t c_vendorId   = 0xc8763;
+    constexpr uint16_t c_connectXId = 2;
+
+    GIVEN("two NvSwitches and one ConnectX device")
+    {
+        NvsdmMockDevice firstSwitch(NVSDM_DEV_TYPE_SWITCH, 4, c_vendorId, NVSDM_DEVICE_STATE_HEALTHY);
+        NvsdmMockDevice secondSwitch(NVSDM_DEV_TYPE_SWITCH, 9, c_vendorId, NVSDM_DEVICE_STATE_HEALTHY);
+        NvsdmMockDevice connectX(NVSDM_DEV_TYPE_CA, c_connectXId, c_vendorId, NVSDM_DEVICE_STATE_HEALTHY);
+        firstSwitch.AddPort(NvsdmMockPort(0, c_portLid));
+        secondSwitch.AddPort(NvsdmMockPort(0, c_portLid));
+        connectX.AddPort(NvsdmMockPort(0, c_portLid));
+
+        auto mockNvsdm = std::make_unique<NvsdmMock>();
+        mockNvsdm->InjectDevice(firstSwitch);
+        mockNvsdm->InjectDevice(secondSwitch);
+        mockNvsdm->InjectDevice(connectX);
+
+        ScopedDcgmFields dcgmFields;
+        dcgmCoreCallbacks_t dcc = {};
+        TestDcgmNvsdmManager nsm(&dcc, std::move(mockNvsdm));
+        REQUIRE(nsm.Init() == DCGM_ST_OK);
+
+        WHEN("the switch name is updated for both switch entities")
+        {
+            DcgmFvBuffer buf;
+            timelib64_t const now = timelib_usecSince1970();
+            auto const result
+                = nsm.UpdateFieldsFromNvswitchLibrary(DCGM_FI_DEV_NVSWITCH_NAME,
+                                                      buf,
+                                                      { NvsdmTestEntity(DCGM_FE_SWITCH, 0, DCGM_FI_DEV_NVSWITCH_NAME),
+                                                        NvsdmTestEntity(DCGM_FE_SWITCH, 1, DCGM_FI_DEV_NVSWITCH_NAME) },
+                                                      now);
+
+            THEN("each switch entity reports its own name")
+            {
+                CHECK(result == DCGM_ST_OK);
+                auto const values = NvsdmTestBufferedValues(buf);
+                REQUIRE(values.size() == 2);
+                std::map<dcgm_field_eid_t, std::string> namesByEntityId;
+                for (auto const &value : values)
+                {
+                    CAPTURE(value.entityId);
+                    CHECK(value.entityGroupId == DCGM_FE_SWITCH);
+                    CHECK(value.fieldId == DCGM_FI_DEV_NVSWITCH_NAME);
+                    CHECK(value.fieldType == DCGM_FT_STRING);
+                    CHECK(value.status == DCGM_ST_OK);
+                    namesByEntityId[value.entityId] = value.value.str;
+                }
+                CHECK(namesByEntityId == std::map<dcgm_field_eid_t, std::string> { { 0, "SW-4" }, { 1, "SW-9" } });
+            }
+        }
+
+        WHEN("the switch name is requested for a ConnectX entity")
+        {
+            DcgmFvBuffer buf;
+            timelib64_t const now = timelib_usecSince1970();
+            auto const result     = nsm.UpdateFieldsFromNvswitchLibrary(
+                DCGM_FI_DEV_NVSWITCH_NAME,
+                buf,
+                { NvsdmTestEntity(DCGM_FE_CONNECTX, 0, DCGM_FI_DEV_NVSWITCH_NAME) },
+                now);
+
+            THEN("a blank NOT_SUPPORTED value is published for the ConnectX entity")
+            {
+                CHECK(result == DCGM_ST_OK);
+                auto const values = NvsdmTestBufferedValues(buf);
+                REQUIRE(values.size() == 1);
+                CHECK(values[0].entityGroupId == DCGM_FE_CONNECTX);
+                CHECK(values[0].entityId == 0);
+                CHECK(values[0].fieldId == DCGM_FI_DEV_NVSWITCH_NAME);
+                CHECK(values[0].fieldType == DCGM_FT_STRING);
+                CHECK(values[0].status == DCGM_ST_NOT_SUPPORTED);
+                CHECK(std::string_view { values[0].value.str } == DCGM_STR_BLANK);
+            }
+        }
+    }
+}
+
+TEST_CASE("DcgmNvsdmManager::HandleInfoField - ConnectX PCI bus ID")
+{
+    NvsdmMockDevice ibCx0(NVSDM_DEV_TYPE_CA, 1, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+    ibCx0.SetPCIInfo(0x0001, 0x3b, 0x02, 0x3);
+    NvsdmMockPort port0(0, 1234);
+    ibCx0.AddPort(port0);
+
+    std::unique_ptr<NvsdmMock> mockNvsdm = std::make_unique<NvsdmMock>();
+    mockNvsdm->InjectDevice(ibCx0);
+
+    DcgmFieldsInit();
+    dcgmCoreCallbacks_t dcc = {};
+    TestDcgmNvsdmManager nsm(&dcc, std::move(mockNvsdm));
+    REQUIRE(nsm.Init() == DCGM_ST_OK);
+
+    DcgmFvBuffer buf;
+    timelib64_t now = timelib_usecSince1970();
+    std::vector<dcgm_field_update_info_t> entities;
+    dcgm_field_update_info_t entity;
+    entity.entityGroupId = DCGM_FE_CONNECTX;
+    entity.entityId      = 0;
+    entity.fieldMeta     = DcgmFieldGetById(DCGM_FI_DEV_CONNECTX_PCI_BUS_ID);
+    entities.push_back(entity);
+
+    REQUIRE(nsm.UpdateFieldsFromNvswitchLibrary(DCGM_FI_DEV_CONNECTX_PCI_BUS_ID, buf, entities, now) == DCGM_ST_OK);
+
+    dcgmBufferedFvCursor_t cursor = 0;
+    dcgmBufferedFv_t *fv          = buf.GetNextFv(&cursor);
+    REQUIRE(fv != nullptr);
+    REQUIRE(fv->entityGroupId == DCGM_FE_CONNECTX);
+    REQUIRE(fv->entityId == 0);
+    REQUIRE(fv->fieldId == DCGM_FI_DEV_CONNECTX_PCI_BUS_ID);
+    REQUIRE(fv->status == DCGM_ST_OK);
+    REQUIRE(std::string(fv->value.str) == "0001:3b:02.3");
 }
 
 TEST_CASE("DcgmNvsdmManager::HandleInfoField - Missing info returns NOT_SUPPORTED")
@@ -1522,6 +2069,38 @@ TEST_CASE("DcgmNvsdmManager::HandleInfoField - Missing info returns NOT_SUPPORTE
         dcgmBufferedFv_t *fv          = buf.GetNextFv(&cursor);
         REQUIRE(fv != nullptr);
         REQUIRE(fv->fieldId == DCGM_FI_DEV_NVSWITCH_PCIE_BUS);
+        REQUIRE(fv->status == DCGM_ST_NOT_SUPPORTED);
+    }
+
+    SECTION("ConnectX PCI bus ID returns NOT_SUPPORTED when hasPciInfo is false")
+    {
+        NvsdmMockDevice ibCx0(NVSDM_DEV_TYPE_CA, 1, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+        NvsdmMockPort port0(0, nvsdmPortLID);
+        ibCx0.AddPort(port0);
+
+        std::unique_ptr<NvsdmMock> connectXMock = std::make_unique<NvsdmMock>();
+        connectXMock->InjectDevice(ibCx0);
+
+        dcgmCoreCallbacks_t connectXDcc = {};
+        TestDcgmNvsdmManager connectXNsm(&connectXDcc, std::move(connectXMock));
+        REQUIRE(connectXNsm.Init() == DCGM_ST_OK);
+
+        DcgmFvBuffer buf;
+        timelib64_t now = timelib_usecSince1970();
+        std::vector<dcgm_field_update_info_t> entities;
+        dcgm_field_update_info_t entity;
+        entity.entityGroupId = DCGM_FE_CONNECTX;
+        entity.entityId      = 0;
+        entity.fieldMeta     = DcgmFieldGetById(DCGM_FI_DEV_CONNECTX_PCI_BUS_ID);
+        entities.push_back(entity);
+
+        REQUIRE(connectXNsm.UpdateFieldsFromNvswitchLibrary(DCGM_FI_DEV_CONNECTX_PCI_BUS_ID, buf, entities, now)
+                == DCGM_ST_OK);
+
+        dcgmBufferedFvCursor_t cursor = 0;
+        dcgmBufferedFv_t *fv          = buf.GetNextFv(&cursor);
+        REQUIRE(fv != nullptr);
+        REQUIRE(fv->fieldId == DCGM_FI_DEV_CONNECTX_PCI_BUS_ID);
         REQUIRE(fv->status == DCGM_ST_NOT_SUPPORTED);
     }
 
@@ -1574,6 +2153,29 @@ TEST_CASE("DcgmNvsdmManager::HandleInfoField - Missing info returns NOT_SUPPORTE
         REQUIRE(fv->fieldId == DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION);
         REQUIRE(fv->status == DCGM_ST_NOT_SUPPORTED);
         REQUIRE(std::string(fv->value.str) == DCGM_STR_BLANK);
+    }
+
+    SECTION("Switch name field returns NOT_SUPPORTED when the name is unavailable or empty")
+    {
+        auto const name = GENERATE(std::optional<std::string> {}, std::optional<std::string> { "" });
+        CAPTURE(name.has_value());
+        REQUIRE(nsm.m_nvSwitchDevices.size() == 1);
+        nsm.m_nvSwitchDevices[0].name = name;
+
+        DcgmFvBuffer buf;
+        timelib64_t const now = timelib_usecSince1970();
+        auto const entity     = NvsdmTestEntity(DCGM_FE_SWITCH, 0, DCGM_FI_DEV_NVSWITCH_NAME);
+
+        REQUIRE(nsm.UpdateFieldsFromNvswitchLibrary(DCGM_FI_DEV_NVSWITCH_NAME, buf, { entity }, now) == DCGM_ST_OK);
+
+        auto const values = NvsdmTestBufferedValues(buf);
+        REQUIRE(values.size() == 1);
+        CHECK(values[0].entityGroupId == DCGM_FE_SWITCH);
+        CHECK(values[0].entityId == 0);
+        CHECK(values[0].fieldId == DCGM_FI_DEV_NVSWITCH_NAME);
+        CHECK(values[0].fieldType == DCGM_FT_STRING);
+        CHECK(values[0].status == DCGM_ST_NOT_SUPPORTED);
+        CHECK(std::string_view { values[0].value.str } == DCGM_STR_BLANK);
     }
 }
 
@@ -1729,6 +2331,265 @@ SCENARIO("DcgmNvsdmManager: public list, status, watch, and update error paths")
                 CHECK(fv->entityId == 7);
                 CHECK(fv->fieldId == DCGM_FI_DEV_BOARD_POWER_WATTS);
                 CHECK(fv->status == DCGM_ST_OK);
+            }
+        }
+    }
+}
+
+class DcgmNvsdmLinkStateTestFixture
+{
+protected:
+    static constexpr uint16_t c_portLid              = 1234;
+    static constexpr unsigned int c_maxPort          = DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH - 1;
+    static constexpr unsigned int c_overPort         = DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH;
+    static constexpr int64_t c_switchTemp            = 61;
+    static constexpr unsigned int c_switch0Id        = 0;
+    static constexpr unsigned int c_switch1Id        = 1;
+    static constexpr unsigned int c_switch0FirstPort = 73;
+    static constexpr unsigned int c_switch0LastPort  = 72;
+    static constexpr unsigned int c_switch0NumLinks  = 74;
+    static constexpr std::array c_switch0DownPorts   = { 36u, 40u, 44u, 48u, 52u, 56u, 60u, 64u, 68u };
+    static constexpr unsigned int c_switch1DownPort  = 0;
+    static constexpr unsigned int c_switch0KeptPort  = 0;
+    static constexpr unsigned int c_switch0DeviceIdx = 0;
+    static constexpr unsigned int c_switch1NumLinks  = 2;
+    static constexpr unsigned int c_switch2Id        = 2;
+    static constexpr unsigned int c_switch2NumLinks  = DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH;
+    static constexpr unsigned int c_switch3Id        = 3;
+    static constexpr unsigned int c_switch3NumLinks  = DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH;
+
+    static bool IsSwitch0DownPort(unsigned int portNum)
+    {
+        return std::ranges::find(c_switch0DownPorts, portNum) != c_switch0DownPorts.end();
+    }
+
+    static NvsdmMockPort MakePort(unsigned int portNum, nvsdmPortState_t state)
+    {
+        NvsdmMockPort port(portNum, c_portLid);
+        port.SetPortState(state);
+        return port;
+    }
+
+    static NvsdmMockPort MakeSwitch0Port(unsigned int portNum)
+    {
+        return MakePort(portNum, IsSwitch0DownPort(portNum) ? NVSDM_PORT_STATE_DOWN : NVSDM_PORT_STATE_ACTIVE);
+    }
+
+    static std::unique_ptr<NvsdmMock> MakeNvsdm()
+    {
+        NvsdmMockDevice switch0(NVSDM_DEV_TYPE_SWITCH, c_switch0Id, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+        NvsdmMockPort firstPort = MakeSwitch0Port(c_switch0FirstPort);
+        firstPort.SetFieldValue(NVSDM_PLATFORM_TELEM_CTR_TEMPERATURE, NvsdmTestTelemetryS64(c_switchTemp));
+        switch0.AddPort(firstPort);
+        for (unsigned int portNum = c_switch0LastPort; portNum-- > 0;)
+        {
+            switch0.AddPort(MakeSwitch0Port(portNum));
+        }
+        switch0.AddPort(MakePort(NVSDM_MANAGEMENT_PORT_NUMBER, NVSDM_PORT_STATE_ACTIVE));
+        switch0.AddPort(MakeSwitch0Port(c_switch0LastPort));
+
+        NvsdmMockDevice switch1(NVSDM_DEV_TYPE_SWITCH, c_switch1Id, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+        switch1.AddPort(MakePort(c_switch1DownPort, NVSDM_PORT_STATE_DOWN));
+        switch1.AddPort(MakePort(c_maxPort, NVSDM_PORT_STATE_ACTIVE));
+        switch1.AddPort(MakePort(c_overPort, NVSDM_PORT_STATE_ACTIVE));
+
+        NvsdmMockDevice switch2(NVSDM_DEV_TYPE_SWITCH, c_switch2Id, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+        switch2.AddPort(MakePort(NVSDM_MANAGEMENT_PORT_NUMBER, NVSDM_PORT_STATE_ACTIVE));
+        for (unsigned int portNum = 0; portNum < c_switch2NumLinks; portNum++)
+        {
+            switch2.AddPort(MakePort(portNum, NVSDM_PORT_STATE_ACTIVE));
+        }
+
+        NvsdmMockDevice switch3(NVSDM_DEV_TYPE_SWITCH, c_switch3Id, 0xc8763, NVSDM_DEVICE_STATE_HEALTHY);
+        switch3.AddPort(MakePort(c_overPort, NVSDM_PORT_STATE_ACTIVE));
+        for (unsigned int portNum = 0; portNum < c_switch3NumLinks; portNum++)
+        {
+            switch3.AddPort(MakePort(portNum, NVSDM_PORT_STATE_ACTIVE));
+        }
+
+        auto nvsdm = std::make_unique<NvsdmMock>();
+        nvsdm->InjectDevice(switch0);
+        nvsdm->InjectDevice(switch1);
+        nvsdm->InjectDevice(switch2);
+        nvsdm->InjectDevice(switch3);
+        return nvsdm;
+    }
+
+    ScopedDcgmFields m_dcgmFields;
+    dcgmCoreCallbacks_t m_callbacks {};
+    std::unique_ptr<NvsdmMock> m_nvsdmOwner = MakeNvsdm();
+    NvsdmMock *m_nvsdm                      = m_nvsdmOwner.get();
+    DcgmNvsdmManager m_manager { &m_callbacks, std::move(m_nvsdmOwner) };
+};
+
+SCENARIO_METHOD(DcgmNvsdmLinkStateTestFixture, "DcgmNvsdmManager: switch link states are indexed by port number")
+{
+    GIVEN("switches whose ports are listed out of port-number order or after a skipped port")
+    {
+        REQUIRE(m_manager.Init() == DCGM_ST_OK);
+
+        WHEN("the link states of each switch are read")
+        {
+            dcgm_nvswitch_msg_get_link_states_t switch0Msg {};
+            switch0Msg.entityId = c_switch0Id;
+            REQUIRE(m_manager.GetLinkStates(&switch0Msg) == DCGM_ST_OK);
+
+            dcgm_nvswitch_msg_get_link_states_t switch1Msg {};
+            switch1Msg.entityId = c_switch1Id;
+            REQUIRE(m_manager.GetLinkStates(&switch1Msg) == DCGM_ST_OK);
+
+            dcgm_nvswitch_msg_get_link_states_t switch2Msg {};
+            switch2Msg.entityId = c_switch2Id;
+            REQUIRE(m_manager.GetLinkStates(&switch2Msg) == DCGM_ST_OK);
+
+            dcgm_nvswitch_msg_get_link_states_t switch3Msg {};
+            switch3Msg.entityId = c_switch3Id;
+            REQUIRE(m_manager.GetLinkStates(&switch3Msg) == DCGM_ST_OK);
+
+            THEN("each slot holds the state of the port with that number on that switch")
+            {
+                for (unsigned int slot = 0; slot < DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH; slot++)
+                {
+                    INFO("slot " << slot);
+                    if (slot >= c_switch0NumLinks)
+                    {
+                        CHECK(switch0Msg.linkStates[slot] != DcgmNvLinkLinkStateUp);
+                        CHECK(switch0Msg.linkStates[slot] != DcgmNvLinkLinkStateDown);
+                    }
+                    else if (IsSwitch0DownPort(slot))
+                    {
+                        CHECK(switch0Msg.linkStates[slot] == DcgmNvLinkLinkStateDown);
+                    }
+                    else
+                    {
+                        CHECK(switch0Msg.linkStates[slot] == DcgmNvLinkLinkStateUp);
+                    }
+
+                    if (slot == c_switch1DownPort)
+                    {
+                        CHECK(switch1Msg.linkStates[slot] == DcgmNvLinkLinkStateDown);
+                    }
+                    else if (slot == c_maxPort)
+                    {
+                        CHECK(switch1Msg.linkStates[slot] == DcgmNvLinkLinkStateUp);
+                    }
+                    else
+                    {
+                        CHECK(switch1Msg.linkStates[slot] != DcgmNvLinkLinkStateUp);
+                        CHECK(switch1Msg.linkStates[slot] != DcgmNvLinkLinkStateDown);
+                    }
+
+                    CHECK(switch2Msg.linkStates[slot] == DcgmNvLinkLinkStateUp);
+                    CHECK(switch3Msg.linkStates[slot] == DcgmNvLinkLinkStateUp);
+                }
+            }
+        }
+
+        WHEN("the link entities are listed")
+        {
+            std::array<unsigned int, 4 * DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH> ids {};
+            unsigned int count = ids.size();
+            REQUIRE(m_manager.GetEntityList(count, ids.data(), DCGM_FE_LINK, 0) == DCGM_ST_OK);
+
+            std::span<unsigned int const> const links(ids.data(), count);
+            auto const isListed = [&](unsigned int switchId, unsigned int portNum) {
+                return std::ranges::find(links, NvsdmTestLinkEid(switchId, portNum)) != links.end();
+            };
+
+            THEN("only real ports below the link limit are listed")
+            {
+                CHECK(count == c_switch0NumLinks + c_switch1NumLinks + c_switch2NumLinks + c_switch3NumLinks);
+                for (unsigned int portNum = 0; portNum < c_switch0NumLinks; portNum++)
+                {
+                    INFO("port " << portNum);
+                    CHECK(isListed(c_switch0Id, portNum));
+                }
+                CHECK(isListed(c_switch1Id, c_switch1DownPort));
+                CHECK(isListed(c_switch1Id, c_maxPort));
+                CHECK_FALSE(isListed(c_switch1Id, c_overPort));
+                for (unsigned int portNum = 0; portNum < c_switch2NumLinks; portNum++)
+                {
+                    INFO("switch 2 port " << portNum);
+                    CHECK(isListed(c_switch2Id, portNum));
+                }
+                for (unsigned int portNum = 0; portNum < c_switch3NumLinks; portNum++)
+                {
+                    INFO("switch 3 port " << portNum);
+                    CHECK(isListed(c_switch3Id, portNum));
+                }
+                CHECK_FALSE(isListed(c_switch3Id, c_overPort));
+            }
+        }
+
+        WHEN("the switch temperature is read")
+        {
+            DcgmFvBuffer buf;
+            auto const entity = NvsdmTestEntity(DCGM_FE_SWITCH, c_switch0Id, DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS);
+            REQUIRE(m_manager.UpdateFieldsFromNvswitchLibrary(
+                        DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS, buf, { entity }, timelib_usecSince1970())
+                    == DCGM_ST_OK);
+            auto const values = NvsdmTestBufferedValues(buf);
+
+            THEN("the value comes from the first listed port")
+            {
+                REQUIRE(values.size() == 1);
+                CHECK(values[0].status == DCGM_ST_OK);
+                CHECK(values[0].value.i64 == c_switchTemp);
+            }
+        }
+
+        WHEN("the module is resumed after switch 0 keeps only one port, now down, while paused")
+        {
+            REQUIRE(m_manager.Pause() == DCGM_ST_OK);
+            NvsdmMockDevice *switch0 = m_nvsdm->GetDevice(c_switch0DeviceIdx);
+            REQUIRE(switch0 != nullptr);
+            switch0->ClearPorts();
+            switch0->AddPort(MakePort(c_switch0KeptPort, NVSDM_PORT_STATE_DOWN));
+            REQUIRE(m_manager.Resume() == DCGM_ST_OK);
+
+            dcgm_nvswitch_msg_get_link_states_t switch0Msg {};
+            switch0Msg.entityId = c_switch0Id;
+            REQUIRE(m_manager.GetLinkStates(&switch0Msg) == DCGM_ST_OK);
+
+            dcgm_nvswitch_msg_get_link_states_t switch1Msg {};
+            switch1Msg.entityId = c_switch1Id;
+            REQUIRE(m_manager.GetLinkStates(&switch1Msg) == DCGM_ST_OK);
+
+            dcgm_nvswitch_msg_get_link_states_t switch2Msg {};
+            switch2Msg.entityId = c_switch2Id;
+            REQUIRE(m_manager.GetLinkStates(&switch2Msg) == DCGM_ST_OK);
+
+            THEN("switch 0 reports only the remaining port's new state and the other switches are unchanged")
+            {
+                for (unsigned int slot = 0; slot < DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH; slot++)
+                {
+                    INFO("slot " << slot);
+                    if (slot == c_switch0KeptPort)
+                    {
+                        CHECK(switch0Msg.linkStates[slot] == DcgmNvLinkLinkStateDown);
+                    }
+                    else
+                    {
+                        CHECK(switch0Msg.linkStates[slot] != DcgmNvLinkLinkStateUp);
+                        CHECK(switch0Msg.linkStates[slot] != DcgmNvLinkLinkStateDown);
+                    }
+
+                    if (slot == c_switch1DownPort)
+                    {
+                        CHECK(switch1Msg.linkStates[slot] == DcgmNvLinkLinkStateDown);
+                    }
+                    else if (slot == c_maxPort)
+                    {
+                        CHECK(switch1Msg.linkStates[slot] == DcgmNvLinkLinkStateUp);
+                    }
+                    else
+                    {
+                        CHECK(switch1Msg.linkStates[slot] != DcgmNvLinkLinkStateUp);
+                        CHECK(switch1Msg.linkStates[slot] != DcgmNvLinkLinkStateDown);
+                    }
+
+                    CHECK(switch2Msg.linkStates[slot] == DcgmNvLinkLinkStateUp);
+                }
             }
         }
     }

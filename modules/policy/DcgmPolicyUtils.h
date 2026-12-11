@@ -19,10 +19,17 @@
 #include "dcgm_policy_structs.h"
 
 #include <DcgmFvBuffer.h>
+#include <dcgm_nvml.h>
+#include <dcgm_structs.h>
 
+#include <array>
 #include <cstdint>
+#include <expected>
 #include <optional>
+#include <string>
 #include <string_view>
+
+class DcgmCoreProxy;
 
 /**
  * Policy Utilities - String-to-enum conversion utilities for policy types
@@ -32,6 +39,11 @@
  */
 namespace DcgmPolicyUtils
 {
+
+/// Upper bound on the number of retained FILE-channel violation log backups.
+inline constexpr unsigned int VIOLATION_FILE_MAX_BACKUPS_LIMIT = 100;
+inline constexpr std::string_view POLICY_STATUS_ENABLED        = "ENABLED";
+inline constexpr std::string_view POLICY_STATUS_DISABLED       = "DISABLED";
 
 /**
  * Convert operator enum to string representation
@@ -108,5 +120,33 @@ bool IsPathWithinDirectory(std::string_view canonicalPath, std::string_view dire
  * @return A unique, non-zero policy ID.
  */
 uint64_t GeneratePolicyId();
+
+/**
+ * Resolve a runtime entity to its stable component UUID.
+ *
+ * @param[in] coreProxy Core proxy used to query GPU information.
+ * @param[in] entity Runtime entity group and ID.
+ * @return Component UUID, DCGM_ST_BADPARAM if the entity group is unsupported or the entity ID is unknown,
+ *         DCGM_ST_DUPLICATE_KEY if the UUID is shared by more than one GPU, or the core query error.
+ * @note The entity's status is not considered; a policy may target a GPU that is currently lost, disabled,
+ *       or detached.
+ */
+[[nodiscard]] std::expected<std::array<char, NVML_DEVICE_UUID_V2_BUFFER_SIZE>, dcgmReturn_t> GetComponentUuid(
+    DcgmCoreProxy &coreProxy,
+    dcgmGroupEntityPair_t const &entity);
+
+/**
+ * Resolve a stable component UUID to its current runtime entity ID.
+ *
+ * @param[in] coreProxy Core proxy used to query GPU information.
+ * @param[in] entityGroupId Entity group of the component.
+ * @param[in] componentUuid Stable component UUID.
+ * @return Current entity ID when the component is active (Ok or Fake), std::nullopt when it is unknown or
+ *         in any other state, DCGM_ST_BADPARAM for an unsupported group, or the core query error.
+ */
+[[nodiscard]] std::expected<std::optional<dcgm_field_eid_t>, dcgmReturn_t> GetEntityId(
+    DcgmCoreProxy &coreProxy,
+    dcgm_field_entity_group_t entityGroupId,
+    std::string_view componentUuid);
 
 } // namespace DcgmPolicyUtils

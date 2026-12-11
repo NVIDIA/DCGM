@@ -35,8 +35,6 @@ def mock_mem_copy_util(handle, gpuId, nvmlReturn, value):
     assert (ret == dcgm_structs.DCGM_ST_OK)
 
 
-# NO HARDWARE
-
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_only_with_nvml()
 @test_utils.run_with_current_system_injection_nvml(
@@ -51,11 +49,18 @@ def test_nvbandwidth_plugin_fail_if_mem_copy_util_is_larger_than_threshold(
     Test to verify that the nvbandwidth plugin fails if the memory copy util is larger than the threshold.
     '''
     mock_mem_copy_util(handle, gpuIds[0], dcgm_nvml.NVML_SUCCESS, 11)
+    # testcases is trimmed to just the cheapest testcase (0,
+    # host_to_device_memcpy_ce). The mocked memory copy utilization never
+    # drops below the idle threshold, so the plugin always waits out the
+    # full idle timeout and fails on that check alone; the assertions below
+    # don't depend on the actual nvbandwidth run that follows, so there's no
+    # need to pay for more than one testcase's worth of real GPU benchmark
+    # time.
     dd = DcgmDiag.DcgmDiag(
         gpuIds=[
             gpuIds[0]],
         testNamesStr="nvbandwidth",
-        paramsStr="nvbandwidth.is_allowed=true;nvbandwidth.testcases=0,1")
+        paramsStr="nvbandwidth.is_allowed=true;nvbandwidth.testcases=0")
     response = test_utils.diag_execute_wrapper(dd, handle)
 
     nvbandwidth_test_idx = 1
@@ -70,8 +75,6 @@ def test_nvbandwidth_plugin_fail_if_mem_copy_util_is_larger_than_threshold(
     assert err.msg.find("did not reach idle threshold") != - \
         1, f"Error message: {err.msg}"
 
-
-# NO HARDWARE
 
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_only_with_nvml()

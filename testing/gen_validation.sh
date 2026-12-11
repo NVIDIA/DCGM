@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -29,11 +29,12 @@ set -euxo pipefail # pipefail requires bash
 NAME=$1
 COMMENT=$2
 APP_PATH=`python3 -c "import utils; print(utils.get_testing_framework_library_path())"`
+CUDA_MAJOR=`nvidia-smi | grep "CUDA [^ ]* Version" | sed -e "s/^.*CUDA [^ ]* Version: //;s/\..*//"`
 nvidia-smi -q -i 0 | grep "Device Id" 2>&1 | tee /tmp/validate-$$.out > /tmp/gen_validation-$$.out
 DEV_ID=`cat /tmp/validate-$$.out | sed -e "s/^.*: 0x//;s/\(....\).*/\\1/" | tr A-F a-f`
-$APP_PATH/dcgmproftester12 -i 0 -t 1007 -d 7.5 -r 0.5 --cublas 2>&1 | tee /tmp/validate-$$.out >> /tmp/gen_validation-$$.out
+$APP_PATH/dcgmproftester${CUDA_MAJOR} -i 0 -t 1007 -d 7.5 -r 0.5 --cublas 2>&1 | tee /tmp/validate-$$.out >> /tmp/gen_validation-$$.out
 FIELD_1007=`cat /tmp/validate-$$.out | grep ", dcgm " | sed -e "1,5d;s/^.*(//;s/ gflops.*//" | (while read n; do printf "%f\n" $n ; done) | awk '{S=S+$1; N=N+1} END {printf "%f\n", int(S/N)}' | sed -e "s/\..*//"`
-$APP_PATH/dcgmproftester12 -i 0 -t 1005 -d 7.5 -r 0.5 --cublas 2>&1 | tee /tmp/validate-$$.out >> /tmp/gen_validation-$$.out
+$APP_PATH/dcgmproftester${CUDA_MAJOR} -i 0 -t 1005 -d 7.5 -r 0.5 --cublas 2>&1 | tee /tmp/validate-$$.out >> /tmp/gen_validation-$$.out
 FIELD_1005=`cat /tmp/validate-$$.out | grep ", dcgm " | sed -e "1,5d;s/^.*(//;s/ GiB.*//" | (while read n; do printf "%f\n" $n ; done) | awk '{S=S+$1; N=N+1} END {printf "%f\n", int(S*1000/N)}' | sed -e "s/\..*//"`
 nvidia-smi -q -i 0 | grep Power 2>&1 | tee /tmp/validate-$$.out >> /tmp/gen_validation-$$.out
 POWER_LEVEL=`cat /tmp/validate-$$.out | grep "Default Power Limit.*W" | sed -e "s/^.*: //;s/ W//"`
@@ -93,6 +94,10 @@ cat <<EOF >/tmp/gen_nvalidation-$$.txt
       minimum_bandwidth: $FIELD_1005_75
     pulse_test:
       is_allowed: true
+    nvbandwidth:
+      is_allowed: true
+    memtest:
+      num_chunks: 8
 EOF
 cat /tmp/gen_nvalidation-$$.txt
 rm /tmp/gen_nvalidation-$$.txt

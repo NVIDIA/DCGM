@@ -14,16 +14,18 @@
  * limitations under the License.
  */
 
-#include <catch2/catch_all.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <DcgmCoreCommunication.h>
 #include <DcgmGroupManager.h>
 #include <DcgmProtocol.h>
+#include <Defer.hpp>
 #include <ScopedDcgmFields.hpp>
 #include <dcgm_fields.h>
 
 #include <array>
 #include <cstddef>
+#include <cstring>
 
 namespace
 {
@@ -170,6 +172,8 @@ TEST_CASE("DcgmCoreCommunication rejects known requests with version mismatches"
         DcgmCoreReqIdGetDriverVersion,
         DcgmCoreReqIdChildProcessManagerReset,
         DcgmCoreReqIdGetCudaVersion,
+        DcgmCoreReqIdGetErrorThresholds,
+        DcgmCoreReqIdGetErrorThresholdsChecksum,
     };
 
     for (auto subcommand : subcommands)
@@ -184,6 +188,30 @@ TEST_CASE("DcgmCoreCommunication rejects known requests with version mismatches"
         header->version    = 0xDEADBEEF;
 
         CHECK(fixture.communication.ProcessRequestInCore(header) != DCGM_ST_OK);
+    }
+}
+
+SCENARIO("DcgmCoreCommunication reports logger severity through core requests")
+{
+    CoreCommunicationFixture fixture;
+
+    GIVEN("a severity request for an unknown logger category")
+    {
+        dcgmCoreGetSeverity_t request {};
+        InitCoreHeader(request, DcgmCoreReqIdLoggingGetSeverity, dcgmCoreGetSeverity_version);
+        request.request  = static_cast<loggerCategory_t>(0x7FFF);
+        request.response = DcgmLoggingSeverityFatal;
+
+        WHEN("the request is processed")
+        {
+            auto const result = fixture.communication.ProcessRequestInCore(&request.header);
+
+            THEN("the response is explicitly marked unspecified")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                CHECK(request.response == DcgmLoggingSeverityUnspecified);
+            }
+        }
     }
 }
 
@@ -305,6 +333,160 @@ TEST_CASE("DcgmCoreCommunication processes fake GPU cache-manager requests")
             {
                 REQUIRE(result == DCGM_ST_OK);
                 CHECK(sameSku.response.uintAnswer == 1);
+            }
+        }
+    }
+}
+
+
+SCENARIO("DcgmCoreCommunication forwards cache watch, sample, summary, and bad input requests")
+{
+    ScopedDcgmFields fields;
+
+    CoreCommunicationFixture fixture;
+
+    GIVEN("a global string field watch with an injected sample")
+    {
+        dcgmCoreAddFieldWatch_v2 watch {};
+        InitCoreHeader(watch, DcgmCoreReqIdCMAddFieldWatch, dcgmCoreAddFieldWatch_version2);
+        watch.request.entityGroupId       = DCGM_FE_NONE;
+        watch.request.entityId            = 0;
+        watch.request.fieldId             = DCGM_FI_SYSTEM_DRIVER_VERSION;
+        watch.request.monitorFreqUsec     = 1000;
+        watch.request.maxSampleAge        = 60.0;
+        watch.request.maxKeepSamples      = 4;
+        watch.request.watcherType         = DcgmWatcherTypeClient;
+        watch.request.connectionId        = 333;
+        watch.request.subscribeForUpdates = false;
+        watch.request.updateOnFirstWatch  = false;
+
+        REQUIRE(fixture.communication.ProcessRequestInCore(&watch.header) == DCGM_ST_OK);
+        REQUIRE(watch.ret == DCGM_ST_OK);
+        REQUIRE(watch.response.wereFirstWatcher);
+
+        char injectedString[] = "driver-core-test";
+        dcgmcm_sample_t injected {};
+        injected.timestamp    = timelib_usecSince1970() + 1000000;
+        injected.val.str      = injectedString;
+        injected.val2.ptrSize = std::strlen(injected.val.str) + 1;
+        REQUIRE(fixture.cacheManager.InjectSamples(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, &injected, 1)
+                == DCGM_ST_OK);
+
+        WHEN("the latest sample is requested with both response formats")
+        {
+            dcgmCoreGetLatestSample_t latest {};
+            InitCoreHeader(latest, DcgmCoreReqIdCMGetLatestSample, dcgmCoreGetLatestSample_version);
+            latest.request.entityGroupId    = DCGM_FE_NONE;
+            latest.request.entityId         = 0;
+            latest.request.fieldId          = DCGM_FI_SYSTEM_DRIVER_VERSION;
+            latest.request.populateSamples  = true;
+            latest.request.populateFvBuffer = true;
+
+            auto const result = fixture.communication.ProcessRequestInCore(&latest.header);
+            DcgmNs::Defer freeLatest(
+                [&] { fixture.cacheManager.FreeSamples(&latest.response.sample, 1, DCGM_FI_SYSTEM_DRIVER_VERSION); });
+
+            THEN("the core response contains the latest sample in both response formats")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                REQUIRE(latest.response.ret == DCGM_ST_OK);
+                REQUIRE(latest.response.sample.val.str != nullptr);
+                CHECK(std::strcmp(latest.response.sample.val.str, "driver-core-test") == 0);
+                CHECK(latest.response.sample.timestamp == injected.timestamp);
+                CHECK(latest.response.bufferSize > 0);
+            }
+        }
+
+        WHEN("the global field watch is removed through core communication")
+        {
+            dcgmCoreRemoveFieldWatch_t remove {};
+            InitCoreHeader(remove, DcgmCoreReqIdCMRemoveFieldWatch, dcgmCoreRemoveFieldWatch_version);
+            remove.request.entityGroupId = DCGM_FE_NONE;
+            remove.request.entityId      = 0;
+            remove.request.fieldId       = DCGM_FI_SYSTEM_DRIVER_VERSION;
+            remove.request.clearCache    = true;
+            remove.request.watcherType   = DcgmWatcherTypeClient;
+            remove.request.connectionId  = 333;
+
+            auto const result = fixture.communication.ProcessRequestInCore(&remove.header);
+
+            THEN("the cache watch is removed")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                CHECK(remove.ret == DCGM_ST_OK);
+
+                dcgmCacheManagerFieldInfo_v4_t fieldInfo {};
+                fieldInfo.version = dcgmCacheManagerFieldInfo_version4;
+                fieldInfo.fieldId = DCGM_FI_SYSTEM_DRIVER_VERSION;
+                REQUIRE(fixture.cacheManager.GetCacheManagerFieldInfo(&fieldInfo) == DCGM_ST_OK);
+                CHECK((fieldInfo.flags & DCGM_CMI_F_WATCHED) == 0);
+                CHECK(fieldInfo.numWatchers == 0);
+            }
+        }
+    }
+
+    GIVEN("fake GPU integer samples in the cache")
+    {
+        unsigned int const gpuId = fixture.cacheManager.AddFakeGpu();
+        timelib64_t const t0     = timelib_usecSince1970() + 1000000;
+        dcgmcm_sample_t samples[3] {};
+        samples[0].timestamp = t0;
+        samples[0].val.i64   = 10;
+        samples[1].timestamp = t0 + 10;
+        samples[1].val.i64   = 20;
+        samples[2].timestamp = t0 + 20;
+        samples[2].val.i64   = 40;
+        REQUIRE(fixture.cacheManager.InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, samples, 3) == DCGM_ST_OK);
+
+        WHEN("a bounded descending sample range is requested through core communication")
+        {
+            dcgmcm_sample_t returned[2] {};
+            dcgmCoreGetSamples_t request {};
+            InitCoreHeader(request, DcgmCoreReqIdCMGetSamples, dcgmCoreGetSamples_version);
+            request.request.entityGroupId = DCGM_FE_GPU;
+            request.request.entityId      = gpuId;
+            request.request.fieldId       = DCGM_FI_DEV_ECC_MODE;
+            request.request.startTime     = t0;
+            request.request.endTime       = t0 + 20;
+            request.request.maxSamples    = 2;
+            request.request.order         = DCGM_ORDER_DESCENDING;
+            request.response.samples      = returned;
+
+            auto const result = fixture.communication.ProcessRequestInCore(&request.header);
+
+            THEN("the module response contains the requested samples in descending order")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                REQUIRE(request.response.ret == DCGM_ST_OK);
+                REQUIRE(request.response.numSamples == 2);
+                CHECK(returned[0].val.i64 == 40);
+                CHECK(returned[1].val.i64 == 20);
+            }
+        }
+
+        WHEN("integer summary data is requested through core communication")
+        {
+            dcgmCoreGetInt64SummaryData_t summary {};
+            InitCoreHeader(summary, DcgmCoreReqIdCMGetInt64SummaryData, dcgmCoreGetInt64SummaryData_version);
+            summary.request.entityGroupId = DCGM_FE_GPU;
+            summary.request.entityId      = gpuId;
+            summary.request.fieldId       = DCGM_FI_DEV_ECC_MODE;
+            summary.request.summaryCount  = 3;
+            summary.request.summaries[0]  = DcgmcmSummaryTypeMinimum;
+            summary.request.summaries[1]  = DcgmcmSummaryTypeMaximum;
+            summary.request.summaries[2]  = DcgmcmSummaryTypeCount;
+            summary.request.startTime     = t0;
+            summary.request.endTime       = t0 + 20;
+
+            auto const result = fixture.communication.ProcessRequestInCore(&summary.header);
+
+            THEN("the module response contains the requested summaries")
+            {
+                REQUIRE(result == DCGM_ST_OK);
+                REQUIRE(summary.response.ret == DCGM_ST_OK);
+                CHECK(summary.response.summaryValues[0] == 10);
+                CHECK(summary.response.summaryValues[1] == 40);
+                CHECK(summary.response.summaryValues[2] == 3);
             }
         }
     }

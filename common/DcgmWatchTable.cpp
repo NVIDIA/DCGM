@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -181,17 +181,16 @@ bool DcgmWatchTable::IsFieldIgnored(unsigned int fieldId, dcgmModuleId_t current
     {
         case DcgmModuleIdCore:
             /* Ignore NvSwitch fields but keep the rest, including profiling fields */
-            return (fieldId >= DCGM_FI_FIRST_NVSWITCH_FIELD_ID && fieldId <= DCGM_FI_LAST_NVSWITCH_FIELD_ID)
-                   || (fieldId == DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION);
+            return DCGM_FIELD_IS_NVSWITCH_MODULE_OWNED(fieldId);
         case DcgmModuleIdNvSwitch:
-            return ((fieldId < DCGM_FI_FIRST_NVSWITCH_FIELD_ID) || (fieldId > DCGM_FI_LAST_NVSWITCH_FIELD_ID))
-                   && ((fieldId < DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID)
-                       || (fieldId > DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID))
-                   && (fieldId != DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION);
+            return !DCGM_FIELD_IS_NVSWITCH_MODULE_OWNED(fieldId)
+                   && ((fieldId < DCGM_FI_SYSTEM_CONNECTX_FIRST_ID) || (fieldId > DCGM_FI_SYSTEM_CONNECTX_LAST_ID))
+                   && fieldId != DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND
+                   && fieldId != DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND;
         case DcgmModuleIdProfiling:
             return !DCGM_FIELD_ID_IS_PROF_FIELD(fieldId);
         case DcgmModuleIdSysmon:
-            return fieldId < DCGM_FI_SYSMON_FIRST_ID || fieldId > DCGM_FI_SYSMON_LAST_ID;
+            return !DCGM_FIELD_ID_IS_SYSMON_FIELD(fieldId);
         default:
             return true;
     }

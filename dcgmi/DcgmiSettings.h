@@ -18,7 +18,7 @@
 #include "Command.h"
 #include "DcgmiOutput.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs.h>
 
 
@@ -33,7 +33,7 @@ public:
                                     const std::string &targetLogger,
                                     const std::string &targetSeverity,
                                     bool outputAsJson,
-                                    DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                                    DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -45,7 +45,7 @@ private:
     bool m_attach;
 
 public:
-    DcgmiSettingsAttachDetachDriver(std::string hostname, bool attach, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    DcgmiSettingsAttachDetachDriver(std::string hostname, bool attach, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

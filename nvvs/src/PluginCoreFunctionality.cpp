@@ -17,12 +17,12 @@
 #include <unordered_set>
 #include <utility>
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <NvvsCommon.h>
 #include <PluginCoreFunctionality.h>
 #include <PluginStrings.h>
 
-PluginCoreFunctionality::PluginCoreFunctionality(DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon)
+PluginCoreFunctionality::PluginCoreFunctionality(DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon)
     : m_dcgmOps(dcgmOps)
     , m_dcgmRecorder(nullptr)
     , m_nvvsCommon(nvvsCommon)
@@ -114,7 +114,7 @@ dcgmReturn_t PluginCoreFunctionality::PluginPreStart(const std::vector<unsigned 
     std::string groupName("nvvs-group-");
     groupName += pluginName;
     m_pluginName = pluginName;
-    m_dcgmRecorder->SetWatchFrequency(static_cast<long long>(m_nvvsCommon->watchFrequency));
+    m_dcgmRecorder->SetWatchFrequency(static_cast<long long>(m_nvvsCommon.watchFrequency));
     dcgmReturn_t dcgmRet = m_dcgmRecorder->AddWatches(fieldIds, gpuIds, false, fieldGroupName, groupName, 600);
     m_startTime          = timelib_usecSince1970();
 
@@ -134,7 +134,7 @@ void PluginCoreFunctionality::WriteStatsFile(const std::string &statsfile, int l
         return;
     }
 
-    if (m_nvvsCommon->statsOnlyOnFail && result == NVVS_RESULT_PASS)
+    if (m_nvvsCommon.statsOnlyOnFail && result == NVVS_RESULT_PASS)
     {
         return;
     }

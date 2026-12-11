@@ -15,12 +15,14 @@
  */
 #include "dcgm_fields.h"
 #define __STDC_LIMIT_MACROS
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <EarlyFailChecker.h>
+#include <charconv>
 #include <fmt/format.h>
 #include <numeric>
 #include <stdint.h>
+#include <string>
 #include <utility>
 
 #include "DiagnosticPlugin.h"
@@ -61,8 +63,6 @@
  */
 
 
-#define USEMEM 0.9 /* Try to allocate 90% of memory */
-
 // Used to report op/s, measured through Visual Profiler, CUBLAS from CUDA 7.5
 // (Seems that they indeed take the naive dim^3 approach)
 #define OPS_PER_2048_MUL 17188257792ul
@@ -89,8 +89,8 @@ GpuBurnPlugin::GpuBurnPlugin(dcgmHandle_t handle,
                              CudaOpsAnyUniquePtr cudaOps,
                              CublasOpsAnyUniquePtr cublasOps,
                              CudaCommonAnyUniquePtr cudaCommon,
-                             NvvsCommon *nvvsCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+                             NvvsCommon &nvvsCommon)
+    : Plugin(dcgmOps.AsAnyRef())
     , m_dcgmOpsUnique(std::move(dcgmOps))
     , m_testParameters(new TestParameters())
     , m_cudaOps(std::move(cudaOps))
@@ -106,7 +106,9 @@ GpuBurnPlugin::GpuBurnPlugin(dcgmHandle_t handle,
     , m_gflopsTolerancePcnt(0.0)
     , m_precision(DIAG_SINGLE_PRECISION)
     , m_matrixDim(2048)
+    , m_matrixSeed(10)
     , m_useTensorAlways(false)
+    , m_useMemoryPcnt(DefaultUseMemoryPcnt)
 {
     m_infoStruct.testIndex      = DCGM_DIAGNOSTIC_INDEX;
     m_infoStruct.testCategories = "Hardware";
@@ -122,8 +124,10 @@ GpuBurnPlugin::GpuBurnPlugin(dcgmHandle_t handle,
     m_testParameters->AddDouble(DIAGNOSTIC_STR_SBE_ERROR_THRESHOLD, DCGM_FP64_BLANK);
     m_testParameters->AddString(DIAGNOSTIC_STR_IS_ALLOWED, "False");
     m_testParameters->AddDouble(DIAGNOSTIC_STR_MATRIX_DIM, 2048.0);
+    m_testParameters->AddString(DIAGNOSTIC_STR_MATRIX_SEED, "10");
     m_testParameters->AddDouble(DIAGNOSTIC_STR_GFLOPS_TOLERANCE_PCNT, 0.0);
     m_testParameters->AddString(DIAGNOSTIC_STR_ALWAYS_USE_TENSOR, "False");
+    m_testParameters->AddDouble(DIAGNOSTIC_STR_USE_MEMORY_PCNT, DefaultUseMemoryPcnt);
     m_testParameters->AddString(PS_LOGFILE, "stats_diagnostic.json");
     m_testParameters->AddDouble(PS_LOGFILE_TYPE, 0.0);
     m_testParameters->AddString(PS_IGNORE_ERROR_CODES, "");
@@ -161,7 +165,7 @@ void GpuBurnPlugin::UpdateForHGemmSupport(int deviceId)
     int major;
     int minor;
 
-    cudaError_t cudaSt = m_cudaOps->cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, deviceId);
+    cudaError_t cudaSt = m_cudaOps.cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, deviceId);
     if (cudaSt != cudaSuccess)
     {
         DCGM_LOG_ERROR << "Unable to check compute capability for the device. Assuming that cublasHgemm is supported";
@@ -169,7 +173,7 @@ void GpuBurnPlugin::UpdateForHGemmSupport(int deviceId)
         return;
     }
 
-    cudaSt = m_cudaOps->cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, deviceId);
+    cudaSt = m_cudaOps.cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, deviceId);
     if (cudaSt != cudaSuccess)
     {
         DCGM_LOG_ERROR << "Unable to get compute capability for the device. Assuming that cublasHgemm is supported";
@@ -196,8 +200,7 @@ void GpuBurnPlugin::UpdateForDGemmSupport(int deviceId)
         return;
     }
 
-    cudaError_t cudaSt
-        = m_cudaOps->cudaDeviceGetAttribute(&perf, cudaDevAttrSingleToDoublePrecisionPerfRatio, deviceId);
+    cudaError_t cudaSt = m_cudaOps.cudaDeviceGetAttribute(&perf, cudaDevAttrSingleToDoublePrecisionPerfRatio, deviceId);
     if (cudaSt != cudaSuccess)
     {
         DCGM_LOG_ERROR
@@ -241,8 +244,8 @@ bool GpuBurnPlugin::Init(dcgmDiagPluginEntityList_v1 const &entityInfo)
 
         int deviceIdx = 0;
 
-        cudaSt = m_cudaOps->cudaDeviceGetByPCIBusId(
-            &deviceIdx, entityInfo.entities[i].auxField.gpu.attributes.identifiers.pciBusId);
+        cudaSt = m_cudaOps.cudaDeviceGetByPCIBusId(&deviceIdx,
+                                                   entityInfo.entities[i].auxField.gpu.attributes.identifiers.pciBusId);
         if (cudaSuccess != cudaSt)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetDiagnosticTestName(), "cudaDeviceGetByPCIBusId", cudaSt, i, 0, false);
@@ -274,9 +277,9 @@ bool GpuBurnPlugin::Init(dcgmDiagPluginEntityList_v1 const &entityInfo)
                                          this,
                                          m_dcgmOps,
                                          m_handle,
-                                         m_cudaOps.AsAnyPtr(),
-                                         m_cublasOps.AsAnyPtr(),
-                                         m_cudaCommon.AsAnyPtr());
+                                         m_cudaOps.AsAnyRef(),
+                                         m_cublasOps.AsAnyRef(),
+                                         m_cudaCommon.AsAnyRef());
         }
         catch (DcgmError &d)
         {
@@ -403,11 +406,38 @@ void GpuBurnPlugin::Go(std::string const &testName,
     m_matrixDim           = static_cast<unsigned int>(m_testParameters->GetDouble(DIAGNOSTIC_STR_MATRIX_DIM));
     m_gflopsTolerancePcnt = m_testParameters->GetDouble(DIAGNOSTIC_STR_GFLOPS_TOLERANCE_PCNT);
     m_useTensorAlways     = m_testParameters->GetBoolFromString(DIAGNOSTIC_STR_ALWAYS_USE_TENSOR);
+    m_useMemoryPcnt       = m_testParameters->GetDouble(DIAGNOSTIC_STR_USE_MEMORY_PCNT);
+
+    std::string const matrixSeedParameter = m_testParameters->GetString(DIAGNOSTIC_STR_MATRIX_SEED);
+    m_matrixSeed                          = 10;
+    auto const [matrixSeedEnd, error]     = std::from_chars(
+        matrixSeedParameter.data(), matrixSeedParameter.data() + matrixSeedParameter.size(), m_matrixSeed);
+    if (error != std::errc {} || matrixSeedEnd != matrixSeedParameter.data() + matrixSeedParameter.size())
+    {
+        m_matrixSeed = 10;
+        log_warning("Ignoring invalid {} value '{}' and using seed {}.",
+                    DIAGNOSTIC_STR_MATRIX_SEED,
+                    matrixSeedParameter,
+                    m_matrixSeed);
+    }
+    log_info("Using matrix seed {} for the diagnostic test.", m_matrixSeed);
+    AddInfoVerbose(testName, fmt::format("Using matrix seed {}.", m_matrixSeed));
 
     if (m_testDuration < 1.0)
     {
         log_debug("A test duration of 0 seconds was requested; overriding to 1.0 seconds.");
         m_testDuration = 1.0;
+    }
+
+    // Allow 1-99% of free memory: 0% cannot hold the working set, 100% leaves no headroom
+    if (!(0.01 <= m_useMemoryPcnt && m_useMemoryPcnt <= 0.99))
+    {
+        DcgmError d { DcgmError::GpuIdTag::Unknown };
+        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_BAD_PARAMETER, d, DIAGNOSTIC_STR_USE_MEMORY_PCNT);
+        d.SetNextSteps("Set a valid use_memory_pcnt in [0.01, 0.99].");
+        AddError(testName, d);
+        SetResult(testName, NVVS_RESULT_FAIL);
+        return;
     }
 
     std::string useDoubles = m_testParameters->GetString(DIAGNOSTIC_STR_USE_DOUBLES);
@@ -427,10 +457,7 @@ void GpuBurnPlugin::Go(std::string const &testName,
     if (main_should_stop)
     {
         log_debug("Go::RunTest: result={}, should_stop=true", result);
-        DcgmError d { DcgmError::GpuIdTag::Unknown };
-        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, d);
-        AddError(testName, d);
-        SetResult(testName, NVVS_RESULT_SKIP);
+        SetResultForStop(testName);
     }
     else if (!result)
     {
@@ -522,9 +549,11 @@ bool GpuBurnPlugin::RunTest(dcgmDiagPluginEntityList_v1 const *entityInfo)
                                                  m_testDuration,
                                                  m_matrixDim,
                                                  m_dcgmRecorder,
-                                                 m_cudaCommon.AsAnyPtr(),
+                                                 m_cudaCommon.AsAnyRef(),
                                                  failEarly,
-                                                 checkInterval);
+                                                 checkInterval,
+                                                 m_useMemoryPcnt,
+                                                 m_matrixSeed);
             // initialize the worker
             log_debug("Begin workerThreads[{}]->InitBuffers()", i);
             st = workerThreads[i]->InitBuffers();
@@ -859,9 +888,11 @@ GpuBurnWorker::GpuBurnWorker(GpuBurnDevice *device,
                              double testDuration,
                              unsigned int matrixDim,
                              DcgmRecorder &dr,
-                             CudaCommonAnyPtr cudaCommon,
+                             CudaCommonAnyRef cudaCommon,
                              bool failEarly,
-                             unsigned long /* failCheckInterval */)
+                             unsigned long /* failCheckInterval */,
+                             double useMemoryPcnt,
+                             unsigned int matrixSeed)
     : m_device(device)
     , m_plugin(plugin)
     , m_cudaOps(device->cudaOps)
@@ -876,7 +907,9 @@ GpuBurnWorker::GpuBurnWorker(GpuBurnDevice *device,
     , m_iters(0)
     , m_resultSize(0)
     , m_matrixDim(matrixDim)
+    , m_matrixSeed(matrixSeed)
     , m_nElemsPerIter(m_matrixDim * m_matrixDim)
+    , m_useMemoryPcnt(useMemoryPcnt)
     , m_module()
     , m_f16CompareFunc()
     , m_f32CompareFunc()
@@ -988,7 +1021,7 @@ GpuBurnWorker::~GpuBurnWorker()
         CUresult cuSt;                                                                                                 \
         if (devicePtr)                                                                                                 \
         {                                                                                                              \
-            cuSt = m_cudaOps->cuMemFree_v2(devicePtr);                                                                 \
+            cuSt = m_cudaOps.cuMemFree_v2(devicePtr);                                                                  \
             if (cuSt != CUDA_SUCCESS)                                                                                  \
             {                                                                                                          \
                 LOG_CUDA_ERROR_FOR_PLUGIN(                                                                             \
@@ -1009,7 +1042,7 @@ GpuBurnWorker::~GpuBurnWorker()
 
     if (m_cublas)
     {
-        m_cublasOps->cublasDestroy_v2(m_cublas);
+        m_cublasOps.cublasDestroy_v2(m_cublas);
     }
 }
 
@@ -1017,10 +1050,10 @@ GpuBurnWorker::~GpuBurnWorker()
 int GpuBurnWorker::Bind()
 {
     /* Make sure we are pointing at the right device */
-    m_cudaOps->cudaSetDevice(m_device->cudaDeviceIdx);
+    m_cudaOps.cudaSetDevice(m_device->cudaDeviceIdx);
 
     /* Grab the context from the runtime */
-    CHECK_CUDA_ERROR("cuCtxGetCurrent", m_cudaOps->cuCtxGetCurrent(&m_device->cuContext));
+    CHECK_CUDA_ERROR("cuCtxGetCurrent", m_cudaOps.cuCtxGetCurrent(&m_device->cuContext));
 
     if (!m_device->cuContext)
     {
@@ -1032,7 +1065,7 @@ int GpuBurnWorker::Bind()
     }
     else
     {
-        CHECK_CUDA_ERROR("cuCtxSetCurrent", m_cudaOps->cuCtxSetCurrent(m_device->cuContext));
+        CHECK_CUDA_ERROR("cuCtxSetCurrent", m_cudaOps.cuCtxSetCurrent(m_device->cuContext));
     }
     return 0;
 }
@@ -1049,7 +1082,7 @@ size_t GpuBurnWorker::AvailMemory(int &st)
     }
     size_t freeMem  = 0;
     size_t totalMem = 0;
-    CUresult cuSt   = m_cudaOps->cuMemGetInfo_v2(&freeMem, &totalMem);
+    CUresult cuSt   = m_cudaOps.cuMemGetInfo_v2(&freeMem, &totalMem);
     if (cuSt != CUDA_SUCCESS)
     {
         LOG_CUDA_ERROR_FOR_PLUGIN(
@@ -1071,7 +1104,7 @@ int GpuBurnWorker::InitBuffers()
         return st;
     }
 
-    size_t useBytes = (size_t)((double)AvailMemory(st) * USEMEM);
+    size_t const freeBytes = AvailMemory(st);
     if (st)
     {
         return st;
@@ -1080,10 +1113,13 @@ int GpuBurnWorker::InitBuffers()
     size_t resultSizeFP64 = sizeof(double) * m_matrixDim * m_matrixDim;
     size_t resultSizeFP32 = resultSizeFP64 / 2;
     size_t resultSizeFP16 = resultSizeFP64 / 4;
+    size_t useBytes       = static_cast<size_t>(freeBytes * m_useMemoryPcnt);
+    size_t baseIterations = 0;
 
-    // Calculate base iterations for double precision (this becomes our "iterations" variable in run())
-    size_t baseIterations = (useBytes - (2 * resultSizeFP64) - (2 * resultSizeFP32) - (2 * resultSizeFP16))
-                            / resultSizeFP64; // We remove A and B sizes
+    constexpr size_t doublePointersPerIteration = 1;
+    constexpr size_t singlePointersPerIteration = 2;
+    constexpr size_t halfPointersPerIteration   = 4;
+    constexpr size_t metadataBytes              = sizeof(int);
 
     if (IsSmallFrameBufferModeSet())
     {
@@ -1091,29 +1127,50 @@ int GpuBurnWorker::InitBuffers()
         baseIterations = 1;
         DCGM_LOG_DEBUG << "Setting small FB mode baseIterations " << baseIterations;
     }
+    else
+    {
+        // Must fit A/B (all precisions) and three FP64 C matrices (two to compare, one slack)
+        size_t const inputBytes = (2 * resultSizeFP64) + (2 * resultSizeFP32) + (2 * resultSizeFP16);
+        size_t const allocationBytesPerIteration
+            = resultSizeFP64
+              + (doublePointersPerIteration + singlePointersPerIteration + halfPointersPerIteration)
+                    * sizeof(CUdeviceptr_v2);
+        size_t const minBytes = inputBytes + (2 * metadataBytes) + (3 * allocationBytesPerIteration);
+        if (useBytes < minBytes)
+        {
+            DcgmError d { m_device->gpuId };
+            DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_BAD_PARAMETER, d, DIAGNOSTIC_STR_USE_MEMORY_PCNT);
+            d.SetNextSteps(
+                fmt::format("Increase use_memory_pcnt: {} bytes requested, {} bytes required.", useBytes, minBytes));
+            m_plugin.AddError(m_plugin.GetDiagnosticTestName(), d);
+            return -1;
+        }
+
+        baseIterations = (useBytes - inputBytes - (2 * metadataBytes)) / allocationBytesPerIteration;
+    }
 
     // Store the base iterations for later use in run()
     m_iters = baseIterations;
 
     // Allocate input matrices A and B for all precisions
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_AdataFP64, resultSizeFP64));
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_BdataFP64, resultSizeFP64));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_AdataFP64, resultSizeFP64));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_BdataFP64, resultSizeFP64));
 
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_AdataFP32, resultSizeFP32));
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_BdataFP32, resultSizeFP32));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_AdataFP32, resultSizeFP32));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_BdataFP32, resultSizeFP32));
 
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_AdataFP16, resultSizeFP16));
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_BdataFP16, resultSizeFP16));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_AdataFP16, resultSizeFP16));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_BdataFP16, resultSizeFP16));
 
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_faultyElemData, sizeof(int)));
-    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps->cuMemAlloc_v2(&m_nanElemData, sizeof(int)));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_faultyElemData, metadataBytes));
+    CHECK_CUDA_ERROR("cuMemAlloc", m_cudaOps.cuMemAlloc_v2(&m_nanElemData, metadataBytes));
 
     // Allocate output matrices - base vector owns all the actual device memory
     m_CdataVecBase.reserve(baseIterations);
     for (size_t i = 0; i < baseIterations; i++)
     {
         m_CdataVecBase.emplace_back(new CUdeviceptr_v2(0), CUdeviceptrDeleter { m_cudaOps });
-        CHECK_CUDA_ERROR("cuMemAlloc_v2", m_cudaOps->cuMemAlloc_v2(m_CdataVecBase[i].get(), resultSizeFP64));
+        CHECK_CUDA_ERROR("cuMemAlloc_v2", m_cudaOps.cuMemAlloc_v2(m_CdataVecBase[i].get(), resultSizeFP64));
     }
 
     // Create views into the base memory for different precisions
@@ -1147,33 +1204,35 @@ int GpuBurnWorker::InitBuffers()
     // Allocate device pointer arrays for all precisions
     m_devicePtrArrayDouble = CUdeviceptrWrapper(new CUdeviceptr_v2(0), CUdeviceptrDeleter { m_cudaOps });
     CHECK_CUDA_ERROR("cuMemAlloc_v2",
-                     m_cudaOps->cuMemAlloc_v2(m_devicePtrArrayDouble.get(), baseIterations * sizeof(CUdeviceptr_v2)));
+                     m_cudaOps.cuMemAlloc_v2(m_devicePtrArrayDouble.get(),
+                                             baseIterations * doublePointersPerIteration * sizeof(CUdeviceptr_v2)));
 
     m_devicePtrArraySingle = CUdeviceptrWrapper(new CUdeviceptr_v2(0), CUdeviceptrDeleter { m_cudaOps });
-    CHECK_CUDA_ERROR(
-        "cuMemAlloc_v2",
-        m_cudaOps->cuMemAlloc_v2(m_devicePtrArraySingle.get(), baseIterations * 2 * sizeof(CUdeviceptr_v2)));
+    CHECK_CUDA_ERROR("cuMemAlloc_v2",
+                     m_cudaOps.cuMemAlloc_v2(m_devicePtrArraySingle.get(),
+                                             baseIterations * singlePointersPerIteration * sizeof(CUdeviceptr_v2)));
 
     m_devicePtrArrayHalf = CUdeviceptrWrapper(new CUdeviceptr_v2(0), CUdeviceptrDeleter { m_cudaOps });
     CHECK_CUDA_ERROR("cuMemAlloc_v2",
-                     m_cudaOps->cuMemAlloc_v2(m_devicePtrArrayHalf.get(), baseIterations * 4 * sizeof(CUdeviceptr_v2)));
+                     m_cudaOps.cuMemAlloc_v2(m_devicePtrArrayHalf.get(),
+                                             baseIterations * halfPointersPerIteration * sizeof(CUdeviceptr_v2)));
 
     // Populate all device pointer arrays upfront to eliminate host-to-device copies during precision switching
 
     // Double precision device pointer array - direct copy since they already contain raw CUdeviceptr_v2
     CHECK_CUDA_ERROR("cuMemcpyHtoD_v2",
-                     m_cudaOps->cuMemcpyHtoD_v2(
+                     m_cudaOps.cuMemcpyHtoD_v2(
                          *m_devicePtrArrayDouble, m_CdataVecDouble.data(), baseIterations * sizeof(CUdeviceptr_v2)));
 
     // Single precision device pointer array - direct copy since they already contain raw CUdeviceptr_v2
     CHECK_CUDA_ERROR("cuMemcpyHtoD_v2",
-                     m_cudaOps->cuMemcpyHtoD_v2(*m_devicePtrArraySingle,
-                                                m_CdataVecSingle.data(),
-                                                baseIterations * 2 * sizeof(CUdeviceptr_v2)));
+                     m_cudaOps.cuMemcpyHtoD_v2(*m_devicePtrArraySingle,
+                                               m_CdataVecSingle.data(),
+                                               baseIterations * 2 * sizeof(CUdeviceptr_v2)));
 
     // Half precision device pointer array - direct copy since they already contain raw CUdeviceptr_v2
     CHECK_CUDA_ERROR("cuMemcpyHtoD_v2",
-                     m_cudaOps->cuMemcpyHtoD_v2(
+                     m_cudaOps.cuMemcpyHtoD_v2(
                          *m_devicePtrArrayHalf, m_CdataVecHalf.data(), baseIterations * 4 * sizeof(CUdeviceptr_v2)));
 
     std::stringstream ss;
@@ -1182,14 +1241,14 @@ int GpuBurnWorker::InitBuffers()
     m_plugin.AddInfoVerboseForGpu(m_plugin.GetDiagnosticTestName(), m_device->gpuId, ss.str());
 
     // Populating matrices A and B
-    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps->cuMemcpyHtoD_v2(m_AdataFP64, m_A_FP64.get(), resultSizeFP64));
-    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps->cuMemcpyHtoD_v2(m_BdataFP64, m_B_FP64.get(), resultSizeFP64));
+    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps.cuMemcpyHtoD_v2(m_AdataFP64, m_A_FP64.get(), resultSizeFP64));
+    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps.cuMemcpyHtoD_v2(m_BdataFP64, m_B_FP64.get(), resultSizeFP64));
 
-    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps->cuMemcpyHtoD_v2(m_AdataFP32, m_A_FP32.get(), resultSizeFP32));
-    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps->cuMemcpyHtoD_v2(m_BdataFP32, m_B_FP32.get(), resultSizeFP32));
+    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps.cuMemcpyHtoD_v2(m_AdataFP32, m_A_FP32.get(), resultSizeFP32));
+    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps.cuMemcpyHtoD_v2(m_BdataFP32, m_B_FP32.get(), resultSizeFP32));
 
-    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps->cuMemcpyHtoD_v2(m_AdataFP16, m_A_FP16.get(), resultSizeFP16));
-    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps->cuMemcpyHtoD_v2(m_BdataFP16, m_B_FP16.get(), resultSizeFP16));
+    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps.cuMemcpyHtoD_v2(m_AdataFP16, m_A_FP16.get(), resultSizeFP16));
+    CHECK_CUDA_ERROR("cuMemcpyHtoD", m_cudaOps.cuMemcpyHtoD_v2(m_BdataFP16, m_B_FP16.get(), resultSizeFP16));
 
     return InitCompareKernel();
 }
@@ -1197,19 +1256,16 @@ int GpuBurnWorker::InitBuffers()
 /****************************************************************************/
 int GpuBurnWorker::InitCompareKernel()
 {
-    CHECK_CUDA_ERROR("cuModuleLoadData", m_cudaOps->cuModuleLoadData(&m_module, (const char *)gpuburn_ptx_string));
+    CHECK_CUDA_ERROR("cuModuleLoadData", m_cudaOps.cuModuleLoadData(&m_module, (const char *)gpuburn_ptx_string));
 
-    CHECK_CUDA_ERROR("cuModuleGetFunction", m_cudaOps->cuModuleGetFunction(&m_f16CompareFunc, m_module, "compareFP16"));
-    CHECK_CUDA_ERROR("cuFuncSetCacheConfig",
-                     m_cudaOps->cuFuncSetCacheConfig(m_f16CompareFunc, CU_FUNC_CACHE_PREFER_L1));
+    CHECK_CUDA_ERROR("cuModuleGetFunction", m_cudaOps.cuModuleGetFunction(&m_f16CompareFunc, m_module, "compareFP16"));
+    CHECK_CUDA_ERROR("cuFuncSetCacheConfig", m_cudaOps.cuFuncSetCacheConfig(m_f16CompareFunc, CU_FUNC_CACHE_PREFER_L1));
 
-    CHECK_CUDA_ERROR("cuModuleGetFunction", m_cudaOps->cuModuleGetFunction(&m_f32CompareFunc, m_module, "compareFP32"));
-    CHECK_CUDA_ERROR("cuFuncSetCacheConfig",
-                     m_cudaOps->cuFuncSetCacheConfig(m_f32CompareFunc, CU_FUNC_CACHE_PREFER_L1));
+    CHECK_CUDA_ERROR("cuModuleGetFunction", m_cudaOps.cuModuleGetFunction(&m_f32CompareFunc, m_module, "compareFP32"));
+    CHECK_CUDA_ERROR("cuFuncSetCacheConfig", m_cudaOps.cuFuncSetCacheConfig(m_f32CompareFunc, CU_FUNC_CACHE_PREFER_L1));
 
-    CHECK_CUDA_ERROR("cuModuleGetFunction", m_cudaOps->cuModuleGetFunction(&m_f64CompareFunc, m_module, "compareFP64"));
-    CHECK_CUDA_ERROR("cuFuncSetCacheConfig",
-                     m_cudaOps->cuFuncSetCacheConfig(m_f64CompareFunc, CU_FUNC_CACHE_PREFER_L1));
+    CHECK_CUDA_ERROR("cuModuleGetFunction", m_cudaOps.cuModuleGetFunction(&m_f64CompareFunc, m_module, "compareFP64"));
+    CHECK_CUDA_ERROR("cuFuncSetCacheConfig", m_cudaOps.cuFuncSetCacheConfig(m_f64CompareFunc, CU_FUNC_CACHE_PREFER_L1));
 
     m_params[1] = &m_faultyElemData;
     m_params[2] = &m_nanElemData;
@@ -1237,8 +1293,8 @@ int GpuBurnWorker::Compare(int precisionIndex)
     int faultyElems = 0;
     int nanElems    = 0;
     CUfunction compare;
-    CHECK_CUDA_ERROR("cuMemsetD32_v2", m_cudaOps->cuMemsetD32_v2(m_faultyElemData, 0, 1));
-    CHECK_CUDA_ERROR("cuMemsetD32_v2", m_cudaOps->cuMemsetD32_v2(m_nanElemData, 0, 1));
+    CHECK_CUDA_ERROR("cuMemsetD32_v2", m_cudaOps.cuMemsetD32_v2(m_faultyElemData, 0, 1));
+    CHECK_CUDA_ERROR("cuMemsetD32_v2", m_cudaOps.cuMemsetD32_v2(m_nanElemData, 0, 1));
     if (precisionIndex == DIAG_HALF_PRECISION)
     {
         compare = m_f16CompareFunc;
@@ -1253,19 +1309,19 @@ int GpuBurnWorker::Compare(int precisionIndex)
     }
 
     CHECK_CUDA_ERROR("cuLaunchKernel",
-                     m_cudaOps->cuLaunchKernel(compare,
-                                               m_gridDim.x,
-                                               m_gridDim.y,
-                                               m_gridDim.z,
-                                               m_blockDim.x,
-                                               m_blockDim.y,
-                                               m_blockDim.z,
-                                               0,
-                                               0,
-                                               m_params,
-                                               0));
-    CHECK_CUDA_ERROR("cuMemcpyDtoH_v2", m_cudaOps->cuMemcpyDtoH_v2(&faultyElems, m_faultyElemData, sizeof(int)));
-    CHECK_CUDA_ERROR("cuMemcpyDtoH_v2", m_cudaOps->cuMemcpyDtoH_v2(&nanElems, m_nanElemData, sizeof(int)));
+                     m_cudaOps.cuLaunchKernel(compare,
+                                              m_gridDim.x,
+                                              m_gridDim.y,
+                                              m_gridDim.z,
+                                              m_blockDim.x,
+                                              m_blockDim.y,
+                                              m_blockDim.z,
+                                              0,
+                                              0,
+                                              m_params,
+                                              0));
+    CHECK_CUDA_ERROR("cuMemcpyDtoH_v2", m_cudaOps.cuMemcpyDtoH_v2(&faultyElems, m_faultyElemData, sizeof(int)));
+    CHECK_CUDA_ERROR("cuMemcpyDtoH_v2", m_cudaOps.cuMemcpyDtoH_v2(&nanElems, m_nanElemData, sizeof(int)));
     if (faultyElems)
     {
         m_error += (long long int)faultyElems;
@@ -1311,56 +1367,56 @@ int GpuBurnWorker::Compute(int precisionIndex)
         if (precisionIndex == DIAG_HALF_PRECISION)
         {
             CHECK_CUBLAS_ERROR_AND_RETURN("cublasHgemm",
-                                          m_cublasOps->cublasHgemm(m_cublas,
-                                                                   CUBLAS_OP_N,
-                                                                   CUBLAS_OP_N,
-                                                                   m_matrixDim,
-                                                                   m_matrixDim,
-                                                                   m_matrixDim,
-                                                                   &alphaH,
-                                                                   (const __half *)m_AdataFP16,
-                                                                   m_matrixDim,
-                                                                   (const __half *)m_BdataFP16,
-                                                                   m_matrixDim,
-                                                                   &betaH,
-                                                                   (__half *)outputMatrix,
-                                                                   m_matrixDim));
+                                          m_cublasOps.cublasHgemm(m_cublas,
+                                                                  CUBLAS_OP_N,
+                                                                  CUBLAS_OP_N,
+                                                                  m_matrixDim,
+                                                                  m_matrixDim,
+                                                                  m_matrixDim,
+                                                                  &alphaH,
+                                                                  (const __half *)m_AdataFP16,
+                                                                  m_matrixDim,
+                                                                  (const __half *)m_BdataFP16,
+                                                                  m_matrixDim,
+                                                                  &betaH,
+                                                                  (__half *)outputMatrix,
+                                                                  m_matrixDim));
         }
         else if (precisionIndex == DIAG_SINGLE_PRECISION)
         {
             CHECK_CUBLAS_ERROR_AND_RETURN("cublasSgemm_v2",
-                                          m_cublasOps->cublasSgemm_v2(m_cublas,
-                                                                      CUBLAS_OP_N,
-                                                                      CUBLAS_OP_N,
-                                                                      m_matrixDim,
-                                                                      m_matrixDim,
-                                                                      m_matrixDim,
-                                                                      &alpha,
-                                                                      (const float *)m_AdataFP32,
-                                                                      m_matrixDim,
-                                                                      (const float *)m_BdataFP32,
-                                                                      m_matrixDim,
-                                                                      &beta,
-                                                                      (float *)outputMatrix,
-                                                                      m_matrixDim));
+                                          m_cublasOps.cublasSgemm_v2(m_cublas,
+                                                                     CUBLAS_OP_N,
+                                                                     CUBLAS_OP_N,
+                                                                     m_matrixDim,
+                                                                     m_matrixDim,
+                                                                     m_matrixDim,
+                                                                     &alpha,
+                                                                     (const float *)m_AdataFP32,
+                                                                     m_matrixDim,
+                                                                     (const float *)m_BdataFP32,
+                                                                     m_matrixDim,
+                                                                     &beta,
+                                                                     (float *)outputMatrix,
+                                                                     m_matrixDim));
         }
         else
         {
             CHECK_CUBLAS_ERROR_AND_RETURN("cublasDgemm_v2",
-                                          m_cublasOps->cublasDgemm_v2(m_cublas,
-                                                                      CUBLAS_OP_N,
-                                                                      CUBLAS_OP_N,
-                                                                      m_matrixDim,
-                                                                      m_matrixDim,
-                                                                      m_matrixDim,
-                                                                      &alphaD,
-                                                                      (const double *)m_AdataFP64,
-                                                                      m_matrixDim,
-                                                                      (const double *)m_BdataFP64,
-                                                                      m_matrixDim,
-                                                                      &betaD,
-                                                                      (double *)outputMatrix,
-                                                                      m_matrixDim));
+                                          m_cublasOps.cublasDgemm_v2(m_cublas,
+                                                                     CUBLAS_OP_N,
+                                                                     CUBLAS_OP_N,
+                                                                     m_matrixDim,
+                                                                     m_matrixDim,
+                                                                     m_matrixDim,
+                                                                     &alphaD,
+                                                                     (const double *)m_AdataFP64,
+                                                                     m_matrixDim,
+                                                                     (const double *)m_BdataFP64,
+                                                                     m_matrixDim,
+                                                                     &betaD,
+                                                                     (double *)outputMatrix,
+                                                                     m_matrixDim));
         }
     }
     return 0;
@@ -1392,7 +1448,7 @@ void GpuBurnWorker::run()
         return;
     }
 
-    cublasStatus_t cubSt = m_cublasOps->cublasCreate_v2(&m_cublas);
+    cublasStatus_t cubSt = m_cublasOps.cublasCreate_v2(&m_cublas);
     if (cubSt != CUBLAS_STATUS_SUCCESS)
     {
         LOG_CUBLAS_ERROR_FOR_PLUGIN(
@@ -1413,7 +1469,7 @@ void GpuBurnWorker::run()
     if (m_plugin.AlwaysUseTensor())
     {
         log_debug("Enabling tensor math for GPU {} because parameter settings request it.", m_device->gpuId);
-        CHECK_CUBLAS_ERROR("cublasSetMathMode", m_cublasOps->cublasSetMathMode(m_cublas, CUBLAS_TENSOR_OP_MATH));
+        CHECK_CUBLAS_ERROR("cublasSetMathMode", m_cublasOps.cublasSetMathMode(m_cublas, CUBLAS_TENSOR_OP_MATH));
         hintedTensorCores = true;
     }
 
@@ -1421,6 +1477,11 @@ void GpuBurnWorker::run()
 
     do
     {
+        if (m_plugin.CheckGpuTemperature(m_plugin.GetDiagnosticTestName(), m_dcgmRecorder, m_device->gpuId))
+        {
+            break;
+        }
+
         double iterStart = timelib_dsecSince1970();
         // Clear previous error counts
         m_error = 0;
@@ -1476,8 +1537,7 @@ void GpuBurnWorker::run()
             if (!hintedTensorCores && (computeTime > m_testDuration / 2.0))
             {
                 DCGM_LOG_DEBUG << "Enabling tensor math for GPU " << m_device->gpuId;
-                CHECK_CUBLAS_ERROR("cublasSetMathMode",
-                                   m_cublasOps->cublasSetMathMode(m_cublas, CUBLAS_TENSOR_OP_MATH));
+                CHECK_CUBLAS_ERROR("cublasSetMathMode", m_cublasOps.cublasSetMathMode(m_cublas, CUBLAS_TENSOR_OP_MATH));
                 hintedTensorCores = true;
             }
 

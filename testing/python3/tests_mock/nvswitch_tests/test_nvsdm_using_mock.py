@@ -28,6 +28,14 @@ def test_nvsdm_list_ib_cx():
     trampoline()
 
 
+def test_nvsdm_dcgmi_discovery_lists_cx():
+    trampoline()
+
+
+def test_nvsdm_dcgmi_discovery_lists_switch():
+    trampoline()
+
+
 def test_nvsdm_port_telemetry():
     trampoline()
 
@@ -53,4 +61,12 @@ def test_nvsdm_mock_pause_resume():
 
 
 def test_nvsdm_connectx_error_injection():
+    trampoline()
+
+
+def test_nvsdm_switch_topology_fields():
+    trampoline()
+
+
+def test_nvsdm_link_topology_fields():
     trampoline()

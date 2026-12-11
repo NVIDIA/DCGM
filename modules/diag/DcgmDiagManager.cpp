@@ -20,14 +20,17 @@
 #include <ChildProcess/ChildProcess.hpp>
 #include <ChildProcess/ChildProcessBuilder.hpp>
 #include <ChildProcess/IoContext.hpp>
+#include <DcgmDiagCommon.h>
 #include <DcgmError.h>
 #include <DcgmResourceHandle.h>
 #include <DcgmStringHelpers.h>
 #include <DcgmUtilities.h>
 #include <Defer.hpp>
 #include <EntityListHelpers.h>
+#include <FileHandle.hpp>
 #include <NvvsCommon.h>
 #include <NvvsExitCode.h>
+#include <NvvsStructs.h>
 #include <UniquePtrUtil.h>
 #include <UserCredentials.hpp>
 #include <dcgm_config_structs.h>
@@ -35,10 +38,12 @@
 #include <dcgm_structs.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -56,6 +61,8 @@
 
 namespace
 {
+constexpr unsigned int c_diagnosticMatrixSeeds[] { 10, 20, 30, 40 };
+
 std::optional<std::string> GetServiceAccount(DcgmCoreProxy const &proxy)
 {
     std::string serviceAccount;
@@ -137,6 +144,30 @@ std::chrono::seconds GetHeartbeatTimeout()
     return defaultTimeout;
 }
 
+bool IsDirectNicEudRequest(dcgmRunDiag_v12 const &drd)
+{
+    if (drd.validate != DCGM_POLICY_VALID_NONE)
+    {
+        return false;
+    }
+
+    bool sawNicEud = false;
+    for (auto const &testName : drd.testNames)
+    {
+        if (testName[0] == '\0')
+        {
+            break;
+        }
+        if (!DcgmNs::EqualsAsciiCaseInsensitive(std::string_view(testName), NIC_EUD_PLUGIN_NAME))
+        {
+            return false;
+        }
+        sawNicEud = true;
+    }
+
+    return sawNicEud;
+}
+
 } // namespace
 
 /*****************************************************************************/
@@ -165,6 +196,10 @@ DcgmDiagManager::~DcgmDiagManager()
         {
             KillActiveNvvs((unsigned int)-1); // don't stop until it's dead
         }
+
+        dcgm_mutex_unlock(&m_mutex);
+        m_coreProxy.ChildProcessDestroy(m_childProcessHandle, 0);
+        dcgm_mutex_lock(&m_mutex);
 
         m_childProcessHandle = 0;
         m_nvvsPID            = -1;
@@ -290,15 +325,7 @@ dcgmReturn_t DcgmDiagManager::KillActiveNvvs(unsigned int maxRetries)
         return DCGM_ST_CHILD_NOT_KILLED;
     }
 
-    // Process successfully terminated
-    // Clean up the handle
-    dcgm_mutex_unlock(&m_mutex);
-    if (childHandle != 0)
-    {
-        ret = m_coreProxy.ChildProcessDestroy(childHandle, 0);
-    }
-    dcgm_mutex_lock(&m_mutex);
-
+    // The launching thread still needs the handle to wait for the child and retrieve its exit status.
     // m_mutex is (still) locked
     // coverity[missing_unlock: FALSE]
     return DCGM_ST_OK;
@@ -377,10 +404,11 @@ dcgmReturn_t DcgmDiagManager::EnforceGPUConfiguration(unsigned int gpuId, dcgm_c
 }
 
 /*****************************************************************************/
-dcgmReturn_t DcgmDiagManager::AddRunOptions(std::vector<std::string> &cmdArgs, dcgmRunDiag_v10 *drd) const
+dcgmReturn_t DcgmDiagManager::AddRunOptions(std::vector<std::string> &cmdArgs, dcgmRunDiag_v12 *drd) const
 {
     std::string testParms;
     std::string testNames;
+    bool runsDiagnostic = false;
 
     // Tests to run
     for (unsigned int i = 0; i < DCGM_MAX_TEST_NAMES && drd->testNames[i][0] != '\0'; i++)
@@ -388,6 +416,11 @@ dcgmReturn_t DcgmDiagManager::AddRunOptions(std::vector<std::string> &cmdArgs, d
         if (testNames.size() > 0)
             testNames += ",";
         testNames += drd->testNames[i];
+
+        auto const compareTestName = GetCompareTestName(drd->testNames[i]);
+        runsDiagnostic = runsDiagnostic || compareTestName == DIAGNOSTIC_PLUGIN_NAME || compareTestName == "long"
+                         || compareTestName == "xlong" || compareTestName == "production_testing"
+                         || compareTestName == GetCompareTestName(DIAGNOSTIC_PLUGIN_CATEGORY);
     }
 
     cmdArgs.push_back("--specifiedtest");
@@ -407,9 +440,11 @@ dcgmReturn_t DcgmDiagManager::AddRunOptions(std::vector<std::string> &cmdArgs, d
                 break;
             case DCGM_POLICY_VALID_SV_LONG:
                 cmdArgs.push_back("long");
+                runsDiagnostic = true;
                 break;
             case DCGM_POLICY_VALID_SV_XLONG:
                 cmdArgs.push_back("xlong");
+                runsDiagnostic = true;
                 break;
             default:
                 log_error("Bad drd->validate {}", drd->validate);
@@ -424,6 +459,23 @@ dcgmReturn_t DcgmDiagManager::AddRunOptions(std::vector<std::string> &cmdArgs, d
             testParms += ";";
         testParms += drd->testParms[i];
     }
+
+    std::vector<std::string> parameters;
+    dcgmTokenizeString(testParms, ";", parameters);
+    bool const hasMatrixSeedParameter = std::ranges::any_of(parameters, [](std::string const &parameter) {
+        auto const dot = parameter.find('.');
+        return dot != std::string::npos && GetCompareTestName(parameter.substr(0, dot)) == DIAGNOSTIC_PLUGIN_NAME
+               && parameter.substr(dot + 1).starts_with(DIAGNOSTIC_STR_MATRIX_SEED "=");
+    });
+    if (runsDiagnostic && !hasMatrixSeedParameter)
+    {
+        // Rotate per command attempt, so a failed launch can consume a seed.
+        auto const seedIndex = m_nextMatrixSeedIndex.fetch_add(1, std::memory_order_relaxed);
+        auto const seed      = c_diagnosticMatrixSeeds[seedIndex % std::size(c_diagnosticMatrixSeeds)];
+        cmdArgs.push_back("--matrix-seed");
+        cmdArgs.push_back(std::to_string(seed));
+    }
+
     if (testParms.size() > 0)
     {
         cmdArgs.push_back("--parameters");
@@ -433,7 +485,7 @@ dcgmReturn_t DcgmDiagManager::AddRunOptions(std::vector<std::string> &cmdArgs, d
     return DCGM_ST_OK;
 }
 
-dcgmReturn_t DcgmDiagManager::AddConfigFile(dcgmRunDiag_v10 *drd,
+dcgmReturn_t DcgmDiagManager::AddConfigFile(dcgmRunDiag_v12 *drd,
                                             std::vector<std::string> &cmdArgs,
                                             ConfigFileGuard &configFileGuard) const
 {
@@ -532,11 +584,11 @@ static constexpr char const *NVVS_HANGDETECT_EXPIRY_SEC = "NVVS_HANGDETECT_EXPIR
 } // namespace
 
 /*****************************************************************************/
-void DcgmDiagManager::AddMiscellaneousNvvsOptions(std::vector<std::string> &cmdArgs,
-                                                  dcgmRunDiag_v10 *drd,
-                                                  std::string const &fakeGpuIds,
-                                                  std::string const &entityIds,
-                                                  std::string_view debugLogPath) const
+dcgmReturn_t DcgmDiagManager::AddMiscellaneousNvvsOptions(std::vector<std::string> &cmdArgs,
+                                                          dcgmRunDiag_v12 *drd,
+                                                          std::string const &fakeGpuIds,
+                                                          std::string const &entityIds,
+                                                          std::string_view statsPath) const
 {
     if (drd->flags & DCGM_RUN_FLAGS_STATSONFAIL)
     {
@@ -548,23 +600,18 @@ void DcgmDiagManager::AddMiscellaneousNvvsOptions(std::vector<std::string> &cmdA
         cmdArgs.push_back("-v");
     }
 
-    // drd->debugLogFile is unvalidated; only DcgmModuleDiag::ProcessRun_v13 (in-process) sanitizes it
-    // into debugLogPath before calling this. Do not add another caller without doing the same.
-    if (debugLogPath.empty())
-    {
-        debugLogPath = drd->debugLogFile;
-    }
-    if (!debugLogPath.empty())
-    {
-        cmdArgs.push_back("-l");
-        cmdArgs.emplace_back(debugLogPath);
-    }
-
-    if (strlen(drd->statsPath) > 0)
+    if (!statsPath.empty())
     {
         cmdArgs.push_back("--statspath");
-        std::string statsPathArg(drd->statsPath);
-        cmdArgs.push_back(std::move(statsPathArg));
+        cmdArgs.emplace_back(statsPath);
+    }
+
+    // DcgmModuleDiag validates nonempty drd->statsPrefix with IsValidDiagFilename before dispatch.
+    // Other callers must uphold the same filename-validation precondition.
+    if (drd->statsPrefix[0] != '\0')
+    {
+        cmdArgs.push_back("--stats-prefix");
+        cmdArgs.emplace_back(drd->statsPrefix);
     }
 
     // Gpu ids
@@ -654,17 +701,31 @@ void DcgmDiagManager::AddMiscellaneousNvvsOptions(std::vector<std::string> &cmdA
             cmdArgs.push_back(fmt::format("{}", expirySec));
         }
     }
+
+    std::string checksum;
+    if (auto const ret = m_coreProxy.GetErrorThresholdsChecksum(checksum); ret != DCGM_ST_OK || checksum.empty())
+    {
+        log_error("Could not get a usable error-threshold checksum ({}). Refusing to run the diagnostic, because "
+                  "nvvs cannot verify that it loads the same error-threshold file as the host engine.",
+                  ret != DCGM_ST_OK ? errorString(ret) : "the checksum is empty");
+        return ret != DCGM_ST_OK ? ret : DCGM_ST_GENERIC_ERROR;
+    }
+
+    cmdArgs.push_back("--error-thresholds-checksum");
+    cmdArgs.push_back(std::move(checksum));
+
+    return DCGM_ST_OK;
 }
 
 /*****************************************************************************/
 dcgmReturn_t DcgmDiagManager::CreateNvvsCommand(std::vector<std::string> &cmdArgs,
-                                                dcgmRunDiag_v10 *drd,
+                                                dcgmRunDiag_v12 *drd,
                                                 unsigned int diagResponseVersion,
                                                 ConfigFileGuard &configFileGuard,
                                                 std::string const &fakeGpuIds,
                                                 std::string const &entityIds,
                                                 ExecuteWithServiceAccount useServiceAccount,
-                                                std::string_view debugLogPath)
+                                                std::string_view statsPath)
 {
     dcgmReturn_t ret;
 
@@ -687,6 +748,11 @@ dcgmReturn_t DcgmDiagManager::CreateNvvsCommand(std::vector<std::string> &cmdArg
         cmdArgs.push_back("--rerun-as-root");
     }
 
+    if ((ret = AddDebugLogFile(cmdArgs, *drd, useServiceAccount)) != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
     ret = AddRunOptions(cmdArgs, drd);
     if (ret != DCGM_ST_OK)
     {
@@ -699,7 +765,11 @@ dcgmReturn_t DcgmDiagManager::CreateNvvsCommand(std::vector<std::string> &cmdArg
         return ret;
     }
 
-    AddMiscellaneousNvvsOptions(cmdArgs, drd, fakeGpuIds, entityIds, debugLogPath);
+    if ((ret = AddMiscellaneousNvvsOptions(cmdArgs, drd, fakeGpuIds, entityIds, statsPath)) != DCGM_ST_OK)
+    {
+        // Failure logged in AddMiscellaneousNvvsOptions()
+        return ret;
+    }
 
     return DCGM_ST_OK;
 }
@@ -707,19 +777,19 @@ dcgmReturn_t DcgmDiagManager::CreateNvvsCommand(std::vector<std::string> &cmdArg
 /*****************************************************************************/
 dcgmReturn_t DcgmDiagManager::PerformNVVSExecute(std::string *stdoutStr,
                                                  std::string *stderrStr,
-                                                 dcgmRunDiag_v10 *drd,
+                                                 dcgmRunDiag_v12 *drd,
                                                  DcgmDiagResponseWrapper &response,
                                                  dcgm_connection_id_t connectionId,
                                                  std::string const &fakeGpuIds,
                                                  std::string const &entityIds,
                                                  ExecuteWithServiceAccount useServiceAccount,
-                                                 std::string_view debugLogPath)
+                                                 std::string_view statsPath)
 {
     std::vector<std::string> args;
     ConfigFileGuard configFileGuard;
 
     if (auto const ret = CreateNvvsCommand(
-            args, drd, response.GetVersion(), configFileGuard, fakeGpuIds, entityIds, useServiceAccount, debugLogPath);
+            args, drd, response.GetVersion(), configFileGuard, fakeGpuIds, entityIds, useServiceAccount, statsPath);
         ret != DCGM_ST_OK)
     {
         return ret;
@@ -1024,14 +1094,16 @@ dcgmReturn_t DcgmDiagManager::PerformExternalCommand(std::vector<std::string> &a
         *stderrStr = fmt::to_string(buffer);
     }
 
-    // Read the FD channel
+    // Read the FD channel. A failure is reported only after the child has been reaped and the running state has been
+    // reset, and after checking whether the diagnostic was stopped, because a stopped nvvs does not send its results.
+    dcgmReturn_t readDataRet = DCGM_ST_OK;
     if (dataFd >= 0)
     {
         DcgmNs::Utils::FileHandle dataHandle(dataFd);
-        if (auto ret = ReadDataFromFd(dataHandle, response); ret != DCGM_ST_OK)
+        readDataRet = ReadDataFromFd(dataHandle, response);
+        if (readDataRet != DCGM_ST_OK)
         {
-            log_error("Failed to read data from FD: {}", errorString(ret));
-            return ret;
+            log_error("Failed to read data from FD: {}", errorString(readDataRet));
         }
     }
 
@@ -1069,6 +1141,11 @@ dcgmReturn_t DcgmDiagManager::PerformExternalCommand(std::vector<std::string> &a
         return ret;
     }
 
+    if (readDataRet != DCGM_ST_OK)
+    {
+        return readDataRet;
+    }
+
     if (status.exitCode != 0)
     {
         if (status.receivedSignal)
@@ -1097,6 +1174,7 @@ dcgmReturn_t DcgmDiagManager::PerformExternalCommand(std::vector<std::string> &a
     {
         log_error("Error destroying child process: {}", errorString(ret));
     }
+    m_childProcessHandle = 0;
 
     destroyChildProcess.Disarm();
     return DCGM_ST_OK;
@@ -1185,11 +1263,11 @@ struct ExecuteAndParseNvvsResult
  */
 auto ExecuteAndParseNvvs(DcgmDiagManager &self,
                          DcgmDiagResponseWrapper &response,
-                         dcgmRunDiag_v10 *drd,
+                         dcgmRunDiag_v12 *drd,
                          dcgm_connection_id_t connectionId,
                          std::string const &fakeGpuIds,
                          std::string const &entityIds,
-                         std::string_view debugLogPath,
+                         std::string_view statsPath,
                          DcgmDiagManager::ExecuteWithServiceAccount useServiceAccount
                          = DcgmDiagManager::ExecuteWithServiceAccount::Yes) -> ExecuteAndParseNvvsResult
 {
@@ -1198,7 +1276,7 @@ auto ExecuteAndParseNvvs(DcgmDiagManager &self,
     std::string stderrStr;
 
     result.ret = self.PerformNVVSExecute(
-        &stdoutStr, &stderrStr, drd, response, connectionId, fakeGpuIds, entityIds, useServiceAccount, debugLogPath);
+        &stdoutStr, &stderrStr, drd, response, connectionId, fakeGpuIds, entityIds, useServiceAccount, statsPath);
     if (result.ret != DCGM_ST_OK)
     {
         auto const msg = fmt::format("Error when executing the diagnostic: {}\n"
@@ -1261,19 +1339,21 @@ std::vector<std::uint32_t> ParseAndFilterGpuList(std::string_view input)
  * @param[in] fakeGpuIds Comma-separated list of fake GPU IDs
  * @param[in,out] entityIds Entity-id list
  * @param[in] testNames List of EUD tests to run
+ * @param[in] userCredentialsOps Service-account credentials lookup.
  * @return true if the EUD was executed, false otherwise
  */
 bool ExecuteEudPluginsAsRoot(DcgmDiagManager &diagManager,
-                             dcgmRunDiag_v10 const *drd,
+                             dcgmRunDiag_v12 const *drd,
                              DcgmDiagResponseWrapper &eudResponse,
                              char const *serviceAccount,
                              std::string const &fakeGpuIds,
                              std::string const &entityIds,
                              std::vector<std::string> const &testNames,
                              dcgm_connection_id_t connectionId,
-                             std::string_view debugLogPath)
+                             std::string_view statsPath,
+                             UserCredentialsOpsAnyValue const &userCredentialsOps)
 {
-    if (auto serviceAccountCredentials = GetUserCredentials(serviceAccount);
+    if (auto serviceAccountCredentials = userCredentialsOps.GetUserCredentials(serviceAccount);
         !serviceAccountCredentials.has_value() || (*serviceAccountCredentials).gid == 0
         || (*serviceAccountCredentials).uid == 0 || std::ranges::count((*serviceAccountCredentials).groups, 0) > 0)
     {
@@ -1296,7 +1376,7 @@ bool ExecuteEudPluginsAsRoot(DcgmDiagManager &diagManager,
                                        connectionId,
                                        fakeGpuIds,
                                        entityIds,
-                                       debugLogPath,
+                                       statsPath,
                                        DcgmDiagManager::ExecuteWithServiceAccount::No);
         ret.ret != DCGM_ST_OK)
     {
@@ -1316,7 +1396,7 @@ bool ExecuteEudPluginsAsRoot(DcgmDiagManager &diagManager,
 }
 
 /*
- * @brief Adds the EUD tests original level to the dcgmRunDiag_v10. This is used when re-running EUD as root. In this
+ * @brief Adds the EUD tests original level to the dcgmRunDiag_v12. This is used when re-running EUD as root. In this
  * case, the drd->validate will be set to DCGM_POLICY_VALID_NONE. So that the EudPlugin cannot correctly set the test
  * profile.
  * @param[in,out] drd The DRD to add the EUD tests original level to.
@@ -1324,7 +1404,7 @@ bool ExecuteEudPluginsAsRoot(DcgmDiagManager &diagManager,
  * @param[in] testName The test name.
  * @return DCGM_ST_OK if successful, DCGM_ST_INSUFFICIENT_SIZE if no empty slot is found.
  */
-dcgmReturn_t AddEudTestOriginalLevel(dcgmRunDiag_v10 *drd, dcgmPolicyValidation_t runLevel, std::string const &testName)
+dcgmReturn_t AddEudTestOriginalLevel(dcgmRunDiag_v12 *drd, dcgmPolicyValidation_t runLevel, std::string const &testName)
 {
     int emptySlot = -1;
     for (unsigned int i = 0; i < DCGM_MAX_TEST_PARMS; i++)
@@ -1371,7 +1451,14 @@ bool SupportCpuEud()
     return CheckEnvOrPathExist(customCpuEudBinPathEnv, cpuEudBinPath);
 }
 
-dcgmReturn_t AddEudTestsOriginalLevel(dcgmRunDiag_v10 *drd, dcgmPolicyValidation_t runLevel)
+bool SupportNicEud()
+{
+    static std::string const customNicEudBinPathEnv = "DCGM_NIC_EUD_BIN_PATH";
+    std::string_view constexpr nicEudBinPath        = "/usr/share/nvidia/diagnostic/nic_eud";
+    return CheckEnvOrPathExist(customNicEudBinPathEnv, nicEudBinPath);
+}
+
+dcgmReturn_t AddEudTestsOriginalLevel(dcgmRunDiag_v12 *drd, dcgmPolicyValidation_t runLevel)
 {
     if (runLevel != DCGM_POLICY_VALID_SV_LONG && runLevel != DCGM_POLICY_VALID_SV_XLONG)
     {
@@ -1391,10 +1478,146 @@ dcgmReturn_t AddEudTestsOriginalLevel(dcgmRunDiag_v10 *drd, dcgmPolicyValidation
             return ret;
         }
     }
+    if (SupportNicEud())
+    {
+        if (auto ret = AddEudTestOriginalLevel(drd, runLevel, NIC_EUD_PLUGIN_NAME); ret != DCGM_ST_OK)
+        {
+            return ret;
+        }
+    }
     return DCGM_ST_OK;
 }
 
 } // namespace
+
+void DcgmDiagManager::EnrichMigConfigurationError(DcgmDiagResponseWrapper &response)
+{
+    auto enrichOne = [&](std::string const &original) {
+        std::string_view constexpr prefix = "GPU ";
+        std::string_view constexpr suffix
+            = "'s MIG configuration is incompatible with the diagnostic because it prevents access to the entire GPU.";
+        std::string_view const errorText = original;
+        if (!errorText.starts_with(prefix) || !errorText.ends_with(suffix))
+        {
+            return;
+        }
+
+        std::string_view const gpuIdText
+            = errorText.substr(prefix.size(), errorText.size() - prefix.size() - suffix.size());
+        unsigned int gpuId {};
+        auto const [end, error] = std::from_chars(gpuIdText.data(), gpuIdText.data() + gpuIdText.size(), gpuId);
+        if (gpuIdText.empty() || error != std::errc {} || end != gpuIdText.data() + gpuIdText.size()
+            || gpuId >= DCGM_MAX_NUM_DEVICES || fmt::format("GPU {}{}", gpuId, suffix) != original)
+        {
+            return;
+        }
+
+        dcgmMigHierarchy_v2 hierarchy {};
+        hierarchy.version = dcgmMigHierarchy_version2;
+        if (m_coreProxy.GetGpuInstanceHierarchy(hierarchy) != DCGM_ST_OK)
+        {
+            return;
+        }
+        if (hierarchy.count > std::size(hierarchy.entityList))
+        {
+            log_debug("Cannot enrich GPU {} MIG error: hierarchy count {} exceeds capacity {}",
+                      gpuId,
+                      hierarchy.count,
+                      std::size(hierarchy.entityList));
+            return;
+        }
+
+        dcgm_core_msg_get_full_gpu_mig_profile_names_v1 request {};
+        request.header.length     = sizeof(request);
+        request.header.moduleId   = DcgmModuleIdCore;
+        request.header.subCommand = DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES;
+        request.header.version    = dcgm_core_msg_get_full_gpu_mig_profile_names_version1;
+        request.gpuId             = gpuId;
+        request.profiles.version  = dcgmMigProfileNameList_version1;
+        if (m_coreProxy.SendModuleCommand(&request) != DCGM_ST_OK || request.cmdRet != DCGM_ST_OK
+            || request.profiles.version != dcgmMigProfileNameList_version1 || request.profiles.count == 0
+            || request.profiles.count > DCGM_MAX_MIG_PROFILE_NAMES || request.profiles.fullGpuSliceCount == 0)
+        {
+            return;
+        }
+
+        std::unordered_set<unsigned int> gpuInstanceIds;
+        bool hasPartialInstance = false;
+        for (auto const &item : std::span(hierarchy.entityList, hierarchy.count))
+        {
+            if (item.parent.entityGroupId != DCGM_FE_GPU || item.parent.entityId != gpuId
+                || item.entity.entityGroupId != DCGM_FE_GPU_I)
+            {
+                continue;
+            }
+            gpuInstanceIds.insert(item.entity.entityId);
+            if (item.info.nvmlProfileSlices == 0 || item.info.nvmlProfileSlices > request.profiles.fullGpuSliceCount)
+            {
+                return;
+            }
+            hasPartialInstance |= item.info.nvmlProfileSlices < request.profiles.fullGpuSliceCount;
+        }
+        for (auto const &item : std::span(hierarchy.entityList, hierarchy.count))
+        {
+            if (item.parent.entityGroupId != DCGM_FE_GPU_I || !gpuInstanceIds.contains(item.parent.entityId)
+                || item.entity.entityGroupId != DCGM_FE_GPU_CI)
+            {
+                continue;
+            }
+            if (item.info.nvmlProfileSlices == 0 || item.info.nvmlProfileSlices > request.profiles.fullGpuSliceCount)
+            {
+                return;
+            }
+            hasPartialInstance |= item.info.nvmlProfileSlices < request.profiles.fullGpuSliceCount;
+        }
+        if (!hasPartialInstance)
+        {
+            return;
+        }
+
+        std::vector<std::string> names;
+        for (unsigned int index = 0; index < request.profiles.count; ++index)
+        {
+            char const *name = request.profiles.names[index];
+            char const *end  = static_cast<char const *>(std::memchr(name, '\0', DCGM_MIG_PROFILE_NAME_LENGTH));
+            if (end == nullptr || end == name
+                || !std::all_of(name, end, [](unsigned char c) { return c >= ' ' && c <= '~'; }))
+            {
+                return;
+            }
+            std::string exactName(name, end);
+            if (std::find(names.begin(), names.end(), exactName) == names.end())
+            {
+                names.push_back(std::move(exactName));
+            }
+        }
+
+        std::string recommendation
+            = original
+              + " To run the diagnostic, configure a full-GPU GPU instance and a compute instance that covers the entire "
+                "GPU. Available GPU instance profiles: ";
+        for (std::size_t index = 0; index < names.size(); ++index)
+        {
+            if (index != 0)
+            {
+                recommendation += ", ";
+            }
+            recommendation += names[index];
+        }
+        recommendation += '.';
+        if (!response.ReplaceSystemError(original, recommendation))
+        {
+            log_debug("Cannot enrich GPU {} MIG error: replacement failed (message length {}, capacity {})",
+                      gpuId,
+                      recommendation.size(),
+                      DCGM_ERR_MSG_LENGTH);
+        }
+    };
+    for (auto const &original : response.GetSystemErrors())
+    {
+        enrichOne(original);
+    }
+}
 
 /**
  * Parses an entity ids string and filters out GPU with valid IDs.
@@ -1454,31 +1677,35 @@ DcgmResult<std::vector<std::uint32_t>> DcgmDiagManager::ParseEntityIdsAndFilterG
     return DcgmNs::ParseEntityIdsAndFilterGpu(migHierarchy, gpuIdUuids, entityIds);
 }
 
-std::tuple<WasExecuted_t, dcgmReturn_t> DcgmDiagManager::RerunEudDiagAsRoot(
-    dcgmRunDiag_v10 *drd,
+std::tuple<DcgmNs::Diag::WasExecuted_t, dcgmReturn_t> DcgmDiagManager::RerunEudDiagAsRoot(
+    dcgmRunDiag_v12 *drd,
     std::string const &fakeGpuIds,
     std::string const &entityIds,
-    std::unordered_set<std::string_view> const &testNames,
+    std::unordered_set<std::string> const &testNames,
     dcgmReturn_t lastRunRet,
     DcgmDiagResponseWrapper &response,
     dcgm_connection_id_t connectionId,
-    std::string_view debugLogPath)
+    std::string_view statsPath)
 {
     std::vector<std::string> eudRerunTestNames;
     static const std::string EUD_TEST     = "eud";
     static const std::string CPU_EUD_TEST = "cpu_eud";
-    WasExecuted_t wasExecuted { WasExecuted_t::WAS_NOT_EXECUTED };
+    DcgmNs::Diag::WasExecuted_t wasExecuted { DcgmNs::Diag::WasExecuted_t::WAS_NOT_EXECUTED };
 
     if (drd->validate == DCGM_POLICY_VALID_SV_LONG || drd->validate == DCGM_POLICY_VALID_SV_XLONG
         || testNames.contains("production_testing"))
     {
         eudRerunTestNames.push_back(EUD_TEST);
         eudRerunTestNames.push_back(CPU_EUD_TEST);
+        if (SupportNicEud())
+        {
+            eudRerunTestNames.push_back(NIC_EUD_PLUGIN_NAME);
+        }
         if (drd->validate == DCGM_POLICY_VALID_SV_LONG || drd->validate == DCGM_POLICY_VALID_SV_XLONG)
         {
             if (auto ret = AddEudTestsOriginalLevel(drd, drd->validate); ret != DCGM_ST_OK)
             {
-                return { WasExecuted_t::WAS_NOT_EXECUTED, ret };
+                return { DcgmNs::Diag::WasExecuted_t::WAS_NOT_EXECUTED, ret };
             }
         }
     }
@@ -1492,6 +1719,15 @@ std::tuple<WasExecuted_t, dcgmReturn_t> DcgmDiagManager::RerunEudDiagAsRoot(
         {
             eudRerunTestNames.push_back(CPU_EUD_TEST);
         }
+        if (testNames.contains(NIC_EUD_PLUGIN_NAME))
+        {
+            eudRerunTestNames.push_back(NIC_EUD_PLUGIN_NAME);
+        }
+    }
+
+    if (response.HasGpuTemperatureStop())
+    {
+        std::erase(eudRerunTestNames, EUD_TEST);
     }
 
     if (eudRerunTestNames.empty())
@@ -1555,12 +1791,13 @@ std::tuple<WasExecuted_t, dcgmReturn_t> DcgmDiagManager::RerunEudDiagAsRoot(
                                  entityIds,
                                  eudRerunTestNames,
                                  connectionId,
-                                 debugLogPath))
+                                 statsPath,
+                                 m_userCredentialsOps))
     {
         return { wasExecuted, DCGM_ST_OK };
     }
 
-    wasExecuted = WasExecuted_t::WAS_EXECUTED;
+    wasExecuted = DcgmNs::Diag::WasExecuted_t::WAS_EXECUTED;
 
     dcgmReturn_t eudRet = DCGM_ST_OK;
     if (lastRunRet == DCGM_ST_OK)
@@ -1583,10 +1820,10 @@ std::tuple<WasExecuted_t, dcgmReturn_t> DcgmDiagManager::RerunEudDiagAsRoot(
     return { wasExecuted, DCGM_ST_OK };
 }
 
-dcgmReturn_t DcgmDiagManager::RunDiag(dcgmRunDiag_v10 *drd,
+dcgmReturn_t DcgmDiagManager::RunDiag(dcgmRunDiag_v12 *drd,
                                       DcgmDiagResponseWrapper &response,
                                       dcgm_connection_id_t connectionId,
-                                      std::string_view debugLogPath)
+                                      std::string_view statsPath)
 {
     bool areAllSameSku = true;
     std::vector<unsigned int> gpuIds;
@@ -1638,7 +1875,7 @@ dcgmReturn_t DcgmDiagManager::RunDiag(dcgmRunDiag_v10 *drd,
         entityIds     = drd->entityIds;
     }
 
-    if (fakeGpuIds.empty() && entityIds.empty())
+    if (fakeGpuIds.empty() && entityIds.empty() && !IsDirectNicEudRequest(*drd))
     {
         log_debug("Cannot perform diag: {}", errorString(DCGM_ST_GROUP_IS_EMPTY));
         return DCGM_ST_GROUP_IS_EMPTY;
@@ -1697,7 +1934,7 @@ dcgmReturn_t DcgmDiagManager::RunDiag(dcgmRunDiag_v10 *drd,
         return ret;
     }
 
-    auto nvvsResults = ExecuteAndParseNvvs(*this, response, drd, connectionId, fakeGpuIds, entityIds, debugLogPath);
+    auto nvvsResults = ExecuteAndParseNvvs(*this, response, drd, connectionId, fakeGpuIds, entityIds, statsPath);
 
     HandleDetachedInaccessibleGpus(response, fakeGpuIds, entityIds);
 
@@ -1720,14 +1957,14 @@ dcgmReturn_t DcgmDiagManager::RunDiag(dcgmRunDiag_v10 *drd,
      *
      * It should be forbidden to have validation level other than none if the test names are specified.
      */
-    std::unordered_set<std::string_view> testNames;
+    std::unordered_set<std::string> testNames;
     if (drd->validate == DCGM_POLICY_VALID_NONE)
     {
         for (auto const &testName : drd->testNames)
         {
             if (testName[0] != '\0')
             {
-                testNames.insert(testName);
+                testNames.insert(GetCompareTestName(testName));
             }
         }
     }
@@ -1743,8 +1980,8 @@ dcgmReturn_t DcgmDiagManager::RunDiag(dcgmRunDiag_v10 *drd,
         return ret;
     }
 
-    auto [eudWasRerun, eudRet] = RerunEudDiagAsRoot(
-        drd, fakeGpuIds, entityIds, testNames, nvvsResults.ret, response, connectionId, debugLogPath);
+    auto [eudWasRerun, eudRet]
+        = RerunEudDiagAsRoot(drd, fakeGpuIds, entityIds, testNames, nvvsResults.ret, response, connectionId, statsPath);
     if (eudRet != DCGM_ST_OK)
     {
         log_error("failed to rerun eud as root, err: [{}].", eudRet);
@@ -1758,7 +1995,7 @@ dcgmReturn_t DcgmDiagManager::RunDiag(dcgmRunDiag_v10 *drd,
     }
 
     // Return any results previously skipped for RerunEudDiagAsRoot()
-    if (eudWasRerun == WasExecuted_t::WAS_NOT_EXECUTED && nvvsResults.ret != DCGM_ST_OK)
+    if (eudWasRerun == DcgmNs::Diag::WasExecuted_t::WAS_NOT_EXECUTED && nvvsResults.ret != DCGM_ST_OK)
     {
         return nvvsResults.ret;
     }
@@ -1823,12 +2060,20 @@ unsigned int DcgmDiagManager::GetTestIndex(const std::string &testName)
 }
 
 /*****************************************************************************/
-dcgmReturn_t DcgmDiagManager::RunDiagAndAction(dcgmRunDiag_v10 *drd,
+dcgmReturn_t DcgmDiagManager::RunDiagAndAction(dcgmRunDiag_v12 *drd,
                                                dcgmPolicyAction_t action,
                                                DcgmDiagResponseWrapper &response,
                                                dcgm_connection_id_t connectionId,
-                                               std::string_view debugLogPath)
+                                               std::string_view statsPath)
 {
+    auto const filenameLength = strnlen(drd->debugLogFile, sizeof(drd->debugLogFile));
+    if (filenameLength == sizeof(drd->debugLogFile)
+        || (filenameLength != 0 && std::string_view(drd->debugLogFile, filenameLength) != "-"
+            && !dcgm_diag_common_is_valid_log_filename(std::string_view(drd->debugLogFile, filenameLength))))
+    {
+        return DCGM_ST_BADPARAM;
+    }
+
     dcgmReturn_t dcgmReturn = DCGM_ST_OK; /* Return value from sub-calls */
     dcgmReturn_t retVal     = DCGM_ST_OK; /* Return value from this function */
     dcgmReturn_t retValidation;
@@ -1937,7 +2182,7 @@ dcgmReturn_t DcgmDiagManager::RunDiagAndAction(dcgmRunDiag_v10 *drd,
             return ret;
         }
 
-        retValidation = RunDiag(drd, response, connectionId, debugLogPath);
+        retValidation = RunDiag(drd, response, connectionId, statsPath);
 
         if (retValidation != DCGM_ST_OK)
         {
@@ -2009,13 +2254,16 @@ dcgmReturn_t DcgmDiagManager::ReadDataFromFd(DcgmNs::Utils::FileHandle &dataFd, 
         if (bytesRead < 0)
         {
             log_error("Error reading from data channel: {}", strerror(dataFd.GetErrno()));
-            break;
+            return DCGM_ST_NVVS_ERROR;
         }
 
         auto version        = GetStructVersion(buffer);
         size_t expectedSize = 0;
         switch (version)
         {
+            case DcgmNs::Nvvs::c_runStatusVersion1:
+                expectedSize = sizeof(DcgmNs::Nvvs::RunStatus_v1);
+                break;
             case dcgmDiagStatus_version1:
                 expectedSize = sizeof(dcgmDiagStatus_v1);
                 break;
@@ -2052,17 +2300,23 @@ dcgmReturn_t DcgmDiagManager::ReadDataFromFd(DcgmNs::Utils::FileHandle &dataFd, 
         if (bytesRead == 0)
         {
             // EOF
-            break;
+            return DCGM_ST_NVVS_ERROR;
         }
         if (bytesRead < 0)
         {
             log_error("Error reading from data channel: {}", strerror(dataFd.GetErrno()));
-            break;
+            return DCGM_ST_NVVS_ERROR;
         }
 
         if (version == dcgmDiagStatus_version1)
         {
             UpdateDiagStatus({ buffer.data(), expectedSize });
+        }
+        else if (version == DcgmNs::Nvvs::c_runStatusVersion1)
+        {
+            DcgmNs::Nvvs::RunStatus_v1 status {};
+            memcpy(&status, buffer.data(), sizeof(status));
+            response.RecordGpuTemperatureStop(status.gpuTemperatureStop != 0);
         }
         else
         {
@@ -2079,6 +2333,7 @@ dcgmReturn_t DcgmDiagManager::ReadDataFromFd(DcgmNs::Utils::FileHandle &dataFd, 
     if (receivedResultFrameNum == 0)
     {
         log_error("Diag result struct not received from NVVS.");
+        return DCGM_ST_NVVS_ERROR;
     }
     return DCGM_ST_OK;
 }
@@ -2350,4 +2605,74 @@ void DcgmDiagManager::HandleDetachedInaccessibleGpus(DcgmDiagResponseWrapper &re
             HandleDetachedGpuResponse(detachedGpuInfos, response, !isGpuWildcard);
         }
     }
+}
+
+dcgmReturn_t DcgmDiagManager::AddDebugLogFile(std::vector<std::string> &cmdArgs,
+                                              dcgmRunDiag_v12 const &drd,
+                                              ExecuteWithServiceAccount useServiceAccount) const
+{
+    auto const length = strnlen(drd.debugLogFile, sizeof(drd.debugLogFile));
+    if (length == sizeof(drd.debugLogFile))
+    {
+        return DCGM_ST_BADPARAM;
+    }
+    std::string_view const filename(drd.debugLogFile, length);
+    if (filename == "-")
+    {
+        cmdArgs.emplace_back("-l");
+        cmdArgs.emplace_back(filename);
+        return DCGM_ST_OK;
+    }
+    if (!filename.empty() && !dcgm_diag_common_is_valid_log_filename(filename))
+    {
+        return DCGM_ST_BADPARAM;
+    }
+    std::string configuredLogFile;
+    if (auto const ret = m_coreProxy.GetConfiguredLogFilePath(configuredLogFile); ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+    if (filename.empty() && configuredLogFile == "-")
+    {
+        return DCGM_ST_OK;
+    }
+    auto const resolved = dcgm_diag_common_resolve_log_filename(configuredLogFile, filename);
+    if (!resolved)
+    {
+        return DCGM_ST_BADPARAM;
+    }
+    auto const directory = std::filesystem::path(*resolved).parent_path();
+    if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
+    {
+        return DCGM_ST_GENERIC_ERROR;
+    }
+    DcgmNs::Utils::FileHandle directoryFd(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (directoryFd.Get() < 0)
+    {
+        return DCGM_ST_GENERIC_ERROR;
+    }
+    if (useServiceAccount == ExecuteWithServiceAccount::Yes)
+    {
+        std::string account;
+        if (auto const ret = m_coreProxy.GetServiceAccount(account); ret != DCGM_ST_OK)
+        {
+            return ret;
+        }
+        if (!account.empty())
+        {
+            auto const credentials = m_userCredentialsOps.GetUserCredentials(account.c_str());
+            if (!credentials.has_value())
+            {
+                return DCGM_ST_BADPARAM;
+            }
+            if (fchown(directoryFd.Get(), credentials->uid, credentials->gid) != 0
+                || fchmod(directoryFd.Get(), S_IRWXU) != 0)
+            {
+                return DCGM_ST_GENERIC_ERROR;
+            }
+        }
+    }
+    cmdArgs.emplace_back("-l");
+    cmdArgs.push_back(*resolved);
+    return DCGM_ST_OK;
 }

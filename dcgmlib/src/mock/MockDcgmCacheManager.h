@@ -22,6 +22,7 @@
 #include <DcgmHostEngineHandler.h>
 #include <dcgm_fields.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -30,6 +31,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -42,6 +44,9 @@
  */
 struct MockDcgmCacheManager
 {
+    using FieldEntityKey = std::tuple<dcgm_field_entity_group_t, dcgm_field_eid_t, unsigned short>;
+    using ProcessInfoKey = std::pair<unsigned int, unsigned int>;
+
     // -----------------------------------------------------------------------
     // Configurable: GetGpuIds
     // -----------------------------------------------------------------------
@@ -200,8 +205,15 @@ struct MockDcgmCacheManager
     // -----------------------------------------------------------------------
     // Configurable: GetProfModuleServicedEntities
     // -----------------------------------------------------------------------
+    std::optional<std::vector<dcgmGroupEntityPair_t>> m_profModuleServicedEntities;
+
     void GetProfModuleServicedEntities(std::vector<dcgmGroupEntityPair_t> &entities)
     {
+        if (m_profModuleServicedEntities.has_value())
+        {
+            entities = *m_profModuleServicedEntities;
+            return;
+        }
         entities.clear();
     }
 
@@ -262,10 +274,12 @@ struct MockDcgmCacheManager
     // -----------------------------------------------------------------------
     dcgmReturn_t m_getFp64SummaryRet = DCGM_ST_OK;
     std::vector<double> m_fp64SummaryValues;
+    std::map<FieldEntityKey, dcgmReturn_t> m_getFp64SummaryRetByKey;
+    std::map<FieldEntityKey, std::vector<double>> m_fp64SummaryValuesByKey;
 
-    dcgmReturn_t GetFp64SummaryData(dcgm_field_entity_group_t /*entityGroupId*/,
-                                    dcgm_field_eid_t /*entityId*/,
-                                    unsigned short /*dcgmFieldId*/,
+    dcgmReturn_t GetFp64SummaryData(dcgm_field_entity_group_t entityGroupId,
+                                    dcgm_field_eid_t entityId,
+                                    unsigned short dcgmFieldId,
                                     int numSummaryTypes,
                                     DcgmcmSummaryType_t * /*summaryTypes*/,
                                     double *summaryValues,
@@ -274,11 +288,30 @@ struct MockDcgmCacheManager
                                     pfUseEntryForSummary /*enumCB*/,
                                     void * /*userData*/)
     {
-        for (int i = 0; i < numSummaryTypes && i < (int)m_fp64SummaryValues.size(); ++i)
+        auto const key = FieldEntityKey { entityGroupId, entityId, dcgmFieldId };
+        if (auto retIt = m_getFp64SummaryRetByKey.find(key); retIt != m_getFp64SummaryRetByKey.end())
         {
-            summaryValues[i] = m_fp64SummaryValues[i];
+            if (retIt->second != DCGM_ST_OK)
+            {
+                return retIt->second;
+            }
         }
-        return m_getFp64SummaryRet;
+        else if (m_getFp64SummaryRet != DCGM_ST_OK)
+        {
+            return m_getFp64SummaryRet;
+        }
+
+        std::vector<double> const *values = &m_fp64SummaryValues;
+        if (auto valueIt = m_fp64SummaryValuesByKey.find(key); valueIt != m_fp64SummaryValuesByKey.end())
+        {
+            values = &valueIt->second;
+        }
+
+        for (int i = 0; i < numSummaryTypes && i < static_cast<int>(values->size()); ++i)
+        {
+            summaryValues[i] = (*values)[i];
+        }
+        return DCGM_ST_OK;
     }
 
     // -----------------------------------------------------------------------
@@ -286,10 +319,12 @@ struct MockDcgmCacheManager
     // -----------------------------------------------------------------------
     dcgmReturn_t m_getInt64SummaryRet = DCGM_ST_OK;
     std::vector<long long> m_int64SummaryValues;
+    std::map<FieldEntityKey, dcgmReturn_t> m_getInt64SummaryRetByKey;
+    std::map<FieldEntityKey, std::vector<long long>> m_int64SummaryValuesByKey;
 
-    dcgmReturn_t GetInt64SummaryData(dcgm_field_entity_group_t /*entityGroupId*/,
-                                     dcgm_field_eid_t /*entityId*/,
-                                     unsigned short /*dcgmFieldId*/,
+    dcgmReturn_t GetInt64SummaryData(dcgm_field_entity_group_t entityGroupId,
+                                     dcgm_field_eid_t entityId,
+                                     unsigned short dcgmFieldId,
                                      int numSummaryTypes,
                                      DcgmcmSummaryType_t * /*summaryTypes*/,
                                      long long *summaryValues,
@@ -298,11 +333,30 @@ struct MockDcgmCacheManager
                                      pfUseEntryForSummary /*enumCB*/,
                                      void * /*userData*/)
     {
-        for (int i = 0; i < numSummaryTypes && i < (int)m_int64SummaryValues.size(); ++i)
+        auto const key = FieldEntityKey { entityGroupId, entityId, dcgmFieldId };
+        if (auto retIt = m_getInt64SummaryRetByKey.find(key); retIt != m_getInt64SummaryRetByKey.end())
         {
-            summaryValues[i] = m_int64SummaryValues[i];
+            if (retIt->second != DCGM_ST_OK)
+            {
+                return retIt->second;
+            }
         }
-        return m_getInt64SummaryRet;
+        else if (m_getInt64SummaryRet != DCGM_ST_OK)
+        {
+            return m_getInt64SummaryRet;
+        }
+
+        std::vector<long long> const *values = &m_int64SummaryValues;
+        if (auto valueIt = m_int64SummaryValuesByKey.find(key); valueIt != m_int64SummaryValuesByKey.end())
+        {
+            values = &valueIt->second;
+        }
+
+        for (int i = 0; i < numSummaryTypes && i < static_cast<int>(values->size()); ++i)
+        {
+            summaryValues[i] = (*values)[i];
+        }
+        return DCGM_ST_OK;
     }
 
     // -----------------------------------------------------------------------
@@ -418,60 +472,168 @@ struct MockDcgmCacheManager
     // -----------------------------------------------------------------------
     dcgmReturn_t m_getLatestProcessInfoRet             = DCGM_ST_OK;
     dcgmDevicePidAccountingStats_t m_latestProcessInfo = {};
+    std::map<ProcessInfoKey, dcgmReturn_t> m_getLatestProcessInfoRetByKey;
+    std::map<ProcessInfoKey, dcgmDevicePidAccountingStats_t> m_latestProcessInfoByKey;
 
-    dcgmReturn_t GetLatestProcessInfo(unsigned int /*gpuId*/,
-                                      unsigned int /*pid*/,
-                                      dcgmDevicePidAccountingStats_t *pidInfo)
+    dcgmReturn_t GetLatestProcessInfo(unsigned int gpuId, unsigned int pid, dcgmDevicePidAccountingStats_t *pidInfo)
     {
-        if (pidInfo && m_getLatestProcessInfoRet == DCGM_ST_OK)
+        auto const key   = ProcessInfoKey { gpuId, pid };
+        dcgmReturn_t ret = m_getLatestProcessInfoRet;
+        if (auto retIt = m_getLatestProcessInfoRetByKey.find(key); retIt != m_getLatestProcessInfoRetByKey.end())
         {
-            *pidInfo = m_latestProcessInfo;
+            ret = retIt->second;
         }
-        return m_getLatestProcessInfoRet;
+
+        if (pidInfo && ret == DCGM_ST_OK)
+        {
+            if (auto infoIt = m_latestProcessInfoByKey.find(key); infoIt != m_latestProcessInfoByKey.end())
+            {
+                *pidInfo = infoIt->second;
+            }
+            else
+            {
+                *pidInfo = m_latestProcessInfo;
+            }
+        }
+        return ret;
     }
-    dcgmReturn_t GetUniquePidLists(dcgm_field_entity_group_t /*entityGroupId*/,
-                                   dcgm_field_eid_t /*entityId*/,
-                                   unsigned short /*dcgmFieldId*/,
+    std::map<FieldEntityKey, dcgmReturn_t> m_getUniquePidListsRetByKey;
+    std::map<FieldEntityKey, std::vector<dcgmProcessUtilInfo_t>> m_uniquePidInfoByKey;
+
+    dcgmReturn_t GetUniquePidLists(dcgm_field_entity_group_t entityGroupId,
+                                   dcgm_field_eid_t entityId,
+                                   unsigned short dcgmFieldId,
                                    unsigned int /*excludePid*/,
-                                   dcgmProcessUtilInfo_t * /*pidInfo*/,
-                                   unsigned int * /*numPids*/,
+                                   dcgmProcessUtilInfo_t *pidInfo,
+                                   unsigned int *numPids,
                                    timelib64_t /*startTime*/,
                                    timelib64_t /*endTime*/)
     {
+        auto const key = FieldEntityKey { entityGroupId, entityId, dcgmFieldId };
+        if (auto retIt = m_getUniquePidListsRetByKey.find(key); retIt != m_getUniquePidListsRetByKey.end())
+        {
+            if (retIt->second != DCGM_ST_OK)
+            {
+                return retIt->second;
+            }
+        }
+
+        auto valueIt = m_uniquePidInfoByKey.find(key);
+        if (pidInfo != nullptr && numPids != nullptr && valueIt != m_uniquePidInfoByKey.end())
+        {
+            unsigned int const count = std::min(*numPids, static_cast<unsigned int>(valueIt->second.size()));
+            std::copy_n(valueIt->second.begin(), count, pidInfo);
+            *numPids = count;
+        }
+        else if (numPids != nullptr)
+        {
+            *numPids = 0;
+        }
         return DCGM_ST_OK;
     }
-    dcgmReturn_t GetUniquePidLists(dcgm_field_entity_group_t /*entityGroupId*/,
-                                   dcgm_field_eid_t /*entityId*/,
-                                   unsigned short /*dcgmFieldId*/,
+    std::map<FieldEntityKey, std::vector<unsigned int>> m_uniquePidsByKey;
+
+    dcgmReturn_t GetUniquePidLists(dcgm_field_entity_group_t entityGroupId,
+                                   dcgm_field_eid_t entityId,
+                                   unsigned short dcgmFieldId,
                                    unsigned int /*excludePid*/,
-                                   unsigned int * /*pids*/,
-                                   unsigned int * /*numPids*/,
+                                   unsigned int *pids,
+                                   unsigned int *numPids,
                                    timelib64_t /*startTime*/,
                                    timelib64_t /*endTime*/)
     {
+        auto const key = FieldEntityKey { entityGroupId, entityId, dcgmFieldId };
+        if (auto retIt = m_getUniquePidListsRetByKey.find(key); retIt != m_getUniquePidListsRetByKey.end())
+        {
+            if (retIt->second != DCGM_ST_OK)
+            {
+                return retIt->second;
+            }
+        }
+
+        auto valueIt = m_uniquePidsByKey.find(key);
+        if (pids != nullptr && numPids != nullptr && valueIt != m_uniquePidsByKey.end())
+        {
+            unsigned int const count = std::min(*numPids, static_cast<unsigned int>(valueIt->second.size()));
+            std::copy_n(valueIt->second.begin(), count, pids);
+            *numPids = count;
+        }
+        else if (numPids != nullptr)
+        {
+            *numPids = 0;
+        }
         return DCGM_ST_OK;
     }
-    dcgmReturn_t GetUniquePidUtilLists(dcgm_field_entity_group_t /*entityGroupId*/,
-                                       dcgm_field_eid_t /*entityId*/,
-                                       unsigned short /*dcgmFieldId*/,
+    std::map<FieldEntityKey, dcgmReturn_t> m_getUniquePidUtilListsRetByKey;
+    std::map<FieldEntityKey, std::vector<dcgmProcessUtilSample_t>> m_uniquePidUtilSamplesByKey;
+
+    dcgmReturn_t GetUniquePidUtilLists(dcgm_field_entity_group_t entityGroupId,
+                                       dcgm_field_eid_t entityId,
+                                       unsigned short dcgmFieldId,
                                        unsigned int /*includePid*/,
-                                       dcgmProcessUtilSample_t * /*processUtilSamples*/,
-                                       unsigned int * /*numUniqueSamples*/,
+                                       dcgmProcessUtilSample_t *processUtilSamples,
+                                       unsigned int *numUniqueSamples,
                                        timelib64_t /*startTime*/,
                                        timelib64_t /*endTime*/)
     {
+        auto const key = FieldEntityKey { entityGroupId, entityId, dcgmFieldId };
+        if (auto retIt = m_getUniquePidUtilListsRetByKey.find(key); retIt != m_getUniquePidUtilListsRetByKey.end())
+        {
+            if (retIt->second != DCGM_ST_OK)
+            {
+                return retIt->second;
+            }
+        }
+
+        auto valueIt = m_uniquePidUtilSamplesByKey.find(key);
+        if (processUtilSamples != nullptr && numUniqueSamples != nullptr
+            && valueIt != m_uniquePidUtilSamplesByKey.end())
+        {
+            unsigned int const count = std::min(*numUniqueSamples, static_cast<unsigned int>(valueIt->second.size()));
+            std::copy_n(valueIt->second.begin(), count, processUtilSamples);
+            *numUniqueSamples = count;
+        }
+        else if (numUniqueSamples != nullptr)
+        {
+            *numUniqueSamples = 0;
+        }
         return DCGM_ST_OK;
     }
-    dcgmReturn_t GetSamples(dcgm_field_entity_group_t /*entityGroupId*/,
-                            dcgm_field_eid_t /*entityId*/,
-                            unsigned short /*dcgmFieldId*/,
-                            dcgmcm_sample_p /*samples*/,
-                            int * /*Msamples*/,
+
+    std::map<FieldEntityKey, dcgmReturn_t> m_getSamplesRetByKey;
+    std::map<FieldEntityKey, std::vector<dcgmcm_sample_t>> m_samplesByKey;
+    int m_freeSamplesCallCount = 0;
+
+    dcgmReturn_t GetSamples(dcgm_field_entity_group_t entityGroupId,
+                            dcgm_field_eid_t entityId,
+                            unsigned short dcgmFieldId,
+                            dcgmcm_sample_p samples,
+                            int *Msamples,
                             timelib64_t /*startTime*/,
                             timelib64_t /*endTime*/,
                             dcgmOrder_t /*order*/,
                             DcgmFvBuffer * /*fvBuffer*/)
     {
+        auto const key = FieldEntityKey { entityGroupId, entityId, dcgmFieldId };
+        if (auto retIt = m_getSamplesRetByKey.find(key); retIt != m_getSamplesRetByKey.end())
+        {
+            if (retIt->second != DCGM_ST_OK)
+            {
+                return retIt->second;
+            }
+        }
+
+        auto valueIt = m_samplesByKey.find(key);
+        if (samples != nullptr && Msamples != nullptr && valueIt != m_samplesByKey.end())
+        {
+            int const count = std::min(*Msamples, static_cast<int>(valueIt->second.size()));
+            std::copy_n(valueIt->second.begin(), count, samples);
+            *Msamples = count;
+        }
+        else if (Msamples != nullptr)
+        {
+            *Msamples = 0;
+        }
         return DCGM_ST_OK;
     }
     dcgmReturn_t GetMultipleLatestSamples(std::vector<dcgmGroupEntityPair_t> & /*entities*/,
@@ -498,6 +660,7 @@ struct MockDcgmCacheManager
     }
     dcgmReturn_t FreeSamples(dcgmcm_sample_p /*samples*/, int /*Nsamples*/, unsigned short /*dcgmFieldId*/)
     {
+        ++m_freeSamplesCallCount;
         return DCGM_ST_OK;
     }
 
@@ -520,6 +683,19 @@ struct MockDcgmCacheManager
     dcgmReturn_t PopulateMigHierarchy(dcgmMigHierarchy_v2 & /*migHierarchy*/)
     {
         return DCGM_ST_OK;
+    }
+    /** Reports that the default mock does not provide MIG profile names.
+     *
+     * @param[in] gpuId Ignored GPU identifier.
+     * @param[in] fullGpuSliceCount Ignored expected slice count.
+     * @param[in,out] profiles Output left unchanged.
+     * @return DCGM_ST_NOT_SUPPORTED.
+     */
+    dcgmReturn_t GetFullGpuMigProfileNames([[maybe_unused]] unsigned int gpuId,
+                                           [[maybe_unused]] unsigned int fullGpuSliceCount,
+                                           [[maybe_unused]] dcgmMigProfileNameList_v1 &profiles)
+    {
+        return DCGM_ST_NOT_SUPPORTED;
     }
     dcgmReturn_t CreateMigEntity(const dcgmCreateMigEntity_v1 & /*cme*/)
     {
@@ -626,9 +802,10 @@ struct MockDcgmCacheManager
         return false;
     }
     dcgmReturn_t AppendEntityString(dcgmcm_update_thread_t & /*threadCtx*/,
-                                    const char * /*value*/,
+                                    char const * /*value*/,
                                     timelib64_t /*timestamp*/,
-                                    timelib64_t /*oldestKeepTimestamp*/)
+                                    timelib64_t /*oldestKeepTimestamp*/,
+                                    bool)
     {
         return DCGM_ST_OK;
     }
@@ -636,7 +813,8 @@ struct MockDcgmCacheManager
                                     double /*value1*/,
                                     double /*value2*/,
                                     timelib64_t /*timestamp*/,
-                                    timelib64_t /*oldestKeepTimestamp*/)
+                                    timelib64_t /*oldestKeepTimestamp*/,
+                                    bool)
     {
         return DCGM_ST_OK;
     }
@@ -644,7 +822,8 @@ struct MockDcgmCacheManager
                                    long long /*value1*/,
                                    long long /*value2*/,
                                    timelib64_t /*timestamp*/,
-                                   timelib64_t /*oldestKeepTimestamp*/)
+                                   timelib64_t /*oldestKeepTimestamp*/,
+                                   bool)
     {
         return DCGM_ST_OK;
     }
@@ -652,7 +831,8 @@ struct MockDcgmCacheManager
                                   void * /*value*/,
                                   int /*valueSize*/,
                                   timelib64_t /*timestamp*/,
-                                  timelib64_t /*oldestKeepTimestamp*/)
+                                  timelib64_t /*oldestKeepTimestamp*/,
+                                  bool)
     {
         return DCGM_ST_OK;
     }
@@ -694,10 +874,6 @@ struct MockDcgmCacheManager
         return DCGM_ST_OK;
     }
     dcgmReturn_t RestoreNvmlInjectedGpu(const char * /*uuid*/)
-    {
-        return DCGM_ST_OK;
-    }
-    dcgmReturn_t CreateNvmlInjectionDevice(unsigned int /*index*/)
     {
         return DCGM_ST_OK;
     }

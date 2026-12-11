@@ -22,6 +22,8 @@
 
 #include <DcgmGroup.h>
 #include <DcgmUtilities.h>
+#include <Defer.hpp>
+#include <NvvsCommon.h>
 #include <PluginCommon.h>
 #include <PluginStrings.h>
 #include <bw_checker/BwCheckerMain.h>
@@ -31,17 +33,22 @@
 #include <timelib.h>
 
 #include <algorithm>
+#include <array>
 #include <barrier>
 #include <cstdio>
 #include <errno.h>
 #include <latch>
+#include <optional>
 #include <sstream>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
+
+namespace Thresholds = DcgmNs::ErrorThresholds;
 
 #ifdef __x86_64__
 __asm__(".symver memcpy,memcpy@GLIBC_2.2.5");
@@ -55,7 +62,81 @@ namespace
 constexpr char const *LIBNUMA_INSTALL_ERROR_MSG
     = "The libnuma library cannot be found. Install the libnuma1 package to resolve this issue.";
 
+template <typename Copy>
+std::optional<float> MeasureTransferLoop(BusGrind &bg,
+                                         CudaOpsAnyRef cudaOps,
+                                         cudaEvent_t start,
+                                         cudaEvent_t stop,
+                                         int repeat,
+                                         Copy copy,
+                                         cudaStream_t stream = nullptr)
+{
+    float elapsed  = 0;
+    auto checkCuda = [&](cudaError_t status, char const *operation) {
+        if (status == cudaSuccess)
+        {
+            return true;
+        }
+        DcgmError error { DcgmError::GpuIdTag::Unknown };
+        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, error, operation);
+        bg.AddError(bg.GetPcieTestName(), error);
+        bg.SetResult(bg.GetPcieTestName(), NVVS_RESULT_FAIL);
+        return false;
+    };
+
+    for (int completed = 0; completed < repeat;)
+    {
+        if (main_should_stop || bg.CheckGpuTemperatures())
+        {
+            return std::nullopt;
+        }
+        if (!checkCuda(cudaOps.cudaEventRecord(start, stream), "cudaEventRecord"))
+        {
+            return std::nullopt;
+        }
+        int const batchSize = std::min(128, repeat - completed);
+        for (int i = 0; i < batchSize; ++i)
+        {
+            if (main_should_stop)
+            {
+                return std::nullopt;
+            }
+            copy();
+        }
+        if (!checkCuda(cudaOps.cudaEventRecord(stop, stream), "cudaEventRecord")
+            || !checkCuda(cudaOps.cudaDeviceSynchronize(), "cudaDeviceSynchronize"))
+        {
+            return std::nullopt;
+        }
+        float batchTime = 0;
+        if (!checkCuda(cudaOps.cudaEventElapsedTime(&batchTime, start, stop), "cudaEventElapsedTime"))
+        {
+            return std::nullopt;
+        }
+        elapsed += batchTime;
+        completed += batchSize;
+    }
+    return elapsed;
+}
+
 } // anonymous namespace
+
+double ErrorThresholdForField(NvvsCommon const &nvvsCommon, unsigned short fieldId)
+{
+    switch (fieldId)
+    {
+        case DCGM_FI_DEV_SXID_FATAL_ERROR:
+            return ErrorThresholdValue(nvvsCommon, Thresholds::c_nvSwitchFatalError);
+        case DCGM_FI_DEV_SXID_NON_FATAL_ERROR:
+            return ErrorThresholdValue(nvvsCommon, Thresholds::c_nvSwitchNonFatalError);
+        case DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL:
+            return ErrorThresholdValue(nvvsCommon, Thresholds::c_nvLinkRecoveryError);
+        case DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL:
+            return ErrorThresholdValue(nvvsCommon, Thresholds::c_nvLinkRxSymbolError);
+        default:
+            return 0.0;
+    }
+}
 
 /*****************************************************************************/
 
@@ -70,7 +151,7 @@ constexpr char const *LIBNUMA_INSTALL_ERROR_MSG
 #define BG_cudaCheckError(callName, args, mask, gpuIndex, isGpuSpecific)                                           \
     do                                                                                                             \
     {                                                                                                              \
-        cudaError_t e = cudaOps->callName args;                                                                    \
+        cudaError_t e = cudaOps.callName args;                                                                     \
         if (e != cudaSuccess)                                                                                      \
         {                                                                                                          \
             if (isGpuSpecific)                                                                                     \
@@ -90,7 +171,7 @@ constexpr char const *LIBNUMA_INSTALL_ERROR_MSG
 #define BG_cudaCheckErrorRef(callName, args, mask, gpuIndex, isGpuSpecific)                                       \
     do                                                                                                            \
     {                                                                                                             \
-        cudaError_t e = cudaOps->callName args;                                                                   \
+        cudaError_t e = cudaOps.callName args;                                                                    \
         if (e != cudaSuccess)                                                                                     \
         {                                                                                                         \
             if (isGpuSpecific)                                                                                    \
@@ -119,7 +200,7 @@ constexpr char const *LIBNUMA_INSTALL_ERROR_MSG
 #define cudaCheckErrorOmp(callName, args, mask, gpuIndex)                                                \
     do                                                                                                   \
     {                                                                                                    \
-        cudaError_t e = cudaOps->callName args;                                                          \
+        cudaError_t e = cudaOps.callName args;                                                           \
         if (e != cudaSuccess)                                                                            \
         {                                                                                                \
             unsigned int gpuId = bg->gpu[gpuIndex]->gpuId;                                               \
@@ -130,20 +211,20 @@ constexpr char const *LIBNUMA_INSTALL_ERROR_MSG
 
 /*****************************************************************************/
 // enables P2P for all GPUs
-int enableP2P(BusGrind *bg, CudaOpsAnyPtr cudaOps)
+int enableP2P(BusGrind *bg, CudaOpsAnyRef cudaOps)
 {
     int cudaIndexI, cudaIndexJ;
 
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
         cudaIndexI = bg->gpu[i]->cudaDeviceIdx;
-        cudaOps->cudaSetDevice(cudaIndexI);
+        cudaOps.cudaSetDevice(cudaIndexI);
 
         for (size_t j = 0; j < bg->gpu.size(); j++)
         {
             int access = 0;
             cudaIndexJ = bg->gpu[j]->cudaDeviceIdx;
-            cudaOps->cudaDeviceCanAccessPeer(&access, cudaIndexI, cudaIndexJ);
+            cudaOps.cudaDeviceCanAccessPeer(&access, cudaIndexI, cudaIndexJ);
 
             if (access)
             {
@@ -156,7 +237,7 @@ int enableP2P(BusGrind *bg, CudaOpsAnyPtr cudaOps)
 
 /*****************************************************************************/
 // disables P2P for all GPUs
-void disableP2P(BusGrind *bg, CudaOpsAnyPtr cudaOps)
+void disableP2P(BusGrind *bg, CudaOpsAnyRef cudaOps)
 {
     int cudaIndexI, cudaIndexJ;
     cudaError_t cudaReturn;
@@ -164,15 +245,15 @@ void disableP2P(BusGrind *bg, CudaOpsAnyPtr cudaOps)
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
         cudaIndexI = bg->gpu[i]->cudaDeviceIdx;
-        cudaOps->cudaSetDevice(cudaIndexI);
+        cudaOps.cudaSetDevice(cudaIndexI);
 
         for (size_t j = 0; j < bg->gpu.size(); j++)
         {
             cudaIndexJ = bg->gpu[j]->cudaDeviceIdx;
 
-            cudaOps->cudaDeviceDisablePeerAccess(cudaIndexJ);
+            cudaOps.cudaDeviceDisablePeerAccess(cudaIndexJ);
             // Check for errors and clear any error that may have occurred if P2P is not supported
-            cudaReturn = cudaOps->cudaGetLastError();
+            cudaReturn = cudaOps.cudaGetLastError();
 
             // Note: If the error returned is cudaErrorPeerAccessNotEnabled,
             // then do not print a message in the console. We are trying to disable peer addressing
@@ -185,12 +266,12 @@ void disableP2P(BusGrind *bg, CudaOpsAnyPtr cudaOps)
                 log_info("cudaDeviceDisablePeerAccess for device ({}) returned error ({}): {}",
                          bg->gpu[j]->gpuId,
                          (int)cudaReturn,
-                         cudaOps->cudaGetErrorString(cudaReturn));
+                         cudaOps.cudaGetErrorString(cudaReturn));
             }
             else if (cudaSuccess != cudaReturn)
             {
                 std::stringstream ss;
-                ss << "cudaDeviceDisablePeerAccess returned error " << cudaOps->cudaGetErrorString(cudaReturn)
+                ss << "cudaDeviceDisablePeerAccess returned error " << cudaOps.cudaGetErrorString(cudaReturn)
                    << " for device " << bg->gpu[j]->gpuId << std::endl;
                 bg->AddInfoVerboseForGpu(bg->GetPcieTestName(), bg->gpu[j]->gpuId, ss.str());
             }
@@ -361,9 +442,9 @@ int bg_check_pci_link(BusGrind &bg, std::string subTest)
 using memAffinity_t = std::array<unsigned long long, 4>;
 struct AffinityHasher_t
 {
-    std::size_t operator()(const memAffinity_t &a) const
+    std::size_t operator()(memAffinity_t const &affinity) const
     {
-        return DcgmNs::Utils::Hash::CompoundHash(a[0], a[1], a[2], a[3]);
+        return DcgmNs::Utils::Hash::CompoundHash(affinity[0], affinity[1], affinity[2], affinity[3]);
     }
 };
 using MemoryToGpuMap_t = std::unordered_map<memAffinity_t, std::vector<unsigned int>, AffinityHasher_t>;
@@ -407,8 +488,9 @@ MemoryToGpuMap_t GetGpuMemoryAffinities(BusGrind &bg)
     return memoryNodeToGpuList;
 }
 
-int performHostToDeviceWork(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pinned, const std::string &groupName)
+int performHostToDeviceWork(BusGrind &bg, CudaOpsAnyRef cudaOps, bool pinned, const std::string &groupName)
 {
+    int failedTests = 0;
     std::vector<int *> d_buffers(bg.gpu.size());
     int *h_buffer = 0;
     std::vector<cudaEvent_t> start(bg.gpu.size());
@@ -433,7 +515,7 @@ int performHostToDeviceWork(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pinned, co
 
     for (size_t d = 0; d < bg.gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg.gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg.gpu[d]->cudaDeviceIdx);
         cudaCheckErrorRef(cudaMalloc,
                           (reinterpret_cast<void **>(&d_buffers[d]), numElems * sizeof(int)),
                           PCIE_ERR_CUDA_ALLOC_FAIL,
@@ -458,22 +540,28 @@ int performHostToDeviceWork(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pinned, co
 
     for (size_t i = 0; i < bg.gpu.size(); i++)
     {
-        cudaOps->cudaSetDevice(bg.gpu[i]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg.gpu[i]->cudaDeviceIdx);
 
         // D2H bandwidth test
         // coverity[leaked_storage] this macro can exit the function without freeing h_buffer
         cudaCheckErrorRef(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-        cudaOps->cudaEventRecord(start[i]);
-
-        for (int r = 0; r < repeat; r++)
+        if (auto const measured = MeasureTransferLoop(
+                bg,
+                cudaOps,
+                start[i],
+                stop[i],
+                repeat,
+                [&] {
+                    cudaOps.cudaMemcpyAsync(h_buffer, d_buffers[i], sizeof(int) * numElems, cudaMemcpyDeviceToHost);
+                });
+            measured)
         {
-            cudaOps->cudaMemcpyAsync(h_buffer, d_buffers[i], sizeof(int) * numElems, cudaMemcpyDeviceToHost);
+            time_ms = *measured;
         }
-
-        cudaOps->cudaEventRecord(stop[i]);
-        cudaCheckErrorRef(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
-        cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+        else
+        {
+            goto CLEANUP;
+        }
         time_s = time_ms / 1e3;
 
         gb                                     = numElems * sizeof(int) * repeat / (double)1e9;
@@ -481,16 +569,23 @@ int performHostToDeviceWork(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pinned, co
 
         // H2D bandwidth test
         cudaCheckErrorRef(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-        cudaOps->cudaEventRecord(start[i]);
-
-        for (int r = 0; r < repeat; r++)
+        if (auto const measured = MeasureTransferLoop(
+                bg,
+                cudaOps,
+                start[i],
+                stop[i],
+                repeat,
+                [&] {
+                    cudaOps.cudaMemcpyAsync(d_buffers[i], h_buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice);
+                });
+            measured)
         {
-            cudaOps->cudaMemcpyAsync(d_buffers[i], h_buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice);
+            time_ms = *measured;
         }
-        cudaOps->cudaEventRecord(stop[i]);
-        cudaCheckErrorRef(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
-        cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+        else
+        {
+            goto CLEANUP;
+        }
         time_s = time_ms / 1e3;
 
         gb                                     = numElems * sizeof(int) * repeat / (double)1e9;
@@ -498,31 +593,39 @@ int performHostToDeviceWork(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pinned, co
 
         // Bidirectional
         cudaCheckErrorRef(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-        cudaOps->cudaEventRecord(start[i]);
-
-        for (int r = 0; r < repeat; r++)
+        if (auto const measured = MeasureTransferLoop(
+                bg,
+                cudaOps,
+                start[i],
+                stop[i],
+                repeat,
+                [&] {
+                    cudaOps.cudaMemcpyAsync(
+                        d_buffers[i], h_buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice, stream1[i]);
+                    cudaOps.cudaMemcpyAsync(
+                        h_buffer, d_buffers[i], sizeof(int) * numElems, cudaMemcpyDeviceToHost, stream2[i]);
+                });
+            measured)
         {
-            cudaOps->cudaMemcpyAsync(
-                d_buffers[i], h_buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice, stream1[i]);
-            cudaOps->cudaMemcpyAsync(
-                h_buffer, d_buffers[i], sizeof(int) * numElems, cudaMemcpyDeviceToHost, stream2[i]);
+            time_ms = *measured;
         }
-
-        cudaOps->cudaEventRecord(stop[i]);
-        cudaCheckErrorRef(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
-        cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+        else
+        {
+            goto CLEANUP;
+        }
         time_s = time_ms / 1e3;
 
         gb                                     = 2 * numElems * sizeof(int) * repeat / (double)1e9;
         bandwidthMatrix[2 * bg.gpu.size() + i] = gb / time_s;
     }
 
-    int failedTests = pcie_check_bandwidth(bg, groupName, bandwidthMatrix, pinned);
+    failedTests = pcie_check_bandwidth(bg, groupName, bandwidthMatrix, pinned);
 
+CLEANUP:
     for (size_t d = 0; d < bg.gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg.gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg.gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaDeviceSynchronize();
         cudaCheckErrorRef(cudaFree, (d_buffers[d]), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckErrorRef(cudaEventDestroy, (start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckErrorRef(cudaEventDestroy, (stop[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -532,7 +635,7 @@ int performHostToDeviceWork(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pinned, co
 
     if (pinned)
     {
-        cudaOps->cudaFreeHost(h_buffer);
+        cudaOps.cudaFreeHost(h_buffer);
     }
     else
     {
@@ -620,8 +723,8 @@ void ReadChildOutput(dcgmChildInfo_t &ci, DcgmNs::Utils::FileHandle outputFd, Dc
 
 dcgmReturn_t HarvestChildren(BusGrind &bg, std::vector<dcgmChildInfo_t> &childrenInfo)
 {
-    dcgmReturn_t ret = DCGM_ST_OK;
-    bool errorCondition;
+    dcgmReturn_t ret    = DCGM_ST_OK;
+    bool errorCondition = false;
 
     for (auto &childInfo : childrenInfo)
     {
@@ -1072,7 +1175,7 @@ private:
 
 
 int ForkAndLaunchBandwidthTests(BusGrind &bg,
-                                CudaOpsAnyPtr cudaOps,
+                                CudaOpsAnyRef cudaOps,
                                 bool pinned,
                                 MemoryToGpuMap_t &memoryNodeToGpuList,
                                 const std::string &groupName)
@@ -1086,7 +1189,7 @@ int ForkAndLaunchBandwidthTests(BusGrind &bg,
     // Reset cuda context before forking out child processes
     for (size_t i = 0; i < bg.gpu.size(); i++)
     {
-        int cudaStatus = cudaOps->cudaSetDevice(bg.gpu[i]->cudaDeviceIdx);
+        int cudaStatus = cudaOps.cudaSetDevice(bg.gpu[i]->cudaDeviceIdx);
         if (cudaStatus != cudaSuccess)
         {
             log_error("CUDA call cudaSetDevice failed on device {}", bg.gpu[i]->cudaDeviceIdx);
@@ -1094,7 +1197,7 @@ int ForkAndLaunchBandwidthTests(BusGrind &bg,
             return -1;
         }
 
-        cudaStatus = cudaOps->cudaDeviceReset();
+        cudaStatus = cudaOps.cudaDeviceReset();
         if (cudaStatus != cudaSuccess)
         {
             log_error("CUDA call cudaDeviceReset failed on device {}", bg.gpu[i]->cudaDeviceIdx);
@@ -1105,11 +1208,10 @@ int ForkAndLaunchBandwidthTests(BusGrind &bg,
 
     for (auto &memoryNodeMapEntry : memoryNodeToGpuList)
     {
-        std::vector<std::string> argv;
-
         log_debug(
             "Handling {} GPUs for memory nodes {}", memoryNodeMapEntry.second.size(), memoryNodeMapEntry.first[0]);
 
+        std::vector<std::string> argv;
         if (BwChildPopulateArgv(bg, memoryNodeMapEntry.second, argv, groupName, pinned) != DCGM_ST_OK)
         {
             DcgmError d { DcgmError::GpuIdTag::Unknown };
@@ -1176,7 +1278,7 @@ int ForkAndLaunchBandwidthTests(BusGrind &bg,
 // inputs:
 //        int numGPUs:  The number of GPUs to test
 //        bool pinned:   Indicates if the host memory should be pinned or not
-int outputHostDeviceBandwidthMatrix(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pinned)
+int outputHostDeviceBandwidthMatrix(BusGrind &bg, CudaOpsAnyRef cudaOps, bool pinned)
 {
     auto memoryNodeToGpuList = GetGpuMemoryAffinities(bg);
 
@@ -1210,6 +1312,11 @@ int outputHostDeviceBandwidthMatrix(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pi
         }
     }
 
+    if (main_should_stop)
+    {
+        return 0;
+    }
+
     /* Check our PCI link status after we've done some work on the link above */
     if (bg_check_pci_link(bg, std::move(groupName)))
     {
@@ -1233,7 +1340,7 @@ int outputHostDeviceBandwidthMatrix(BusGrind &bg, CudaOpsAnyPtr cudaOps, bool pi
 // inputs:
 //        int numGPUs:  The number of GPUs to test
 //        bool pinned:   Indicates if the host memory should be pinned or not
-int outputConcurrentHostDeviceBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool pinned)
+int outputConcurrentHostDeviceBandwidthMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool pinned)
 {
     std::vector<double> bandwidthMatrix(3 * bg->gpu.size());
     std::barrier myBarrier(bg->gpu.size());
@@ -1261,6 +1368,7 @@ int outputConcurrentHostDeviceBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
     /* Lambda run for each gpuGlobals->gpu[d] */
     auto worker = [&tids, &tidsPosted, &myBarrier, bg, cudaOps, pinned, numElems, repeat, &bandwidthMatrix](
                       int d) mutable {
+        std::array<float, 4> measuredTimes {};
         int *buffer { nullptr };
         int *d_buffer { nullptr };
         cudaEvent_t start;
@@ -1272,10 +1380,10 @@ int outputConcurrentHostDeviceBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
         tidsPosted.count_down();
         log_debug("PCIe BW worker started for GPU {}", bg->gpu[d]->gpuId);
 
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
 
         if (pinned)
-            cudaOps->cudaMallocHost(reinterpret_cast<void **>(&buffer), numElems * sizeof(int));
+            cudaOps.cudaMallocHost(reinterpret_cast<void **>(&buffer), numElems * sizeof(int));
         else
             buffer = (int *)malloc(numElems * sizeof(int));
         cudaCheckErrorOmp(
@@ -1286,77 +1394,71 @@ int outputConcurrentHostDeviceBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
         cudaCheckErrorOmp(cudaStreamCreate, (&stream2), PCIE_ERR_CUDA_STREAM_FAIL, d);
 
         log_debug("PCIe BW worker synchronizing device after setup");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe BW worker waiting at initialization barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe BW worker ready");
 
-        cudaOps->cudaEventRecord(start);
         // initiate H2D copies
-        for (int r = 0; r < repeat; r++)
-        {
-            cudaOps->cudaMemcpyAsync(d_buffer, buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice, stream1);
-        }
-        cudaOps->cudaEventRecord(stop);
+        measuredTimes[0]
+            = MeasureTransferLoop(*bg, cudaOps, start, stop, repeat, [&] {
+                  cudaOps.cudaMemcpyAsync(d_buffer, buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice, stream1);
+              }).value_or(0.0F);
         cudaCheckErrorOmp(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, d);
 
         float time_ms;
-        cudaOps->cudaEventElapsedTime(&time_ms, start, stop);
+        time_ms       = measuredTimes[0];
         double time_s = time_ms / 1e3;
         double gb     = numElems * sizeof(int) * repeat / (double)1e9;
 
         bandwidthMatrix[0 * bg->gpu.size() + d] = gb / time_s;
 
         log_debug("PCIe BW worker synchronizing device after host-to-device transfers");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe BW worker waiting at host-to-device barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe BW worker host-to-device barrier completed");
 
-        cudaOps->cudaEventRecord(start);
-        for (int r = 0; r < repeat; r++)
-        {
-            cudaOps->cudaMemcpyAsync(buffer, d_buffer, sizeof(int) * numElems, cudaMemcpyDeviceToHost, stream1);
-        }
-        cudaOps->cudaEventRecord(stop);
+        measuredTimes[1]
+            = MeasureTransferLoop(*bg, cudaOps, start, stop, repeat, [&] {
+                  cudaOps.cudaMemcpyAsync(buffer, d_buffer, sizeof(int) * numElems, cudaMemcpyDeviceToHost, stream1);
+              }).value_or(0.0F);
         cudaCheckErrorOmp(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, d);
 
-        cudaOps->cudaEventElapsedTime(&time_ms, start, stop);
-        time_s = time_ms / 1e3;
-        gb     = numElems * sizeof(int) * repeat / (double)1e9;
+        time_ms = measuredTimes[1];
+        time_s  = time_ms / 1e3;
+        gb      = numElems * sizeof(int) * repeat / (double)1e9;
 
         bandwidthMatrix[1 * bg->gpu.size() + d] = gb / time_s;
 
         log_debug("PCIe BW worker synchronizing device after device-to-host transfers");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe BW worker waiting at device-to-host barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe BW worker device-to-host barrier completed");
 
-        cudaOps->cudaEventRecord(start);
         // Bidirectional
-        for (int r = 0; r < repeat; r++)
-        {
-            cudaOps->cudaMemcpyAsync(d_buffer, buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice, stream1);
-            cudaOps->cudaMemcpyAsync(buffer, d_buffer, sizeof(int) * numElems, cudaMemcpyDeviceToHost, stream2);
-        }
+        measuredTimes[2]
+            = MeasureTransferLoop(*bg, cudaOps, start, stop, repeat, [&] {
+                  cudaOps.cudaMemcpyAsync(d_buffer, buffer, sizeof(int) * numElems, cudaMemcpyHostToDevice, stream1);
+                  cudaOps.cudaMemcpyAsync(buffer, d_buffer, sizeof(int) * numElems, cudaMemcpyDeviceToHost, stream2);
+              }).value_or(0.0F);
 
-        cudaOps->cudaEventRecord(stop);
         log_debug("PCIe BW worker synchronizing device after bidirectional transfers");
         cudaCheckErrorOmp(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, d);
         log_debug("PCIe BW worker waiting at bidirectional barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe BW worker bidirectional barrier completed");
 
-        cudaOps->cudaEventElapsedTime(&time_ms, start, stop);
-        time_s = time_ms / 1e3;
-        gb     = 2.0 * numElems * sizeof(int) * repeat / (double)1e9;
+        time_ms = measuredTimes[2];
+        time_s  = time_ms / 1e3;
+        gb      = 2.0 * numElems * sizeof(int) * repeat / (double)1e9;
 
         bandwidthMatrix[2 * bg->gpu.size() + d] = gb / time_s;
 
         if (pinned)
         {
-            cudaOps->cudaFreeHost(buffer);
+            cudaOps.cudaFreeHost(buffer);
         }
         else
         {
@@ -1418,6 +1520,11 @@ int outputConcurrentHostDeviceBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
             log_debug(
                 "Failed to unregister worker tids {} for hang detection: {}", unregFailure.first, unregFailure.second);
         }
+    }
+
+    if (main_should_stop)
+    {
+        return 0;
     }
 
     int failedTests = pcie_check_concurrent_bandwidth(*bg, groupName, bandwidthMatrix);
@@ -1483,9 +1590,11 @@ int pcie_check_concurrent_bandwidth(BusGrind &bg,
 // inputs:
 //        int numGPUs:  The number of GPUs to test
 //        bool pinned:   Indicates if the host memory should be pinned or not
-int outputHostDeviceLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool pinned)
+int outputHostDeviceLatencyMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool pinned)
 {
-    int *h_buffer = 0;
+    int Nfailures             = 0;
+    bool measurementsComplete = false;
+    int *h_buffer             = 0;
     std::vector<int *> d_buffers(bg->gpu.size());
     std::vector<cudaEvent_t> start(bg->gpu.size());
     std::vector<cudaEvent_t> stop(bg->gpu.size());
@@ -1518,7 +1627,7 @@ int outputHostDeviceLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool pinn
 
     for (size_t d = 0; d < bg->gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(cudaMalloc, (reinterpret_cast<void **>(&d_buffers[d]), 1), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckError(cudaEventCreate, (&start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckError(cudaEventCreate, (&stop[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -1539,73 +1648,97 @@ int outputHostDeviceLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool pinn
 
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
 
         // D2H tests
         // coverity[leaked_storage] this macro can exit the function without freeing h_buffer
         cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-        cudaOps->cudaEventRecord(start[i]);
-
-        for (int r = 0; r < repeat; r++)
+        if (auto const measured
+            = MeasureTransferLoop(*bg,
+                                  cudaOps,
+                                  start[i],
+                                  stop[i],
+                                  repeat,
+                                  [&] { cudaOps.cudaMemcpyAsync(h_buffer, d_buffers[i], 1, cudaMemcpyDeviceToHost); });
+            measured)
         {
-            cudaOps->cudaMemcpyAsync(h_buffer, d_buffers[i], 1, cudaMemcpyDeviceToHost);
+            time_ms = *measured;
         }
-
-        cudaOps->cudaEventRecord(stop[i]);
-        cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
-        cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+        else
+        {
+            goto CLEANUP;
+        }
 
         latencyMatrix[0 * bg->gpu.size() + i] = time_ms * 1e3 / repeat;
 
         // H2D tests
         cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-        cudaOps->cudaEventRecord(start[i]);
-
-        for (int r = 0; r < repeat; r++)
+        if (auto const measured
+            = MeasureTransferLoop(*bg,
+                                  cudaOps,
+                                  start[i],
+                                  stop[i],
+                                  repeat,
+                                  [&] { cudaOps.cudaMemcpyAsync(d_buffers[i], h_buffer, 1, cudaMemcpyHostToDevice); });
+            measured)
         {
-            cudaOps->cudaMemcpyAsync(d_buffers[i], h_buffer, 1, cudaMemcpyHostToDevice);
+            time_ms = *measured;
         }
-
-        cudaOps->cudaEventRecord(stop[i]);
-        cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
-        cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+        else
+        {
+            goto CLEANUP;
+        }
 
         latencyMatrix[1 * bg->gpu.size() + i] = time_ms * 1e3 / repeat;
 
         // Bidirectional tests
         cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-        cudaOps->cudaEventRecord(start[i]);
-
-        for (int r = 0; r < repeat; r++)
+        if (auto const measured = MeasureTransferLoop(
+                *bg,
+                cudaOps,
+                start[i],
+                stop[i],
+                repeat,
+                [&] {
+                    cudaOps.cudaMemcpyAsync(d_buffers[i], h_buffer, 1, cudaMemcpyHostToDevice, stream1[i]);
+                    cudaOps.cudaMemcpyAsync(h_buffer, d_buffers[i], 1, cudaMemcpyDeviceToHost, stream2[i]);
+                });
+            measured)
         {
-            cudaOps->cudaMemcpyAsync(d_buffers[i], h_buffer, 1, cudaMemcpyHostToDevice, stream1[i]);
-            cudaOps->cudaMemcpyAsync(h_buffer, d_buffers[i], 1, cudaMemcpyDeviceToHost, stream2[i]);
+            time_ms = *measured;
         }
-
-        cudaOps->cudaEventRecord(stop[i]);
-        cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
-        cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+        else
+        {
+            goto CLEANUP;
+        }
 
         latencyMatrix[2 * bg->gpu.size() + i] = time_ms * 1e3 / repeat;
     }
+    measurementsComplete = true;
 
+CLEANUP:
+    for (auto const *gpu : bg->gpu)
+    {
+        cudaOps.cudaSetDevice(gpu->cudaDeviceIdx);
+        cudaOps.cudaDeviceSynchronize();
+    }
     if (pinned)
     {
-        cudaOps->cudaFreeHost(h_buffer);
+        cudaOps.cudaFreeHost(h_buffer);
     }
     else
     {
         free(h_buffer);
     }
 
-    int Nfailures = pcie_check_latency(*bg, groupName, latencyMatrix, pinned);
+    if (measurementsComplete && !main_should_stop)
+    {
+        Nfailures = pcie_check_latency(*bg, groupName, latencyMatrix, pinned);
+    }
 
     for (size_t d = 0; d < bg->gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(cudaFree, (d_buffers[d]), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckError(cudaEventDestroy, (start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckError(cudaEventDestroy, (stop[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -1678,7 +1811,7 @@ int pcie_check_latency(BusGrind &bg,
 // inputs:
 //        int numGPUs:  The number of GPUs to test
 //        bool p2p:   Indicates if GPUDirect P2P should be enabled or not
-int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
+int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool p2p)
 {
     std::vector<int *> buffers(bg->gpu.size());
     std::vector<cudaEvent_t> start(bg->gpu.size());
@@ -1712,7 +1845,7 @@ int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 
     for (size_t d = 0; d < bg->gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(
             cudaMalloc, (reinterpret_cast<void **>(&buffers[d]), numElems * sizeof(int)), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckError(cudaEventCreate, (&start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -1722,6 +1855,7 @@ int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
     }
 
     std::vector<double> bandwidthMatrix(bg->gpu.size() * bg->gpu.size());
+    std::stringstream ss;
 
     if (p2p)
     {
@@ -1731,37 +1865,40 @@ int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
     // for each device
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
 
         // for each device
         for (size_t j = 0; j < bg->gpu.size(); j++)
         {
             // measure bandwidth between device i and device j
             cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-            cudaOps->cudaEventRecord(start[i]);
-
-            for (int r = 0; r < repeat; r++)
-            {
-                cudaOps->cudaMemcpyPeerAsync(buffers[i],
-                                             bg->gpu[i]->cudaDeviceIdx,
-                                             buffers[j],
-                                             bg->gpu[j]->cudaDeviceIdx,
-                                             sizeof(int) * numElems);
-            }
-
-            cudaOps->cudaEventRecord(stop[i]);
-            cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
             float time_ms;
-            cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+            if (auto const measured = MeasureTransferLoop(*bg,
+                                                          cudaOps,
+                                                          start[i],
+                                                          stop[i],
+                                                          repeat,
+                                                          [&] {
+                                                              cudaOps.cudaMemcpyPeerAsync(buffers[i],
+                                                                                          bg->gpu[i]->cudaDeviceIdx,
+                                                                                          buffers[j],
+                                                                                          bg->gpu[j]->cudaDeviceIdx,
+                                                                                          sizeof(int) * numElems);
+                                                          });
+                measured)
+            {
+                time_ms = *measured;
+            }
+            else
+            {
+                goto CLEANUP;
+            }
             double time_s = time_ms / 1e3;
 
             double gb                               = numElems * sizeof(int) * repeat / (double)1e9;
             bandwidthMatrix[i * bg->gpu.size() + j] = gb / time_s;
         }
     }
-
-    std::stringstream ss;
 
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
@@ -1780,34 +1917,39 @@ int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
 
         for (size_t j = 0; j < bg->gpu.size(); j++)
         {
             cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-            cudaOps->cudaEventRecord(start[i]);
-
-            for (int r = 0; r < repeat; r++)
+            float time_ms;
+            if (auto const measured = MeasureTransferLoop(*bg,
+                                                          cudaOps,
+                                                          start[i],
+                                                          stop[i],
+                                                          repeat,
+                                                          [&] {
+                                                              cudaOps.cudaMemcpyPeerAsync(buffers[i],
+                                                                                          bg->gpu[i]->cudaDeviceIdx,
+                                                                                          buffers[j],
+                                                                                          bg->gpu[j]->cudaDeviceIdx,
+                                                                                          sizeof(int) * numElems,
+                                                                                          stream0[i]);
+                                                              cudaOps.cudaMemcpyPeerAsync(buffers[j],
+                                                                                          bg->gpu[j]->cudaDeviceIdx,
+                                                                                          buffers[i],
+                                                                                          bg->gpu[i]->cudaDeviceIdx,
+                                                                                          sizeof(int) * numElems,
+                                                                                          stream1[i]);
+                                                          });
+                measured)
             {
-                cudaOps->cudaMemcpyPeerAsync(buffers[i],
-                                             bg->gpu[i]->cudaDeviceIdx,
-                                             buffers[j],
-                                             bg->gpu[j]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream0[i]);
-                cudaOps->cudaMemcpyPeerAsync(buffers[j],
-                                             bg->gpu[j]->cudaDeviceIdx,
-                                             buffers[i],
-                                             bg->gpu[i]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream1[i]);
+                time_ms = *measured;
             }
-
-            cudaOps->cudaEventRecord(stop[i]);
-            cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
-            float time_ms = 0;
-            cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+            else
+            {
+                goto CLEANUP;
+            }
             double time_s = time_ms / 1e3;
 
             double gb                               = 2.0 * numElems * sizeof(int) * repeat / (double)1e9;
@@ -1830,6 +1972,12 @@ int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
         }
     }
 
+CLEANUP:
+    for (auto const *gpu : bg->gpu)
+    {
+        cudaOps.cudaSetDevice(gpu->cudaDeviceIdx);
+        cudaOps.cudaDeviceSynchronize();
+    }
     if (p2p)
     {
         disableP2P(bg, cudaOps);
@@ -1837,7 +1985,7 @@ int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 
     for (size_t d = 0; d < bg->gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(cudaFree, (buffers[d]), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckError(cudaEventDestroy, (start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckError(cudaEventDestroy, (stop[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -1855,7 +2003,7 @@ int outputP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 // inputs:
 //        int numGPUs:  The number of GPUs to test
 //        bool p2p:   Indicates if GPUDirect P2P should be enabled or not
-int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
+int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool p2p)
 {
     // only run this test if p2p tests are enabled
     int numGPUs = bg->gpu.size() / 2 * 2; // round to the neared even number of GPUs
@@ -1906,6 +2054,7 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
     int numElems = (int)bg->m_testParameters->GetSubTestDouble(groupName, PCIE_STR_INTS_PER_COPY);
     int repeat   = (int)bg->m_testParameters->GetSubTestDouble(groupName, PCIE_STR_ITERATIONS);
 
+    std::vector<float> bidirectionalTimes(bg->gpu.size());
     std::barrier myBarrier(numGPUs);
     ProtectedVector<unsigned int> tids;
     std::latch tidsPosted { numGPUs };
@@ -1918,15 +2067,17 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
                    numElems,
                    repeat,
                    &bandwidthMatrix,
+                   &bidirectionalTimes,
                    &buffers,
                    &start,
                    &stop,
                    numGPUs](int d) mutable {
+        std::array<float, 4> measuredTimes {};
         tids.PushBack(syscall(SYS_gettid));
         tidsPosted.count_down();
         log_debug("PCIe P2P worker started for GPU {}", bg->gpu[d]->gpuId);
 
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
 
         cudaStream_t stream { 0 };
 
@@ -1937,29 +2088,34 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
         cudaCheckErrorOmp(cudaStreamCreate, (&stream), PCIE_ERR_CUDA_STREAM_FAIL, d);
 
         log_debug("PCIe P2P worker synchronizing device after setup");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe P2P worker waiting at initialization barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe P2P worker ready");
 
-        cudaOps->cudaEventRecord(start[d], stream);
         // right to left tests
         if (d % 2 == 0)
         {
-            for (int r = 0; r < repeat; r++)
-            {
-                cudaOps->cudaMemcpyPeerAsync(buffers[d + 1],
-                                             bg->gpu[d + 1]->cudaDeviceIdx,
-                                             buffers[d],
-                                             bg->gpu[d]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream);
-            }
-            cudaOps->cudaEventRecord(stop[d], stream);
-            cudaOps->cudaDeviceSynchronize();
+            measuredTimes[0] = MeasureTransferLoop(
+                                   *bg,
+                                   cudaOps,
+                                   start[d],
+                                   stop[d],
+                                   repeat,
+                                   [&] {
+                                       cudaOps.cudaMemcpyPeerAsync(buffers[d + 1],
+                                                                   bg->gpu[d + 1]->cudaDeviceIdx,
+                                                                   buffers[d],
+                                                                   bg->gpu[d]->cudaDeviceIdx,
+                                                                   sizeof(int) * numElems,
+                                                                   stream);
+                                   },
+                                   stream)
+                                   .value_or(0.0F);
+            cudaOps.cudaDeviceSynchronize();
 
             float time_ms;
-            cudaOps->cudaEventElapsedTime(&time_ms, start[d], stop[d]);
+            time_ms       = measuredTimes[0];
             double time_s = time_ms / 1e3;
             double gb     = numElems * sizeof(int) * repeat / (double)1e9;
 
@@ -1967,29 +2123,34 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
         }
 
         log_debug("PCIe P2P worker synchronizing device after peer right-to-left transfers");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe P2P worker waiting at peer right-to-left barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe P2P worker peer right-to-left barrier completed");
 
-        cudaOps->cudaEventRecord(start[d], stream);
         // left to right tests
         if (d % 2 == 1)
         {
-            for (int r = 0; r < repeat; r++)
-            {
-                cudaOps->cudaMemcpyPeerAsync(buffers[d - 1],
-                                             bg->gpu[d - 1]->cudaDeviceIdx,
-                                             buffers[d],
-                                             bg->gpu[d]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream);
-            }
-            cudaOps->cudaEventRecord(stop[d], stream);
-            cudaOps->cudaDeviceSynchronize();
+            measuredTimes[1] = MeasureTransferLoop(
+                                   *bg,
+                                   cudaOps,
+                                   start[d],
+                                   stop[d],
+                                   repeat,
+                                   [&] {
+                                       cudaOps.cudaMemcpyPeerAsync(buffers[d - 1],
+                                                                   bg->gpu[d - 1]->cudaDeviceIdx,
+                                                                   buffers[d],
+                                                                   bg->gpu[d]->cudaDeviceIdx,
+                                                                   sizeof(int) * numElems,
+                                                                   stream);
+                                   },
+                                   stream)
+                                   .value_or(0.0F);
+            cudaOps.cudaDeviceSynchronize();
 
             float time_ms;
-            cudaOps->cudaEventElapsedTime(&time_ms, start[d], stop[d]);
+            time_ms       = measuredTimes[1];
             double time_s = time_ms / 1e3;
             double gb     = numElems * sizeof(int) * repeat / (double)1e9;
 
@@ -1997,41 +2158,54 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
         }
 
         log_debug("PCIe P2P worker synchronizing device after peer left-to-right transfers");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe P2P worker waiting at peer left-to-right barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe P2P worker peer left-to-right barrier completed");
 
-        cudaOps->cudaEventRecord(start[d], stream);
         // Bidirectional tests
         if (d % 2 == 0)
         {
-            for (int r = 0; r < repeat; r++)
-            {
-                cudaOps->cudaMemcpyPeerAsync(buffers[d + 1],
-                                             bg->gpu[d + 1]->cudaDeviceIdx,
-                                             buffers[d],
-                                             bg->gpu[d]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream);
-            }
+            measuredTimes[2] = MeasureTransferLoop(
+                                   *bg,
+                                   cudaOps,
+                                   start[d],
+                                   stop[d],
+                                   repeat,
+                                   [&] {
+                                       cudaOps.cudaMemcpyPeerAsync(buffers[d + 1],
+                                                                   bg->gpu[d + 1]->cudaDeviceIdx,
+                                                                   buffers[d],
+                                                                   bg->gpu[d]->cudaDeviceIdx,
+                                                                   sizeof(int) * numElems,
+                                                                   stream);
+                                   },
+                                   stream)
+                                   .value_or(0.0F);
         }
         else
         {
-            for (int r = 0; r < repeat; r++)
-            {
-                cudaOps->cudaMemcpyPeerAsync(buffers[d - 1],
-                                             bg->gpu[d - 1]->cudaDeviceIdx,
-                                             buffers[d],
-                                             bg->gpu[d]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream);
-            }
+            measuredTimes[3] = MeasureTransferLoop(
+                                   *bg,
+                                   cudaOps,
+                                   start[d],
+                                   stop[d],
+                                   repeat,
+                                   [&] {
+                                       cudaOps.cudaMemcpyPeerAsync(buffers[d - 1],
+                                                                   bg->gpu[d - 1]->cudaDeviceIdx,
+                                                                   buffers[d],
+                                                                   bg->gpu[d]->cudaDeviceIdx,
+                                                                   sizeof(int) * numElems,
+                                                                   stream);
+                                   },
+                                   stream)
+                                   .value_or(0.0F);
         }
 
-        cudaOps->cudaEventRecord(stop[d], stream);
+        bidirectionalTimes[d] = measuredTimes[2] + measuredTimes[3];
         log_debug("PCIe P2P worker synchronizing device after peer bidirectional transfers");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe P2P worker waiting at peer bidirectional barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe P2P worker peer bidirectional barrier completed");
@@ -2040,10 +2214,10 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
         {
             float time_ms1 = 0;
             float time_ms2 = 0;
-            cudaOps->cudaEventElapsedTime(&time_ms1, start[d], stop[d]);
-            cudaOps->cudaEventElapsedTime(&time_ms2, start[d + 1], stop[d + 1]);
-            double time_s = std::max(time_ms1, time_ms2) / 1e3;
-            double gb     = 2.0 * numElems * sizeof(int) * repeat / (double)1e9;
+            time_ms1       = bidirectionalTimes[d];
+            time_ms2       = bidirectionalTimes[d + 1];
+            double time_s  = std::max(time_ms1, time_ms2) / 1e3;
+            double gb      = 2.0 * numElems * sizeof(int) * repeat / (double)1e9;
 
             bandwidthMatrix[2 * numGPUs / 2 + d / 2] = gb / time_s;
         }
@@ -2105,17 +2279,24 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
     char labels[][20] = { "r2l", "l2r", "bidir" };
     std::stringstream ss;
 
+    if (main_should_stop)
+    {
+        goto CLEANUP;
+    }
+
     for (int i = 0; i < 3; i++)
     {
         double sum = 0.0;
         for (int j = 0; j < numGPUs / 2; j++)
         {
+            auto const firstGpuIndex  = static_cast<size_t>(2 * j);
+            auto const secondGpuIndex = firstGpuIndex + 1;
             ss.str("");
             ss << labels[i];
             ss << "_";
-            ss << bg->gpu[j]->gpuId;
+            ss << bg->gpu[firstGpuIndex]->gpuId;
             ss << "_";
-            ss << bg->gpu[j + 1]->gpuId;
+            ss << bg->gpu[secondGpuIndex]->gpuId;
 
             key = ss.str();
 
@@ -2130,6 +2311,7 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
         key = ss.str();
         bg->SetGroupedStat(bg->GetPcieTestName(), groupName, key, sum);
     }
+CLEANUP:
     if (p2p)
     {
         disableP2P(bg, cudaOps);
@@ -2137,7 +2319,7 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
 
     for (int d = 0; d < numGPUs; d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(cudaFree, (buffers[d]), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckError(cudaEventDestroy, (start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckError(cudaEventDestroy, (stop[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -2154,7 +2336,7 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
 // inputs:
 //        int numGPUs:  The number of GPUs to test
 //        bool p2p:   Indicates if GPUDirect P2P should be enabled or not
-int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
+int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool p2p)
 {
     int numGPUs = bg->gpu.size() / 2 * 2; // round to the neared even number of GPUs
     std::vector<int *> buffers(numGPUs);
@@ -2207,11 +2389,12 @@ int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
 
     auto worker = [&tids, &tidsPosted, &myBarrier, bg, cudaOps, numElems, repeat, &bandwidthMatrix, &buffers, numGPUs](
                       int d) mutable {
+        std::array<float, 4> measuredTimes {};
         tids.PushBack(syscall(SYS_gettid));
         tidsPosted.count_down();
         log_debug("PCIe 1D-exch worker started for GPU {}", bg->gpu[d]->gpuId);
 
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
 
         cudaEvent_t start;
         cudaEvent_t stop;
@@ -2224,30 +2407,35 @@ int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
         cudaCheckErrorOmp(cudaStreamCreate, (&stream1), PCIE_ERR_CUDA_STREAM_FAIL, d);
 
         log_debug("PCIe 1D-exch worker synchronizing device after setup");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe 1D-exch worker waiting at initialization barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe 1D-exch worker ready");
 
-        cudaOps->cudaEventRecord(start, stream1);
         // L2R tests
-        for (int r = 0; r < repeat; r++)
-        {
-            if (d + 1 < numGPUs)
-            {
-                cudaOps->cudaMemcpyPeerAsync(buffers[d + 1],
-                                             bg->gpu[d + 1]->cudaDeviceIdx,
-                                             buffers[d],
-                                             bg->gpu[d]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream1);
-            }
-        }
-        cudaOps->cudaEventRecord(stop, stream1);
-        cudaOps->cudaDeviceSynchronize();
+        measuredTimes[0] = MeasureTransferLoop(
+                               *bg,
+                               cudaOps,
+                               start,
+                               stop,
+                               repeat,
+                               [&] {
+                                   if (d + 1 < numGPUs)
+                                   {
+                                       cudaOps.cudaMemcpyPeerAsync(buffers[d + 1],
+                                                                   bg->gpu[d + 1]->cudaDeviceIdx,
+                                                                   buffers[d],
+                                                                   bg->gpu[d]->cudaDeviceIdx,
+                                                                   sizeof(int) * numElems,
+                                                                   stream1);
+                                   }
+                               },
+                               stream1)
+                               .value_or(0.0F);
+        cudaOps.cudaDeviceSynchronize();
 
         float time_ms;
-        cudaOps->cudaEventElapsedTime(&time_ms, start, stop);
+        time_ms       = measuredTimes[0];
         double time_s = time_ms / 1e3;
         double gb     = numElems * sizeof(int) * repeat / (double)1e9;
 
@@ -2255,29 +2443,34 @@ int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
             gb = 0;
         bandwidthMatrix[0 * numGPUs + d] = gb / time_s;
         log_debug("PCIe 1D-exch worker synchronizing device after left-to-right exchange");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
         log_debug("PCIe 1D-exch worker waiting at left-to-right barrier");
         myBarrier.arrive_and_wait();
         log_debug("PCIe 1D-exch worker left-to-right barrier completed");
 
-        cudaOps->cudaEventRecord(start, stream1);
         // R2L tests
-        for (int r = 0; r < repeat; r++)
-        {
-            if (d > 0)
-                cudaOps->cudaMemcpyPeerAsync(buffers[d - 1],
-                                             bg->gpu[d - 1]->cudaDeviceIdx,
-                                             buffers[d],
-                                             bg->gpu[d]->cudaDeviceIdx,
-                                             sizeof(int) * numElems,
-                                             stream1);
-        }
-        cudaOps->cudaEventRecord(stop, stream1);
-        cudaOps->cudaDeviceSynchronize();
+        measuredTimes[1] = MeasureTransferLoop(
+                               *bg,
+                               cudaOps,
+                               start,
+                               stop,
+                               repeat,
+                               [&] {
+                                   if (d > 0)
+                                       cudaOps.cudaMemcpyPeerAsync(buffers[d - 1],
+                                                                   bg->gpu[d - 1]->cudaDeviceIdx,
+                                                                   buffers[d],
+                                                                   bg->gpu[d]->cudaDeviceIdx,
+                                                                   sizeof(int) * numElems,
+                                                                   stream1);
+                               },
+                               stream1)
+                               .value_or(0.0F);
+        cudaOps.cudaDeviceSynchronize();
 
-        cudaOps->cudaEventElapsedTime(&time_ms, start, stop);
-        time_s = time_ms / 1e3;
-        gb     = numElems * sizeof(int) * repeat / (double)1e9;
+        time_ms = measuredTimes[1];
+        time_s  = time_ms / 1e3;
+        gb      = numElems * sizeof(int) * repeat / (double)1e9;
 
         if (d == 0)
             gb = 0;
@@ -2285,7 +2478,7 @@ int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
         bandwidthMatrix[1 * numGPUs + d] = gb / time_s;
 
         log_debug("PCIe 1D-exch worker synchronizing device before cleanup");
-        cudaOps->cudaDeviceSynchronize();
+        cudaOps.cudaDeviceSynchronize();
 
         cudaCheckErrorOmp(cudaEventDestroy, (start), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckErrorOmp(cudaEventDestroy, (stop), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -2345,6 +2538,11 @@ int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
     char labels[][20] = { "r2l", "l2r" };
     std::stringstream ss;
 
+    if (main_should_stop)
+    {
+        goto CLEANUP;
+    }
+
     for (int i = 0; i < 2; i++)
     {
         double sum = 0.0;
@@ -2366,9 +2564,10 @@ int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
         bg->SetGroupedStat(bg->GetPcieTestName(), groupName, key, sum);
     }
 
+CLEANUP:
     for (int d = 0; d < numGPUs; d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(cudaFree, (buffers[d]), PCIE_ERR_CUDA_ALLOC_FAIL, d);
     }
 
@@ -2387,13 +2586,14 @@ int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOp
 // inputs:
 //        int numGPUs:  The number of GPUs to test
 //        bool p2p:   Indicates if GPUDirect P2P should be enabled or not
-int outputP2PLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
+int outputP2PLatencyMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool p2p)
 {
     std::vector<int *> buffers(bg->gpu.size());
     std::vector<cudaEvent_t> start(bg->gpu.size());
     std::vector<cudaEvent_t> stop(bg->gpu.size());
     std::string key;
     std::string groupName;
+    std::stringstream ss;
 
     log_debug("Subtest start, p2p = {}", p2p);
 
@@ -2421,7 +2621,7 @@ int outputP2PLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 
     for (size_t d = 0; d < bg->gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(cudaMalloc, (reinterpret_cast<void **>(&buffers[d]), 1), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckError(cudaEventCreate, (&start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckError(cudaEventCreate, (&stop[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -2431,30 +2631,34 @@ int outputP2PLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[i]->cudaDeviceIdx);
 
         for (size_t j = 0; j < bg->gpu.size(); j++)
         {
             cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-            cudaOps->cudaEventRecord(start[i]);
-
-            for (int r = 0; r < repeat; r++)
-            {
-                cudaOps->cudaMemcpyPeerAsync(
-                    buffers[i], bg->gpu[i]->cudaDeviceIdx, buffers[j], bg->gpu[j]->cudaDeviceIdx, 1);
-            }
-
-            cudaOps->cudaEventRecord(stop[i]);
-            cudaCheckError(cudaDeviceSynchronize, (), PCIE_ERR_CUDA_SYNC_FAIL, i);
-
             float time_ms;
-            cudaOps->cudaEventElapsedTime(&time_ms, start[i], stop[i]);
+            if (auto const measured = MeasureTransferLoop(
+                    *bg,
+                    cudaOps,
+                    start[i],
+                    stop[i],
+                    repeat,
+                    [&] {
+                        cudaOps.cudaMemcpyPeerAsync(
+                            buffers[i], bg->gpu[i]->cudaDeviceIdx, buffers[j], bg->gpu[j]->cudaDeviceIdx, 1);
+                    });
+                measured)
+            {
+                time_ms = *measured;
+            }
+            else
+            {
+                goto CLEANUP;
+            }
 
             latencyMatrix[i * bg->gpu.size() + j] = time_ms * 1e3 / repeat;
         }
     }
-
-    std::stringstream ss;
 
     for (size_t i = 0; i < bg->gpu.size(); i++)
     {
@@ -2468,6 +2672,12 @@ int outputP2PLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
             bg->SetGroupedStat(bg->GetPcieTestName(), groupName, key, latencyMatrix[i * bg->gpu.size() + j]);
         }
     }
+CLEANUP:
+    for (auto const *gpu : bg->gpu)
+    {
+        cudaOps.cudaSetDevice(gpu->cudaDeviceIdx);
+        cudaOps.cudaDeviceSynchronize();
+    }
     if (p2p)
     {
         disableP2P(bg, cudaOps);
@@ -2475,7 +2685,7 @@ int outputP2PLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 
     for (size_t d = 0; d < bg->gpu.size(); d++)
     {
-        cudaOps->cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
+        cudaOps.cudaSetDevice(bg->gpu[d]->cudaDeviceIdx);
         cudaCheckError(cudaFree, (buffers[d]), PCIE_ERR_CUDA_ALLOC_FAIL, d);
         cudaCheckError(cudaEventDestroy, (start[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
         cudaCheckError(cudaEventDestroy, (stop[d]), PCIE_ERR_CUDA_EVENT_FAIL, d);
@@ -2489,9 +2699,9 @@ int outputP2PLatencyMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p)
 /*****************************************************************************/
 int main_init(BusGrind &bg,
               const dcgmDiagPluginEntityList_v1 &entityInfo,
-              DcgmNs::DcgmOpsAnyPtr dcgmOps,
+              DcgmNs::DcgmOpsAnyRef dcgmOps,
               dcgmHandle_t handle,
-              CudaOpsAnyPtr cudaOps)
+              CudaOpsAnyRef cudaOps)
 {
     for (unsigned int gpuListIndex = 0; gpuListIndex < entityInfo.numEntities; ++gpuListIndex)
     {
@@ -2580,7 +2790,7 @@ int main_init(BusGrind &bg,
 }
 
 /*****************************************************************************/
-void bg_record_cliques(BusGrind *bg, CudaOpsAnyPtr cudaOps)
+void bg_record_cliques(BusGrind *bg, CudaOpsAnyRef cudaOps)
 {
     // compute cliques
     // a clique is a group of GPUs that can P2P
@@ -2602,7 +2812,7 @@ void bg_record_cliques(BusGrind *bg, CudaOpsAnyPtr cudaOps)
         for (size_t j = i + 1; j < bg->gpu.size(); j++)
         {
             int access = 0;
-            cudaOps->cudaDeviceCanAccessPeer(&access, bg->gpu[i]->cudaDeviceIdx, bg->gpu[j]->cudaDeviceIdx);
+            cudaOps.cudaDeviceCanAccessPeer(&access, bg->gpu[i]->cudaDeviceIdx, bg->gpu[j]->cudaDeviceIdx);
 
             // if GPU i can acces j then add to current clique
             if (access)
@@ -2623,7 +2833,7 @@ void bg_record_cliques(BusGrind *bg, CudaOpsAnyPtr cudaOps)
     /* Write p2p cliques to the stats as "1" => "1 2 3" */
     for (int c = 0; c < (int)cliques.size(); c++)
     {
-        snprintf(buf, sizeof(buf), "%d", bg->gpu[c]->gpuId);
+        snprintf(buf, sizeof(buf), "%d", bg->gpu[cliques[c][0]]->gpuId);
         key = buf;
 
         temp = "";
@@ -2641,17 +2851,45 @@ void bg_record_cliques(BusGrind *bg, CudaOpsAnyPtr cudaOps)
 }
 
 /*****************************************************************************/
+bool BusGrind::CheckGpuTemperatures()
+{
+    if (main_should_stop)
+    {
+        return true;
+    }
+    {
+        std::lock_guard lock(m_temperatureMutex);
+        if (m_temperaturePollActive)
+        {
+            return main_should_stop != 0;
+        }
+        m_temperaturePollActive = true;
+    }
+    DcgmNs::Defer finishPoll([this] {
+        std::lock_guard lock(m_temperatureMutex);
+        m_temperaturePollActive = false;
+    });
+
+    bool aboveMax = false;
+    for (auto const *device : gpu)
+    {
+        aboveMax = CheckGpuTemperature(GetPcieTestName(), *m_dcgmRecorderPtr, device->gpuId) || aboveMax;
+    }
+    return aboveMax || main_should_stop != 0;
+}
+
 int bg_should_stop(BusGrind *bg)
 {
+    if (!main_should_stop)
+    {
+        bg->CheckGpuTemperatures();
+    }
     if (!main_should_stop)
     {
         return 0;
     }
 
-    DcgmError d { DcgmError::GpuIdTag::Unknown };
-    DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, d);
-    bg->AddError(bg->GetPcieTestName(), d);
-    bg->SetResult(bg->GetPcieTestName(), NVVS_RESULT_SKIP);
+    bg->SetResultForStop(bg->GetPcieTestName());
     return 1;
 }
 
@@ -2726,17 +2964,17 @@ bool bg_check_error_conditions(BusGrind *bg,
         failureThresholds.push_back(dt);
     }
 
-    // Every field after the replay counter and correctable errors counts as a failure if even one happens
-    size_t const thresholdFieldsCount = failureThresholds.size();
-    dt.val.i64                        = 0;
-    for (size_t i = thresholdFieldsCount; i < fieldIds.size(); ++i)
+    // The remaining fields take their threshold from the DCGM error-threshold YAML file, or 0 when
+    // no threshold is declared for the field.
+    for (size_t i = failureThresholds.size(); i < fieldIds.size(); ++i)
     {
+        dt.val.i64 = static_cast<long long>(ErrorThresholdForField(bg->m_nvvsCommon, fieldIds[i]));
         failureThresholds.push_back(dt);
     }
 
     std::vector<DcgmError> ignoredErrorList;
     int ret = bg->m_dcgmRecorder.CheckErrorFields(
-        fieldIds, &failureThresholds, gpuId, 1000, errorList, ignoredErrorList, startTime);
+        fieldIds, &failureThresholds, gpuId, 1000, errorList, ignoredErrorList, startTime, true);
 
     for (auto const &error : ignoredErrorList)
     {
@@ -2813,14 +3051,14 @@ bool pcie_gpu_id_in_list(unsigned int gpuId, const dcgmDiagPluginEntityList_v1 &
 
 void pcie_check_nvlink_status(BusGrind *bg,
                               const dcgmDiagPluginEntityList_v1 &entityInfo,
-                              DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                              DcgmNs::DcgmOpsAnyRef dcgmOps,
                               dcgmHandle_t handle)
 {
     dcgmNvLinkStatus_v5 linkStatus;
     memset(&linkStatus, 0, sizeof(linkStatus));
 
     linkStatus.version = dcgmNvLinkStatus_version5;
-    dcgmReturn_t ret   = dcgmOps->dcgmGetNvLinkLinkStatus(handle, &linkStatus);
+    dcgmReturn_t ret   = dcgmOps.dcgmGetNvLinkLinkStatus(handle, &linkStatus);
     bool downLinks     = false;
 
     if (ret != DCGM_ST_OK)
@@ -2901,7 +3139,7 @@ void pcie_check_nvlink_status(BusGrind *bg,
 std::unique_ptr<DcgmGroup> StartDcgmGroupWatch(BusGrind *bg,
                                                std::vector<unsigned short> const &fieldIds,
                                                std::vector<unsigned int> const &gpuIds,
-                                               DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                                               DcgmNs::DcgmOpsAnyRef dcgmOps,
                                                dcgmHandle_t handle)
 {
     std::unique_ptr<DcgmGroup> dcgmGroup = std::make_unique<DcgmGroup>(dcgmOps);
@@ -2919,7 +3157,7 @@ std::unique_ptr<DcgmGroup> StartDcgmGroupWatch(BusGrind *bg,
         return nullptr;
     }
 
-    if (dcgmReturn_t ret = dcgmGroup->WatchFields(50000, bg->m_testDuration); ret != DCGM_ST_OK)
+    if (dcgmReturn_t ret = dcgmGroup->WatchFields(100000, bg->m_testDuration); ret != DCGM_ST_OK)
     {
         log_error("Error watching fields in DcgmGroup: {}", ret);
         return nullptr;
@@ -2930,9 +3168,9 @@ std::unique_ptr<DcgmGroup> StartDcgmGroupWatch(BusGrind *bg,
 /*****************************************************************************/
 int main_entry_wrapped(BusGrind *bg,
                        const dcgmDiagPluginEntityList_v1 &entityInfo,
-                       DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                       DcgmNs::DcgmOpsAnyRef dcgmOps,
                        dcgmHandle_t handle,
-                       CudaOpsAnyPtr cudaOps)
+                       CudaOpsAnyRef cudaOps)
 {
     int st;
     timelib64_t startTime = timelib_usecSince1970();
@@ -2979,7 +3217,7 @@ int main_entry_wrapped(BusGrind *bg,
     {
         if (bg->test_p2p_on)
         {
-            std::vector<unsigned short> fieldIds = { DCGM_FI_PROF_NVLINK_TX_BYTES };
+            std::vector<unsigned short> fieldIds = { DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND };
             // Field watch is destroyed when DcgmGroup is destructed. Keep the DcgmGroup pointer
             // around until the test is run.
             auto dcgmGroup = StartDcgmGroupWatch(bg, fieldIds, gpuIds, dcgmOps, handle);
@@ -3136,6 +3374,11 @@ NO_MORE_TESTS:
         bg_check_global_pass_fail(bg, startTime, endTime);
     }
 
+    if (main_should_stop)
+    {
+        bg->SetResultForStop(bg->GetPcieTestName());
+    }
+
     log_debug("All subtests done");
     return 0;
 }
@@ -3143,9 +3386,9 @@ NO_MORE_TESTS:
 /*****************************************************************************/
 int main_entry(BusGrind *bg,
                const dcgmDiagPluginEntityList_v1 &entityInfo,
-               DcgmNs::DcgmOpsAnyPtr dcgmOps,
+               DcgmNs::DcgmOpsAnyRef dcgmOps,
                dcgmHandle_t handle,
-               CudaOpsAnyPtr cudaOps)
+               CudaOpsAnyRef cudaOps)
 {
     int st = 1; /* Default to failed in case we catch an exception */
 

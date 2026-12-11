@@ -16,7 +16,7 @@ add_library(dcgm_ops STATIC)
 target_sources(dcgm_ops PRIVATE
     DcgmOps.cpp
     DcgmOps.h
-    DcgmOpsAnyPtr.hpp
+    DcgmOpsAnyRef.hpp
     DcgmOpsAnyUniquePtr.hpp)
 
 target_include_directories(dcgm_ops PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

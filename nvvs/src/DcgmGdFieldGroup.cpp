@@ -15,11 +15,11 @@
  */
 #include "DcgmGdFieldGroup.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include "DcgmLogging.h"
 
-DcgmGdFieldGroup::DcgmGdFieldGroup(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+DcgmGdFieldGroup::DcgmGdFieldGroup(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_fieldGroupId((dcgmFieldGrp_t) nullptr)
     , m_handle((dcgmHandle_t) nullptr)
     , m_dcgmOps(dcgmOps)
@@ -39,7 +39,7 @@ dcgmReturn_t DcgmGdFieldGroup::Init(dcgmHandle_t handle,
                                     const std::vector<unsigned short> &fieldIds,
                                     const std::string &fieldGroupName)
 {
-    unsigned short fieldIdArray[DCGM_FI_MAX_FIELDS];
+    unsigned short fieldIdArray[DCGM_FI_SYSTEM_FIELD_MAX_IDS];
     int numFieldIds = fieldIds.size();
     char nameBuf[128];
 
@@ -64,7 +64,7 @@ dcgmReturn_t DcgmGdFieldGroup::Init(dcgmHandle_t handle,
 
     snprintf(nameBuf, sizeof(nameBuf), "%s", fieldGroupName.c_str());
 
-    return m_dcgmOps->dcgmFieldGroupCreate(m_handle, numFieldIds, fieldIdArray, nameBuf, &m_fieldGroupId);
+    return m_dcgmOps.dcgmFieldGroupCreate(m_handle, numFieldIds, fieldIdArray, nameBuf, &m_fieldGroupId);
 }
 
 dcgmReturn_t DcgmGdFieldGroup::Cleanup()
@@ -74,7 +74,7 @@ dcgmReturn_t DcgmGdFieldGroup::Cleanup()
         return DCGM_ST_OK;
     }
 
-    dcgmReturn_t ret = m_dcgmOps->dcgmFieldGroupDestroy(m_handle, m_fieldGroupId);
+    dcgmReturn_t ret = m_dcgmOps.dcgmFieldGroupDestroy(m_handle, m_fieldGroupId);
 
     if (ret == DCGM_ST_OK)
     {

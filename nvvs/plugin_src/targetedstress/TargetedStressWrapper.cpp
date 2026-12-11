@@ -13,15 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "DcgmStringHelpers.h"
 #include "TargetedStress_wrapper.h"
-#include "dcgm_fields.h"
 
 #include <DcgmOps.h>
 #include <DcgmOpsAnyUniquePtr.hpp>
+#include <PluginCommon.h>
 #include <PluginInterface.h>
 #include <PluginLib.h>
-#include <PluginStrings.h>
 
 #include <CublasOps.hpp>
 #include <CublasOpsAnyUniquePtr.hpp>
@@ -33,59 +31,6 @@
 
 extern "C" {
 
-unsigned int GetPluginInterfaceVersion(void)
-{
-    return DCGM_DIAG_PLUGIN_INTERFACE_VERSION;
-}
-
-dcgmReturn_t GetPluginInfo(unsigned int /* pluginInterfaceVersion */, dcgmDiagPluginInfo_t *info)
-{
-    // TODO: Add a version check
-    // parameterNames must be null terminated
-    const char *parameterNames[] = { TS_STR_TEST_DURATION,
-                                     TS_STR_TARGET_PERF,
-                                     TS_STR_TARGET_PERF_MIN_RATIO,
-                                     TS_STR_TEMPERATURE_MAX,
-                                     TS_STR_IS_ALLOWED,
-                                     TS_STR_USE_DGEMM,
-                                     TS_STR_CUDA_STREAMS_PER_GPU,
-                                     TS_STR_CUDA_OPS_PER_STREAM,
-                                     TS_STR_MAX_PCIE_REPLAYS,
-                                     TS_STR_MAX_MEMORY_CLOCK,
-                                     TS_STR_MAX_GRAPHICS_CLOCK,
-                                     TS_STR_SBE_ERROR_THRESHOLD,
-                                     TS_STR_ALWAYS_USE_TENSOR,
-                                     nullptr };
-    char const *description      = "This plugin will keep the list of GPUs at a constant stress level.";
-    const dcgmPluginValue_t paramTypes[]
-        = { DcgmPluginParamInt,  DcgmPluginParamFloat, DcgmPluginParamFloat, DcgmPluginParamFloat,
-            DcgmPluginParamBool, DcgmPluginParamBool,  DcgmPluginParamInt,   DcgmPluginParamInt,
-            DcgmPluginParamInt,  DcgmPluginParamFloat, DcgmPluginParamFloat, DcgmPluginParamInt,
-            DcgmPluginParamBool, DcgmPluginParamNone };
-    DCGM_CASSERT(sizeof(parameterNames) / sizeof(const char *) == sizeof(paramTypes) / sizeof(const dcgmPluginValue_t),
-                 1);
-
-    unsigned int paramCount = 0;
-
-    info->numTests = 1;
-    for (; parameterNames[paramCount] != nullptr; paramCount++)
-    {
-        SafeCopyTo(info->tests[0].validParameters[paramCount].parameterName, parameterNames[paramCount]);
-        info->tests[0].validParameters[paramCount].parameterType = paramTypes[paramCount];
-    }
-
-    info->tests[0].numValidParameters = paramCount;
-
-    SafeCopyTo(info->pluginName, static_cast<char const *>(TS_PLUGIN_NAME));
-    SafeCopyTo(info->description, description);
-    SafeCopyTo(info->tests[0].testName, static_cast<char const *>(TS_PLUGIN_NAME));
-    SafeCopyTo(info->tests[0].description, description);
-    SafeCopyTo(info->tests[0].testCategory, TS_PLUGIN_CATEGORY);
-    info->tests[0].targetEntityGroup = DCGM_FE_GPU;
-
-    return DCGM_ST_OK;
-}
-
 dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
                               dcgmDiagPluginStatFieldIds_t * /* statFieldIds */,
                               void **userData,
@@ -96,13 +41,13 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
                               HangDetectMonitor *monitor)
 {
     CudaOpsAnyUniquePtr cudaOps       = std::make_unique<CudaOps>();
-    CudaCommonAnyUniquePtr cudaCommon = std::make_unique<CudaCommon>(cudaOps.AsAnyPtr());
+    CudaCommonAnyUniquePtr cudaCommon = std::make_unique<CudaCommon>(cudaOps.AsAnyRef());
     auto cp                           = std::make_unique<ConstantPerf>(handle,
                                                                        std::make_unique<DcgmNs::DcgmOps>(),
                                                                        std::move(cudaOps),
                                                                        std::make_unique<CublasOps>(),
                                                                        std::move(cudaCommon),
-                                                                       nvvsCommon);
+                                                                       *nvvsCommon);
 
     cp->SetPluginAttr(pluginAttr);
     cp->SetHangDetectMonitor(monitor);
@@ -111,31 +56,43 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
     return DCGM_ST_OK;
 }
 
-void RunTest(char const *testName,
-             unsigned int /* timeout */,
-             unsigned int numParameters,
-             const dcgmDiagPluginTestParameter_t *testParameters,
-             dcgmDiagPluginEntityList_v1 const *entityInfo,
-             void *userData)
+dcgmReturn_t RunTest(char const *testName,
+                     unsigned int /* timeout */,
+                     unsigned int numParameters,
+                     const dcgmDiagPluginTestParameter_t *testParameters,
+                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                     void *userData)
 {
+    auto const ret
+        = DcgmNs::Nvvs::ValidateRunTestParameters(testName, numParameters, testParameters, entityInfo, userData);
+    if (ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
     auto *cp = static_cast<ConstantPerf *>(userData);
     cp->Go(testName, entityInfo, numParameters, testParameters);
+    return DCGM_ST_OK;
 }
 
 
-void RetrieveCustomStats(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData)
+dcgmReturn_t RetrieveCustomStats(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData)
 {
-    if (testName != nullptr && customStats != nullptr)
+    if (testName != nullptr && customStats != nullptr && userData != nullptr)
     {
         auto *cp = static_cast<ConstantPerf *>(userData);
-        cp->PopulateCustomStats(testName, *customStats);
+        return cp->PopulateCustomStats(testName, *customStats);
     }
+    return DCGM_ST_BADPARAM;
 }
 
-void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
+dcgmReturn_t RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
 {
+    if (testName == nullptr || entityResults == nullptr || userData == nullptr)
+    {
+        return DCGM_ST_BADPARAM;
+    }
     auto *cp = static_cast<ConstantPerf *>(userData);
-    cp->GetResults(testName, entityResults);
+    return cp->GetResults(testName, entityResults);
 }
 
 } // END extern "C"

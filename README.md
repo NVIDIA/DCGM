@@ -92,7 +92,7 @@ DCGM includes an extensive test suite that can be run on any system with one or 
 3. Execute `sudo run_tests.sh`
 
 Notes:
-- The test suite utilizes DCGM's python bindings.
+- The test suite and DCGM's Python bindings require Python 3.6 or newer.
 - The entire test suite can take anywhere from 10 to >60 minutes depending on the speed of the machine, the number of gpus and the presence of additional NVIDIA hardware such as NVSwitches and NVLinks. On most systems the average time is ~30 minutes.
 - Please do note file bug reports based on test failures. While great effort is made to ensure the tests are stable and resilient transient failures will occur from time to time.
 

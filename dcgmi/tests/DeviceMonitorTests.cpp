@@ -15,6 +15,7 @@
  */
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <Defer.hpp>
 #include <DeviceMonitor.h>
@@ -23,8 +24,11 @@
 #include <StdoutCapture.hpp>
 #include <dcgm_fields.h>
 
+#include <json/json.h>
+
 #include <array>
 #include <chrono>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,10 +57,21 @@ public:
                                   std::string const &fieldIds,
                                   bool listMode                   = false,
                                   int fieldGroupId                = -1,
-                                  std::chrono::milliseconds delay = std::chrono::milliseconds(1))
+                                  std::chrono::milliseconds delay = std::chrono::milliseconds(1),
+                                  bool summaryMode                = false,
+                                  bool jsonOutput                 = false)
     {
-        return TestDeviceMonitor(
-            "localhost", entityIds, groupId, fieldIds, fieldGroupId, delay, 1, listMode, &mockDcgmOps);
+        return TestDeviceMonitor("localhost",
+                                 entityIds,
+                                 groupId,
+                                 fieldIds,
+                                 fieldGroupId,
+                                 delay,
+                                 1,
+                                 listMode,
+                                 summaryMode,
+                                 jsonOutput,
+                                 mockDcgmOps);
     }
 
     void AddGpuInt64Field(unsigned int gpuId, unsigned short fieldId, long long value)
@@ -92,6 +107,9 @@ constexpr unsigned int c_noComputeInstanceId = static_cast<unsigned int>(-1);
 
 SCENARIO_METHOD(DeviceMonitorTestFixture, "DeviceMonitor: lists field metadata")
 {
+    REQUIRE(DcgmFieldsInit() == 0);
+    DcgmNs::Defer cleanupFields([] { DcgmFieldsTerm(); });
+
     GIVEN("a DeviceMonitor created with the list option")
     {
         auto monitor = MakeMonitor("-1", "-1", "-1", true);
@@ -107,12 +125,252 @@ SCENARIO_METHOD(DeviceMonitorTestFixture, "DeviceMonitor: lists field metadata")
             {
                 CHECK(result == DCGM_ST_OK);
                 CHECK(output.find("Long Name") != std::string::npos);
-                CHECK(output.find("Short Name") != std::string::npos);
+                CHECK(output.find("Short Name") == std::string::npos);
                 CHECK(output.find("Field ID") != std::string::npos);
-                CHECK(output.size() > 100);
+
+                std::istringstream lines(output);
+                std::string line;
+                for (int i = 0; i < 3; ++i)
+                {
+                    REQUIRE(static_cast<bool>(std::getline(lines, line)));
+                }
+
+                unsigned int fieldCount = 0;
+                while (std::getline(lines, line))
+                {
+                    CAPTURE(line);
+                    std::istringstream row(line);
+                    std::string name;
+                    unsigned short fieldId {};
+                    REQUIRE(static_cast<bool>(row >> name >> fieldId));
+                    auto const *metadata = DcgmFieldGetById(fieldId);
+                    REQUIRE(metadata != nullptr);
+                    CHECK(name == metadata->tag);
+                    std::string extraColumn;
+                    CHECK_FALSE(static_cast<bool>(row >> extraColumn));
+                    ++fieldCount;
+                }
+                CHECK(fieldCount > 100);
             }
         }
     }
+}
+
+SCENARIO_METHOD(DeviceMonitorTestFixture, "DeviceMonitor: prints cached XID history summaries")
+{
+    AddGpuInt64Field(0, DCGM_FI_DEV_XID_ERROR, 31);
+    handle = mockDcgmOps.m_handleId;
+
+    // DisplayXidSummary requests field 230 in pages of 64. One extra sample forces a second fetch.
+    constexpr int c_xidHistoryPageSize      = 64;
+    constexpr int c_xidSampleCount          = c_xidHistoryPageSize + 1;
+    constexpr long long c_firstXidTimestamp = 1000000;
+    constexpr long long c_xidTimestampStep  = 1000;
+    constexpr long long c_firstXid          = 31;
+    constexpr long long c_secondXid         = 43;
+    constexpr long long c_secondPageStartTs
+        = c_firstXidTimestamp + static_cast<long long>(c_xidHistoryPageSize - 1) * c_xidTimestampStep + 1;
+    constexpr long long c_lastXidTimestamp
+        = c_firstXidTimestamp + static_cast<long long>(c_xidSampleCount - 1) * c_xidTimestampStep;
+
+    std::vector<dcgmFieldValue_v1> samples;
+    samples.reserve(static_cast<size_t>(c_xidSampleCount));
+    for (int sampleIndex = 0; sampleIndex < c_xidSampleCount; ++sampleIndex)
+    {
+        dcgmFieldValue_v1 sample {};
+        sample.fieldId   = DCGM_FI_DEV_XID_ERROR;
+        sample.fieldType = DCGM_FT_INT64;
+        sample.status    = DCGM_ST_OK;
+        sample.ts        = c_firstXidTimestamp + static_cast<long long>(sampleIndex) * c_xidTimestampStep;
+        sample.value.i64 = (sampleIndex % 2 == 0) ? c_firstXid : c_secondXid;
+        samples.push_back(sample);
+    }
+    mockDcgmOps.m_multipleValuesForFieldState.values = std::move(samples);
+
+    SECTION("text output contains every sample, count, and unique XIDs")
+    {
+        auto monitor = MakeMonitor(
+            "gpu:0", "-1", std::to_string(DCGM_FI_DEV_XID_ERROR), false, -1, std::chrono::milliseconds(1), true);
+        StdoutCapture capture;
+
+        CHECK(monitor.RunWithHandle(handle) == DCGM_ST_OK);
+        auto const output = capture.GetOutput();
+
+        CHECK(mockDcgmOps.m_multipleValuesForFieldState.callCount == 2);
+        CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastStartTs == c_secondPageStartTs);
+        CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastGpuId == 0);
+        CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastFieldId == DCGM_FI_DEV_XID_ERROR);
+        CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastOrder == DCGM_ORDER_ASCENDING);
+        CHECK(mockDcgmOps.m_fieldGroupState.watchCallCount == 0);
+        CHECK(output.find("Timestamp (usec since Unix epoch)") != std::string::npos);
+        CHECK(output.find(std::to_string(c_firstXidTimestamp) + " (1970-01-01T00:00:01.000000Z)") != std::string::npos);
+        CHECK(output.find(std::to_string(c_lastXidTimestamp) + " (1970-01-01T00:00:01.064000Z)") != std::string::npos);
+        CHECK(output.find("Total samples: " + std::to_string(c_xidSampleCount)) != std::string::npos);
+        CHECK(output.find("Unique XIDs: 31 43") != std::string::npos);
+    }
+
+    SECTION("JSON output is machine-readable")
+    {
+        auto monitor = MakeMonitor(
+            "gpu:0", "-1", std::to_string(DCGM_FI_DEV_XID_ERROR), false, -1, std::chrono::milliseconds(1), true, true);
+        StdoutCapture capture;
+
+        CHECK(monitor.RunWithHandle(handle) == DCGM_ST_OK);
+        CHECK(mockDcgmOps.m_multipleValuesForFieldState.callCount == 2);
+        CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastStartTs == c_secondPageStartTs);
+
+        Json::Value root;
+        Json::Reader reader;
+        auto const output = capture.GetOutput();
+        REQUIRE(reader.parse(output, root));
+        CHECK(root["timestamp_unit"].asString() == "microseconds_since_unix_epoch");
+        REQUIRE(root["gpus"].size() == 1);
+        CHECK(root["gpus"][0]["gpu_id"].asUInt() == 0);
+        CHECK(root["gpus"][0]["sample_count"].asInt() == c_xidSampleCount);
+        REQUIRE(root["gpus"][0]["unique_xids"].size() == 2);
+        CHECK(root["gpus"][0]["unique_xids"][0].asInt64() == c_firstXid);
+        CHECK(root["gpus"][0]["unique_xids"][1].asInt64() == c_secondXid);
+        REQUIRE(root["gpus"][0]["samples"].size() == static_cast<Json::ArrayIndex>(c_xidSampleCount));
+        for (int sampleIndex = 0; sampleIndex < c_xidSampleCount; ++sampleIndex)
+        {
+            auto const &sample = root["gpus"][0]["samples"][static_cast<Json::ArrayIndex>(sampleIndex)];
+            CHECK(sample["timestamp"].asInt64()
+                  == c_firstXidTimestamp + static_cast<long long>(sampleIndex) * c_xidTimestampStep);
+            CHECK(sample["xid"].asInt64() == ((sampleIndex % 2 == 0) ? c_firstXid : c_secondXid));
+        }
+    }
+}
+
+SCENARIO_METHOD(DeviceMonitorTestFixture, "DeviceMonitor: validates all XID summary entities before printing")
+{
+    AddGpuInt64Field(0, DCGM_FI_DEV_XID_ERROR, 31);
+    handle = mockDcgmOps.m_handleId;
+    mockDcgmOps.m_groupInfoState.overrideInfo
+        = DcgmNs::MockDcgmOps::MakeGroupInfo("mixed-group", { { DCGM_FE_GPU, 0 }, { DCGM_FE_SWITCH, 0 } });
+
+    auto monitor
+        = MakeMonitor("-1", "7", std::to_string(DCGM_FI_DEV_XID_ERROR), false, -1, std::chrono::milliseconds(1), true);
+    StdoutCapture capture;
+
+    CHECK(monitor.RunWithHandle(handle) == DCGM_ST_BADPARAM);
+    CHECK(mockDcgmOps.m_multipleValuesForFieldState.callCount == 0);
+    CHECK(capture.GetOutput().empty());
+}
+
+SCENARIO_METHOD(DeviceMonitorTestFixture, "DeviceMonitor: explains unavailable XID history")
+{
+    AddGpuInt64Field(0, DCGM_FI_DEV_XID_ERROR, 31);
+    handle = mockDcgmOps.m_handleId;
+
+    for (auto const returnCode : { DCGM_ST_NO_DATA, DCGM_ST_NOT_WATCHED })
+    {
+        CAPTURE(returnCode);
+        mockDcgmOps.m_multipleValuesForFieldState.returnCode = returnCode;
+        auto monitor                                         = MakeMonitor(
+            "gpu:0", "-1", std::to_string(DCGM_FI_DEV_XID_ERROR), false, -1, std::chrono::milliseconds(1), true);
+        StdoutCapture capture;
+
+        CHECK(monitor.RunWithHandle(handle) == DCGM_ST_OK);
+        auto const output = capture.GetOutput();
+        CHECK(output.find(returnCode == DCGM_ST_NO_DATA ? "No cached XID samples" : "XID field is not being watched")
+              != std::string::npos);
+    }
+
+    dcgmFieldValue_v1 noDataValue {};
+    noDataValue.fieldId                                  = DCGM_FI_DEV_XID_ERROR;
+    noDataValue.fieldType                                = DCGM_FT_INT64;
+    noDataValue.status                                   = DCGM_ST_NO_DATA;
+    noDataValue.value.i64                                = static_cast<long long>(DCGM_INT64_BLANK);
+    mockDcgmOps.m_multipleValuesForFieldState.returnCode = DCGM_ST_OK;
+    mockDcgmOps.m_multipleValuesForFieldState.values     = std::vector<dcgmFieldValue_v1> { noDataValue };
+
+    auto monitor = MakeMonitor(
+        "gpu:0", "-1", std::to_string(DCGM_FI_DEV_XID_ERROR), false, -1, std::chrono::milliseconds(1), true);
+    StdoutCapture capture;
+
+    CHECK(monitor.RunWithHandle(handle) == DCGM_ST_OK);
+    auto const output = capture.GetOutput();
+    CHECK(output.find("No cached XID samples") != std::string::npos);
+    CHECK(output.find("Total samples: 0") != std::string::npos);
+    CHECK(output.find("Unique XIDs: none") != std::string::npos);
+}
+
+SCENARIO_METHOD(DeviceMonitorTestFixture, "DeviceMonitor: identifies metric columns by field ID")
+{
+    REQUIRE(DcgmFieldsInit() == 0);
+    DcgmNs::Defer cleanupFields([] { DcgmFieldsTerm(); });
+
+    auto const useFieldGroup = GENERATE(false, true);
+    auto const fieldIds
+        = GENERATE(std::vector<unsigned short> { DCGM_FI_DEV_GPU_TEMP_CELSIUS },
+                   std::vector<unsigned short> {
+                       DCGM_FI_DEV_MEM_CLOCK, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND },
+                   std::vector<unsigned short> {
+                       DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_FI_DEV_MEM_CLOCK });
+    CAPTURE(useFieldGroup, fieldIds);
+
+    DcgmNs::MockDcgmEntity gpu({ DCGM_FE_GPU, 0 });
+    std::string fieldList;
+    for (auto fieldId : fieldIds)
+    {
+        dcgmFieldValue_v2 value {};
+        value.version       = dcgmFieldValue_version2;
+        value.entityGroupId = DCGM_FE_GPU;
+        value.entityId      = 0;
+        value.fieldId       = fieldId;
+        value.fieldType     = DCGM_FT_INT64;
+        value.status        = DCGM_ST_OK;
+        value.value.i64     = fieldId + 100;
+        gpu.InjectFieldValue(fieldId, value);
+        fieldList += (fieldList.empty() ? "" : ",") + std::to_string(static_cast<unsigned int>(fieldId));
+    }
+    mockDcgmOps.AddMockedEntity(std::move(gpu));
+    handle = mockDcgmOps.m_handleId;
+
+    dcgmFieldGrp_t fieldGroupId {};
+    if (useFieldGroup)
+    {
+        REQUIRE(mockDcgmOps.dcgmFieldGroupCreate(
+                    handle, static_cast<int>(fieldIds.size()), fieldIds.data(), "header-fields", &fieldGroupId)
+                == DCGM_ST_OK);
+    }
+    auto monitor = MakeMonitor(
+        "-1", "-1", useFieldGroup ? "-1" : fieldList, false, useFieldGroup ? static_cast<int>(fieldGroupId) : -1);
+
+    StdoutCapture capture;
+    CHECK(monitor.RunWithHandle(handle) == DCGM_ST_OK);
+    std::istringstream output(capture.GetOutput());
+    std::string header;
+    std::string units;
+    std::string values;
+    REQUIRE(static_cast<bool>(std::getline(output, header)));
+    REQUIRE(static_cast<bool>(std::getline(output, units)));
+    REQUIRE(static_cast<bool>(std::getline(output, values)));
+    CHECK(header.substr(0, 16) == "#Entity         ");
+    CHECK(units.substr(0, 16) == "ID              ");
+    CHECK(values.substr(0, 16) == "GPU 0           ");
+
+    std::size_t position = 16;
+    for (auto fieldId : fieldIds)
+    {
+        CAPTURE(fieldId, position);
+        auto const *metadata = DcgmFieldGetById(fieldId);
+        REQUIRE(metadata != nullptr);
+        REQUIRE(metadata->valueFormat != nullptr);
+        auto const width        = metadata->valueFormat->width + 8;
+        std::string const id    = std::to_string(static_cast<unsigned int>(fieldId));
+        std::string const unit  = metadata->valueFormat->unit;
+        std::string const value = std::to_string(fieldId + 100);
+        CHECK(header.substr(position, width) == id + std::string(width - id.size(), ' '));
+        CHECK(units.substr(position, width) == unit + std::string(width - unit.size(), ' '));
+        CHECK(values.substr(position, width) == value + std::string(width - value.size(), ' '));
+        position += width;
+    }
+    CHECK(header.size() == position);
+    CHECK(units.size() == position);
+    CHECK(values.size() == position);
+    std::string extraLine;
+    CHECK_FALSE(static_cast<bool>(std::getline(output, extraLine)));
 }
 
 SCENARIO_METHOD(DeviceMonitorTestFixture, "DeviceMonitor: rejects non-numeric group identifiers")

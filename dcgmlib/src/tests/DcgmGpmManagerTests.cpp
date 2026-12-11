@@ -282,7 +282,7 @@ SCENARIO("DcgmGpmManager: watch intervals and validation paths are explicit")
         {
             double value      = 12.0;
             auto const result = entity.GetLatestSample(
-                nvmlDriver, SafeNvmlHandle {}, nullptr, value, DCGM_FI_MAX_FIELDS, OneSecond());
+                nvmlDriver, SafeNvmlHandle {}, nullptr, value, DCGM_FI_SYSTEM_FIELD_MAX_IDS, OneSecond());
 
             THEN("the unknown field is rejected and the output is blanked")
             {
@@ -321,7 +321,7 @@ SCENARIO("DcgmGpmManager: cached sample paths avoid hardware dependencies")
         NvmlTaskRunner nvmlDriver;
         DcgmWatcher watcher(DcgmWatcherTypeClient, 6100);
         double value = 12.0;
-        entity.AddWatcher(DCGM_FI_PROF_NVLINK_TX_BYTES, watcher, OneSecond(), OneMinute(), 0);
+        entity.AddWatcher(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, watcher, OneSecond(), OneMinute(), 0);
         entity.m_gpmSamples.emplace(OneSecond(), entity.reuseOrAllocateSample());
 
         WHEN("the latest sample is requested before the update interval elapses")
@@ -331,7 +331,7 @@ SCENARIO("DcgmGpmManager: cached sample paths avoid hardware dependencies")
                                          SafeNvmlHandle {},
                                          nullptr,
                                          value,
-                                         DCGM_FI_PROF_NVLINK_TX_BYTES,
+                                         DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND,
                                          OneSecond() + DcgmNs::Timelib::ToLegacyTimestamp(c_cachedSampleOffset));
 
             THEN("the GPU-level metadata is accepted for the LINK overload")
@@ -423,9 +423,13 @@ SCENARIO("DcgmGpmManager: canonical NVLink LINK fields reject malformed entities
                 CAPTURE(link.raw);
                 TestDcgmGpmManagerEntity entity({ DCGM_FE_LINK, link.raw });
                 double value = 12.0;
-                entity.AddWatcher(DCGM_FI_PROF_NVLINK_TX_BYTES, watcher, OneSecond(), OneMinute(), 0);
-                CHECK(entity.GetLatestSample(
-                          nvmlDriver, SafeNvmlHandle {}, nullptr, value, DCGM_FI_PROF_NVLINK_TX_BYTES, OneSecond())
+                entity.AddWatcher(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, watcher, OneSecond(), OneMinute(), 0);
+                CHECK(entity.GetLatestSample(nvmlDriver,
+                                             SafeNvmlHandle {},
+                                             nullptr,
+                                             value,
+                                             DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND,
+                                             OneSecond())
                       == DCGM_ST_NO_DATA);
                 CHECK(value == DCGM_FP64_BLANK);
             }

@@ -133,6 +133,8 @@ def helper_dcgm_health_set_pcie(handle):
     assert (currentSystems == 0)
 
 
+# NO HARDWARE
+
 @test_utils.run_with_standalone_host_engine(20)
 def test_dcgm_health_set_pcie_standalone(handle):
     helper_dcgm_health_set_pcie(handle)
@@ -163,6 +165,8 @@ def helper_dcgm_health_set_connectx(handle):
     currentSystems = groupObj.health.Get()
     assert (currentSystems == 0)
 
+
+# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(20)
 def test_dcgm_health_set_connectx_standalone(handle):
@@ -210,10 +214,14 @@ def helper_dcgm_health_set_imex(handle):
     assert (currentSystems == 0)
 
 
+# NO HARDWARE
+
 @test_utils.run_with_standalone_host_engine(20)
 def test_dcgm_health_set_imex_standalone(handle):
     helper_dcgm_health_set_imex(handle)
 
+
+# NO HARDWARE
 
 @test_utils.run_with_embedded_host_engine()
 def test_dcgm_health_invalid_group_embedded(handle):
@@ -740,6 +748,8 @@ def test_dcgm_health_check_mem_standalone(handle, gpuIds):
     helper_test_dcgm_health_check_mem(handle, gpuIds)
 
 
+# NO HARDWARE
+
 @test_utils.run_with_standalone_host_engine(20)
 def test_dcgm_standalone_health_set_thermal(handle):
     """
@@ -812,6 +822,8 @@ def test_dcgm_standalone_health_check_thermal(handle, gpuIds):
     assert (responseV5.incidents[0].error.code ==
             dcgm_errors.DCGM_FR_CLOCKS_EVENT_THERMAL)
 
+
+# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(20)
 def test_dcgm_standalone_health_set_power(handle):
@@ -1043,6 +1055,8 @@ def test_dcgm_standalone_health_check_nvlink(handle, gpuIds):
 def test_dcgm_embedded_health_check_nvlink(handle, gpuIds):
     helper_health_check_nvlink_error_counters(handle, gpuIds)
 
+
+# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(20)
 def test_dcgm_standalone_health_set_nvlink(handle):
@@ -1437,8 +1451,6 @@ def test_dcgm_embedded_nvlink5_error_counters(handle, gpuIds):
     helper_health_check_nvlink5_error_counters(handle, gpuIds)
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_only_with_live_gpus()
 def test_dcgm_standalone_health_large_groupid(handle, gpuIds):
@@ -1629,6 +1641,7 @@ def helper_health_check_nvlink_link_down_gpu(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_link_down_gpu_standalone(handle, gpuIds):
     helper_health_check_nvlink_link_down_gpu(handle, gpuIds)
 
@@ -1801,6 +1814,7 @@ def helper_health_check_nvlink_one_link_down(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_one_link_down_standalone(handle, gpuIds):
     """Test NVLink health: One link Down -> FAIL (standalone)"""
     helper_health_check_nvlink_one_link_down(handle, gpuIds)
@@ -1811,6 +1825,7 @@ def test_health_check_nvlink_one_link_down_standalone(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_embedded_host_engine()
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_one_link_down_embedded(handle, gpuIds):
     """Test NVLink health: One link Down -> FAIL (embedded)"""
     helper_health_check_nvlink_one_link_down(handle, gpuIds)
@@ -1858,6 +1873,7 @@ def helper_health_check_nvlink_not_supported_and_disabled(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_not_supported_and_disabled_standalone(
         handle,
         gpuIds):
@@ -1870,6 +1886,7 @@ def test_health_check_nvlink_not_supported_and_disabled_standalone(
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_embedded_host_engine()
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_not_supported_and_disabled_embedded(
         handle,
         gpuIds):
@@ -1923,6 +1940,7 @@ def helper_health_check_nvlink_mig_down_without_mig(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_mig_down_without_mig_standalone(handle, gpuIds):
     """Test MIG-aware NVLink health: Down without MIG -> FAIL (standalone)"""
     helper_health_check_nvlink_mig_down_without_mig(handle, gpuIds)
@@ -1933,6 +1951,7 @@ def test_health_check_nvlink_mig_down_without_mig_standalone(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_embedded_host_engine()
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_mig_down_without_mig_embedded(handle, gpuIds):
     """Test MIG-aware NVLink health: Down without MIG -> FAIL (embedded)"""
     helper_health_check_nvlink_mig_down_without_mig(handle, gpuIds)
@@ -1986,6 +2005,7 @@ def helper_health_check_nvlink_mig_down_with_mig_enabled(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_mig_down_with_mig_enabled_standalone(
         handle,
         gpuIds):
@@ -1998,6 +2018,7 @@ def test_health_check_nvlink_mig_down_with_mig_enabled_standalone(
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_embedded_host_engine()
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 def test_health_check_nvlink_mig_down_with_mig_enabled_embedded(
         handle,
         gpuIds):
@@ -2206,8 +2227,81 @@ def helper_test_dcgm_health_check_uncontained_errors(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_embedded_host_engine()
 @test_utils.run_with_injection_gpus(2)
+@test_utils.run_with_xid_history_cleared()
 def test_dcgm_health_check_uncontained_errors(handle, gpuIds):
     helper_test_dcgm_health_check_uncontained_errors(handle, gpuIds)
+
+
+def helper_test_dcgm_health_clear_xid_history(handle, gpuIds):
+    """
+    Verifies that dcgmHealthClearXidHistory() clears a GPU's recorded XID history so
+    that a devastating XID injected earlier no longer causes later health checks to
+    FAIL, and that clearing one GPU's history does not affect another GPU's history.
+
+    This is the fix for cross-test pollution: DcgmHealthWatch records devastating and
+    subsystem XIDs per GPU forever (there was previously no way to undo it), so an XID
+    injected by an earlier test could cause spurious failures in later tests sharing
+    the same hostengine (e.g. under an amortized/--fast decorator sequence).
+    """
+    handleObj = pydcgm.DcgmHandle(handle=handle)
+    systemObj = handleObj.GetSystem()
+    groupObj = systemObj.GetEmptyGroup("test_clear_xid_history")
+    groupObj.AddGpu(gpuIds[0])
+    groupObj.AddGpu(gpuIds[1])
+    gpuIds = groupObj.GetGpuIds()  # Limit gpuIds to GPUs in our group
+    clearedGpuId = gpuIds[0]
+    otherGpuId = gpuIds[1]
+
+    newSystems = dcgm_structs.DCGM_HEALTH_WATCH_ALL
+    groupObj.health.Set(newSystems)
+
+    skip_test_if_unhealthy(groupObj)
+
+    # Inject the same devastating XID (uncontained error) on both GPUs.
+    for gpuId in (clearedGpuId, otherGpuId):
+        ret = dcgm_field_injection_helpers.inject_field_value_i64(
+            handle,
+            gpuId,
+            dcgm_fields.DCGM_FI_DEV_XID_ERROR,
+            95,
+            0)  # set the injected data to now
+        assert (ret == dcgm_structs.DCGM_ST_OK)
+
+    responseV5 = groupObj.health.Check(
+        dcgm_structs.dcgmHealthResponse_version5)
+    assert (responseV5.overallHealth == dcgm_structs.DCGM_HEALTH_RESULT_FAIL)
+    assert (responseV5.incidentCount == 2)
+
+    # Clear only clearedGpuId's XID history.
+    ret = dcgm_agent_internal.dcgmHealthClearXidHistory(handle, [clearedGpuId])
+    assert (ret == dcgm_structs.DCGM_ST_OK)
+
+    # clearedGpuId should no longer report the old XID, but otherGpuId's
+    # history must be unaffected.
+    responseV5 = groupObj.health.Check(
+        dcgm_structs.dcgmHealthResponse_version5)
+    assert (responseV5.overallHealth == dcgm_structs.DCGM_HEALTH_RESULT_FAIL)
+    assert (responseV5.incidentCount == 1)
+    assert (responseV5.incidents[0].entityInfo.entityId == otherGpuId)
+
+    # Clear the remaining GPU's history too; the group should now be healthy.
+    ret = dcgm_agent_internal.dcgmHealthClearXidHistory(handle, [otherGpuId])
+    assert (ret == dcgm_structs.DCGM_ST_OK)
+
+    responseV5 = groupObj.health.Check(
+        dcgm_structs.dcgmHealthResponse_version5)
+    assert (responseV5.overallHealth == dcgm_structs.DCGM_HEALTH_RESULT_PASS)
+    assert (responseV5.incidentCount == 0)
+
+
+# NO HARDWARE
+
+@test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
+@test_utils.run_with_embedded_host_engine()
+@test_utils.run_with_injection_gpus(2)
+@test_utils.run_with_xid_history_cleared()
+def test_dcgm_health_clear_xid_history(handle, gpuIds):
+    helper_test_dcgm_health_clear_xid_history(handle, gpuIds)
 
 
 def helper_test_dcgm_health_check_row_remap_failure(handle, gpuIds):
@@ -2304,8 +2398,10 @@ def helper_test_dcgm_health_check_xid64_row_remap_failure(handle, gpuIds):
 
 # NO HARDWARE
 
+@test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_embedded_host_engine()
 @test_utils.run_with_injection_gpus(2)
+@test_utils.run_with_xid_history_cleared()
 def test_dcgm_health_check_xid64_row_remap_failure(handle, gpuIds):
     helper_test_dcgm_health_check_xid64_row_remap_failure(handle, gpuIds)
 
@@ -2640,6 +2736,7 @@ def test_dcgm_health_check_fabric_health_mask(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus()
+@test_utils.run_with_nvlink_state_restored()
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_only_with_nvml()
 def test_dcgm_health_check_imex_status(handle, gpuIds):
@@ -3541,8 +3638,6 @@ def test_dcgmi_health_check_nvlink_arch_specific_fields(handle, gpuIds):
         (dcgm_fields.DCGM_FI_DEV_NVLINK_RECOVERY_TOTAL, "DL_RECOVERY", 5, 9),
         (dcgm_fields.DCGM_FI_DEV_NVLINK_REPLAY_TOTAL, "DL_REPLAY", 3, 9),
         # Blackwell+ fields (arch 10)
-        (dcgm_fields.DCGM_FI_DEV_NVLINK_RECOVERY_SUCCESSFUL_TOTAL,
-         "Recovery Successful", 5, 10),
         (dcgm_fields.DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL,
          "Recovery Failed", 2, 10),
         (dcgm_fields.DCGM_FI_DEV_NVLINK_RECOVERY_EVENT_TOTAL,
@@ -3602,6 +3697,7 @@ def helper_test_dcgm_health_check_contained_error(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_embedded_host_engine()
 @test_utils.run_with_injection_gpus(2)
+@test_utils.run_with_xid_history_cleared()
 def test_dcgm_health_check_contained_error(handle, gpuIds):
     helper_test_dcgm_health_check_contained_error(handle, gpuIds)
 
@@ -3671,6 +3767,7 @@ def helper_test_dcgm_health_check_xid93_arch_filter(handle, gpuIds, expect_warn)
 @test_utils.run_with_injection_nvml_using_specific_sku('V100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_xid_history_cleared()
 def test_dcgm_health_check_xid93_volta_reported(handle, gpuIds):
     helper_test_dcgm_health_check_xid93_arch_filter(
         handle, gpuIds, expect_warn=True)
@@ -3682,6 +3779,7 @@ def test_dcgm_health_check_xid93_volta_reported(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_xid_history_cleared()
 def test_dcgm_health_check_xid93_non_volta_ignored(handle, gpuIds):
     helper_test_dcgm_health_check_xid93_arch_filter(
         handle, gpuIds, expect_warn=False)

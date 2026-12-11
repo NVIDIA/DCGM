@@ -54,12 +54,13 @@ public:
         // Timeout for reservations before automatic release
         static constexpr std::chrono::milliseconds RESERVATION_TIMEOUT_MS { std::chrono::minutes(1) };
 
-        // Latency of the mnubergemm process on when it starts time_to_run timing counter
-        static constexpr std::chrono::seconds STARTUP_LATENCY { 60 };
+        // Default allowance between process start and the start of time_to_run, used when a runner
+        // does not declare its own startup allowance
+        static constexpr std::chrono::seconds DEFAULT_STARTUP_ALLOWANCE_SEC { 60 };
 
         // Default timeout for process execution before termination
         static constexpr std::chrono::milliseconds PROCESS_EXECUTION_TIMEOUT_MS {
-            MnDiagConstants::DEFAULT_TIME_TO_RUN_SECONDS + STARTUP_LATENCY
+            MnDiagConstants::DEFAULT_TIME_TO_RUN_SECONDS + DEFAULT_STARTUP_ALLOWANCE_SEC
         };
     };
 
@@ -137,18 +138,24 @@ public:
     dcgmReturn_t TryGetDetectedMpiPid();
 
     /**
-     * Set the time to run for the diagnostic
+     * Set the process execution timeout to @p timeToRun plus @p startupAllowance.
      *
-     * @param timeoutInSeconds The timeout for the process execution.
-     * @param keepReserved Keep resources reserved for the same duration while no process is detected.
+     * @param[in] timeToRun        The diagnostic run time.
+     * @param[in] startupAllowance Time allowed between process start and the start of @p timeToRun.
+     * @param[in] keepReserved     Keep resources reserved for the execution timeout while no process is detected;
+     *                             otherwise restore the baseline reservation timeout.
      */
-    void SetProcessExecutionTimeout(std::chrono::seconds timeoutInSeconds, bool keepReserved = false)
+    void SetProcessExecutionTimeout(std::chrono::seconds timeToRun,
+                                    std::chrono::seconds startupAllowance,
+                                    bool keepReserved)
     {
         DcgmLockGuard lg(&m_mutex);
-        m_processExecutionTimeout = std::chrono::milliseconds(timeoutInSeconds + TimeoutValues::STARTUP_LATENCY);
+        m_processExecutionTimeout = std::chrono::milliseconds(timeToRun + startupAllowance);
         m_reservationTimeout      = keepReserved ? m_processExecutionTimeout : m_baselineReservationTimeout;
-        log_debug("Set StateMachine's process execution timeout to {} seconds",
-                  std::chrono::duration_cast<std::chrono::seconds>(m_processExecutionTimeout).count());
+        log_info("Set process execution timeout to {} s (time_to_run {} s + startup allowance {} s)",
+                 std::chrono::duration_cast<std::chrono::seconds>(m_processExecutionTimeout).count(),
+                 timeToRun.count(),
+                 startupAllowance.count());
     }
 
     /**

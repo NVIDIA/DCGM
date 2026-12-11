@@ -18,6 +18,7 @@
 #include "DcgmProtocol.h"
 
 #include <DcgmEntityTypes.hpp>
+#include <DcgmErrorThresholds.hpp>
 #include <DcgmWatchTable.h>
 #include <dcgm_core_communication.h>
 #include <dcgm_module_structs.h>
@@ -309,6 +310,15 @@ public:
      */
     dcgmReturn_t VerifyAndUpdateGroupId(unsigned int *groupId) const;
 
+    /**
+     * Get the configured hostengine logging destination.
+     *
+     * @param[out] logFile Absolute log pathname or "-" for console logging on success.
+     * @return DCGM_ST_OK on success; DCGM_ST_BADPARAM if no destination is initialized;
+     *         another DCGM status if the core request fails.
+     */
+    dcgmReturn_t GetConfiguredLogFilePath(std::string &logFile) const;
+
     DcgmLoggingSeverity_t GetLoggerSeverity(loggerCategory_t logger = BASE_LOGGER) const;
 
     /**
@@ -420,15 +430,6 @@ public:
     dcgmReturn_t GetServiceAccount(std::string &serviceAccount) const;
 
     /**
-     * Get the absolute pathname of the configured hostengine file log.
-     *
-     * @param[out] logFile Configured log pathname on success.
-     * @return DCGM_ST_OK on success; DCGM_ST_BADPARAM if no file log is configured;
-     *         another DCGM status if the core request fails.
-     */
-    dcgmReturn_t GetConfiguredLogFilePath(std::string &logFile) const;
-
-    /**
      * @brief Reserve resources for a module
      * @param[out] token Token for the reservation, used to free resources
      * @return DCGM_ST_OK if successful, DCGM_ST_IN_USE if resources are already reserved
@@ -529,6 +530,28 @@ public:
      * @return DCGM_ST_OK on success, DCGM_ST_* error code otherwise
      */
     dcgmReturn_t GetCudaComputeCapabilityMajorVersion(dcgm_field_eid_t entityId, int &arch);
+
+    /**
+     * Provides the error thresholds the hostengine loaded at startup.
+     *
+     * @param[out] thresholds   Every loaded threshold. Replaced on success, left unchanged on failure.
+     *
+     * @return DCGM_ST_OK on success.
+     *         DCGM_ST_INSUFFICIENT_SIZE when the hostengine holds more thresholds, more field ids for a
+     *         threshold, or a longer threshold name than the response can carry.
+     *         DCGM_ST_VER_MISMATCH when the hostengine does not recognize the request version.
+     *         Any other error the hostengine reports.
+     */
+    dcgmReturn_t GetErrorThresholds(std::vector<DcgmNs::ErrorThresholds::Threshold> &thresholds) const;
+
+    /**
+     * Checksum of the DCGM error-threshold YAML file the hostengine loaded.
+     *
+     * @param[out] checksum   The checksum of the loaded file.
+     *
+     * @return DCGM_ST_OK on success, or the error reported by the core.
+     */
+    dcgmReturn_t GetErrorThresholdsChecksum(std::string &checksum) const;
 
 private:
     dcgmCoreCallbacks_t m_coreCallbacks;

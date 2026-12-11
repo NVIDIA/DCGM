@@ -16,11 +16,11 @@
 #include "DcgmGroup.h"
 
 #include <DcgmLogging.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <cstring>
 
-DcgmGroup::DcgmGroup(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+DcgmGroup::DcgmGroup(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_groupId(0)
     , m_handle(0)
     , m_info(std::make_unique<dcgmGroupInfo_t>())
@@ -68,7 +68,7 @@ dcgmReturn_t DcgmGroup::Init(dcgmHandle_t handle, const std::string &groupNameSt
 
     snprintf(groupName, sizeof(groupName), "%s", groupNameStr.c_str());
 
-    return m_dcgmOps->dcgmGroupCreate(m_handle, DCGM_GROUP_EMPTY, groupName, &m_groupId);
+    return m_dcgmOps.dcgmGroupCreate(m_handle, DCGM_GROUP_EMPTY, groupName, &m_groupId);
 }
 
 dcgmReturn_t DcgmGroup::Init(dcgmHandle_t handle, const std::string &groupName, const std::vector<unsigned int> &gpuIds)
@@ -94,7 +94,7 @@ dcgmReturn_t DcgmGroup::Init(dcgmHandle_t handle, const std::string &groupName, 
             if ((ret = AddGpu(gpuIds[i])) != DCGM_ST_OK)
             {
                 // Don't return with a partially created group
-                m_dcgmOps->dcgmGroupDestroy(m_handle, m_groupId);
+                m_dcgmOps.dcgmGroupDestroy(m_handle, m_groupId);
                 break;
             }
         }
@@ -121,7 +121,7 @@ dcgmReturn_t DcgmGroup::AddGpu(unsigned int gpuId)
     // Mark that we need to refresh group information
     m_info->version = 0;
 
-    return m_dcgmOps->dcgmGroupAddDevice(m_handle, m_groupId, gpuId);
+    return m_dcgmOps.dcgmGroupAddDevice(m_handle, m_groupId, gpuId);
 }
 
 dcgmReturn_t DcgmGroup::Cleanup()
@@ -134,7 +134,7 @@ dcgmReturn_t DcgmGroup::Cleanup()
     dcgmReturn_t ret = FieldGroupDestroy();
     dcgmReturn_t tmp;
 
-    tmp = m_dcgmOps->dcgmGroupDestroy(m_handle, m_groupId);
+    tmp = m_dcgmOps.dcgmGroupDestroy(m_handle, m_groupId);
     if (tmp == DCGM_ST_OK)
     {
         m_groupId       = 0;
@@ -158,7 +158,7 @@ dcgmReturn_t DcgmGroup::RefreshGroupInfo()
     }
 
     m_info->version  = dcgmGroupInfo_version;
-    dcgmReturn_t ret = m_dcgmOps->dcgmGroupGetInfo(m_handle, m_groupId, m_info.get());
+    dcgmReturn_t ret = m_dcgmOps.dcgmGroupGetInfo(m_handle, m_groupId, m_info.get());
     if (ret != DCGM_ST_OK)
         m_info->version = 0;
 
@@ -182,7 +182,7 @@ dcgmReturn_t DcgmGroup::GetConfig(dcgmConfig_t current[], unsigned int maxSize, 
         return DCGM_ST_INSUFFICIENT_SIZE;
     }
 
-    ret = m_dcgmOps->dcgmStatusCreate(&stHandle);
+    ret = m_dcgmOps.dcgmStatusCreate(&stHandle);
 
     if (ret != DCGM_ST_OK)
     {
@@ -192,12 +192,12 @@ dcgmReturn_t DcgmGroup::GetConfig(dcgmConfig_t current[], unsigned int maxSize, 
 
     actualSize = m_info->count;
     for (unsigned int i = 0; i < actualSize; i++)
-        current[i].version = dcgmConfig_version1;
+        current[i].version = dcgmConfig_version;
 
-    ret = m_dcgmOps->dcgmConfigGet(m_handle, m_groupId, DCGM_CONFIG_CURRENT_STATE, actualSize, current, stHandle);
+    ret = m_dcgmOps.dcgmConfigGet(m_handle, m_groupId, DCGM_CONFIG_CURRENT_STATE, actualSize, current, stHandle);
 
     // Ignore the return
-    m_dcgmOps->dcgmStatusDestroy(stHandle);
+    m_dcgmOps.dcgmStatusDestroy(stHandle);
 
     return ret;
 }
@@ -227,7 +227,7 @@ dcgmReturn_t DcgmGroup::FieldGroupDestroy()
 
     if (m_fieldGroup != nullptr)
     {
-        if (auto const ret = m_dcgmOps->dcgmUnwatchFields(m_handle, m_groupId, m_fieldGroup->GetFieldGroupId());
+        if (auto const ret = m_dcgmOps.dcgmUnwatchFields(m_handle, m_groupId, m_fieldGroup->GetFieldGroupId());
             ret != DCGM_ST_OK)
         {
             log_error("Failed to unwatch fields for group {}: ({}) {}", m_groupId, ret, errorString(ret));
@@ -257,7 +257,7 @@ dcgmReturn_t DcgmGroup::WatchFields(long long frequency, double keepAge)
         return DCGM_ST_BADPARAM;
     }
 
-    return m_dcgmOps->dcgmWatchFields(m_handle, m_groupId, m_fieldGroup->GetFieldGroupId(), frequency, keepAge, 0);
+    return m_dcgmOps.dcgmWatchFields(m_handle, m_groupId, m_fieldGroup->GetFieldGroupId(), frequency, keepAge, 0);
 }
 
 dcgmReturn_t DcgmGroup::GetValuesSince(long long timestamp,
@@ -273,6 +273,6 @@ dcgmReturn_t DcgmGroup::GetValuesSince(long long timestamp,
     if (nextTs == nullptr)
         nextTs = &dummyTs;
 
-    return m_dcgmOps->dcgmGetValuesSince_v2(
+    return m_dcgmOps.dcgmGetValuesSince_v2(
         m_handle, m_groupId, m_fieldGroup->GetFieldGroupId(), timestamp, nextTs, checker, userData);
 }

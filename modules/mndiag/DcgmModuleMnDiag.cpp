@@ -29,7 +29,7 @@ static_assert(sizeof(dcgm_mndiag_msg_run_v2) <= DCGM_PROTO_MAX_MESSAGE_SIZE,
 DcgmModuleMnDiag::DcgmModuleMnDiag(dcgmCoreCallbacks_t &dcc)
     : DcgmModuleWithCoreProxy(dcc)
 {
-    m_mnDiagManager = std::make_unique<DcgmMnDiagManager>(dcc, m_dcgmOps.AsAnyPtr());
+    m_mnDiagManager = std::make_unique<DcgmMnDiagManager>(dcc, m_dcgmOps.AsAnyRef());
 }
 
 DcgmModuleMnDiag::~DcgmModuleMnDiag() = default;
@@ -78,12 +78,24 @@ dcgmReturn_t DcgmModuleMnDiag::ProcessHeadNodeMsg(dcgm_module_command_header_t *
             }
 
             // Pass both parameters and response to RunHeadNode
-            result = m_mnDiagManager->HandleRunHeadNode(msg->params, msg->effectiveUid, msg->response);
+            result = m_mnDiagManager->HandleRunHeadNode(
+                msg->params, msg->effectiveUid, msg->response, msg->header.connectionId);
             break;
         }
 
         case DCGM_MNDIAG_SR_STOP:
         {
+            if (moduleCommand->length < sizeof(dcgm_mndiag_msg_stop_t))
+            {
+                log_error("Stop message too small ({} < {})", moduleCommand->length, sizeof(dcgm_mndiag_msg_stop_t));
+                return DCGM_ST_BADPARAM;
+            }
+            auto *msg = reinterpret_cast<dcgm_mndiag_msg_stop_t *>(moduleCommand);
+            result    = CheckVersion(&msg->header, dcgm_mndiag_msg_stop_version);
+            if (result != DCGM_ST_OK)
+            {
+                return result;
+            }
             result = m_mnDiagManager->StopHeadNode();
             break;
         }
@@ -206,6 +218,25 @@ dcgmReturn_t DcgmModuleMnDiag::ProcessCoreMessage(dcgm_module_command_header_t *
             bool isPaused = ((dcgm_core_msg_pause_resume_v1 *)moduleCommand)->pause;
             log_info("Received Pause/Resume message: {}", isPaused);
             m_isPaused.store(isPaused, std::memory_order_relaxed);
+            break;
+        }
+
+        case DCGM_CORE_SR_CLIENT_DISCONNECT:
+        {
+            if (moduleCommand->length < sizeof(dcgm_core_msg_client_disconnect_t))
+            {
+                log_error("Client disconnect message too small ({} < {})",
+                          moduleCommand->length,
+                          sizeof(dcgm_core_msg_client_disconnect_t));
+                return DCGM_ST_BADPARAM;
+            }
+            auto *msg = reinterpret_cast<dcgm_core_msg_client_disconnect_t *>(moduleCommand);
+            result    = CheckVersion(&msg->header, dcgm_core_msg_client_disconnect_version);
+            if (result != DCGM_ST_OK)
+            {
+                return result;
+            }
+            result = m_mnDiagManager->HandleClientDisconnect(msg->connectionId);
             break;
         }
 

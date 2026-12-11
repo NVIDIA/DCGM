@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -87,6 +87,35 @@ void Uint64Data::BufferAdd(dcgm_field_entity_group_t entityGroupId,
 }
 
 std::string Uint64Data::Str(void) const
+{
+    std::ostringstream os;
+
+    os << value;
+
+    return os.str();
+}
+
+/**
+ * DoubleData implementation.
+ */
+DoubleData::DoubleData(void)
+    : value(DCGM_FP64_BLANK)
+{}
+
+DoubleData::DoubleData(double value)
+    : value(value)
+{}
+
+void DoubleData::BufferAdd(dcgm_field_entity_group_t entityGroupId,
+                           dcgm_field_eid_t entityId,
+                           unsigned short fieldId,
+                           timelib64_t now,
+                           DcgmFvBuffer &buf) const
+{
+    buf.AddDoubleValue(entityGroupId, entityId, fieldId, value, now, DCGM_ST_OK);
+}
+
+std::string DoubleData::Str(void) const
 {
     std::ostringstream os;
 

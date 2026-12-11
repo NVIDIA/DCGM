@@ -1,0 +1,17 @@
+spec: dcgm-error-thresholds-v1
+version: "1.0"
+common_thresholds:
+  volatile_dbe:
+    GT:
+      value: 0
+      field_id: DCGM_FI_DEV_ECC_DBE_VOL_TOTAL
+    metadata:
+      system: memory
+      severity: isolate
+  volatile_dbe:
+    GT:
+      value: 5
+      field_id: DCGM_FI_DEV_ECC_DBE_VOL_TOTAL
+    metadata:
+      system: nvlink
+      severity: reset

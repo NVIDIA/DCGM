@@ -78,7 +78,7 @@ dcgmReturn_t DcgmiTest::IntrospectCache(dcgmHandle_t mDcgmHandle,
     if (isGroup)
     {
         stNvcmGroupInfo->version = dcgmGroupInfo_version;
-        result = m_dcgmOps->dcgmGroupGetInfo(mDcgmHandle, (dcgmGpuGrp_t)(long long)gpuId, stNvcmGroupInfo.get());
+        result = m_dcgmOps.dcgmGroupGetInfo(mDcgmHandle, (dcgmGpuGrp_t)(long long)gpuId, stNvcmGroupInfo.get());
         if (DCGM_ST_OK != result)
         {
             std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -119,7 +119,7 @@ dcgmReturn_t DcgmiTest::IntrospectCache(dcgmHandle_t mDcgmHandle,
         fieldInfo.entityId      = (unsigned int)(uintptr_t)gpuIds[i];
         fieldInfo.entityGroupId = DCGM_FE_GPU;
 
-        result = m_dcgmOps->dcgmGetCacheManagerFieldInfo(mDcgmHandle, &fieldInfo);
+        result = m_dcgmOps.dcgmGetCacheManagerFieldInfo(mDcgmHandle, &fieldInfo);
 
         if (DCGM_ST_OK != result)
         {
@@ -169,7 +169,7 @@ dcgmReturn_t DcgmiTest::InjectCache(dcgmHandle_t mDcgmHandle,
     }
 
     // inject field value
-    result = m_dcgmOps->dcgmInjectFieldValue(mDcgmHandle, gpuId, &injectFieldValue);
+    result = m_dcgmOps.dcgmInjectFieldValue(mDcgmHandle, gpuId, &injectFieldValue);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to inject info. Return: " << errorString(result) << std::endl;
@@ -314,7 +314,7 @@ dcgmReturn_t DcgmiTest::HelperParseForFieldId(std::string const &str, unsigned s
     fieldGroupInfo.version      = dcgmFieldGroupInfo_version;
     fieldGroupInfo.fieldGroupId = fieldGroupId;
 
-    dcgmReturn_t const dcgmReturn = m_dcgmOps->dcgmFieldGroupGetInfo(dcgmHandle, &fieldGroupInfo);
+    dcgmReturn_t const dcgmReturn = m_dcgmOps.dcgmFieldGroupGetInfo(dcgmHandle, &fieldGroupInfo);
     if (dcgmReturn != DCGM_ST_OK)
     {
         log_error(
@@ -361,7 +361,7 @@ IntrospectCache::IntrospectCache(std::string hostname,
                                  unsigned int groupId,
                                  std::string fieldId,
                                  bool isGroup,
-                                 DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                 DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , adminObj(dcgmOps)
     , mGpuId(groupId)
@@ -390,7 +390,7 @@ InjectCache::InjectCache(std::string hostname,
                          std::string fieldId,
                          unsigned int secondsInFuture,
                          std::string injectValue,
-                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                         DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , adminObj(dcgmOps)
     , mGId(gpuId)
@@ -412,8 +412,8 @@ dcgmReturn_t ModulesPauseResume::DoExecuteConnected()
 {
     auto const *action = m_pause ? "pause" : "resume";
     log_debug("Executing {} command", action);
-    if (auto const ret = m_pause ? m_dcgmOps->dcgmPauseTelemetryForDiag(m_dcgmHandle)
-                                 : m_dcgmOps->dcgmResumeTelemetryForDiag(m_dcgmHandle);
+    if (auto const ret = m_pause ? m_dcgmOps.dcgmPauseTelemetryForDiag(m_dcgmHandle)
+                                 : m_dcgmOps.dcgmResumeTelemetryForDiag(m_dcgmHandle);
         ret != DCGM_ST_OK)
     {
         log_error("Error: unable to execute {} command: ({}){}", action, ret, errorString(ret));
@@ -427,7 +427,7 @@ dcgmReturn_t ModulesPauseResume::DoExecuteConnected()
     return DCGM_ST_OK;
 }
 
-ModulesPauseResume::ModulesPauseResume(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+ModulesPauseResume::ModulesPauseResume(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , m_pause(pause)
 {

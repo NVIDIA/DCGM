@@ -19,7 +19,7 @@
 
 #include <DcgmError.h>
 #include <DcgmMutex.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <DcgmRecorder.h>
 #include <DcgmUtilities.h>
@@ -36,7 +36,7 @@ namespace DcgmNs::Nvvs::Plugins::NVBandwidth
 class NVBandwidthPlugin : public Plugin
 {
 public:
-    NVBandwidthPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon *nvvsCommon);
+    NVBandwidthPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon &nvvsCommon);
     ~NVBandwidthPlugin();
 
     /*************************************************************************/

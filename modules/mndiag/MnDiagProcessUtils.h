@@ -26,6 +26,7 @@ Common helper functions and classes relating to DCGM Multi Node GPU Diagnostics
 #include <atomic>
 #include <chrono>
 #include <dcgm_structs.h>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -93,5 +94,25 @@ public:
  * @return Vector of pairs containing PID and process name
  */
 std::vector<std::pair<pid_t, std::string>> GetMpiProcessInfo(CommandExecutor *executor = nullptr);
+
+/** Find SSH zombie processes that are children of the current process.
+ *
+ * Scans the proc filesystem to identify zombie processes with "ssh" in their
+ * command name that are direct children of the calling process.
+ *
+ * @param[in] procPath Path to the proc filesystem (defaults to "/proc").
+ * @return Vector of PIDs of SSH zombie processes.
+ */
+std::vector<pid_t> FindSshZombieProcesses(std::filesystem::path const &procPath = "/proc");
+
+/** Reap orphaned SSH processes that were left behind by mpirun.
+ *
+ * Since nv-hostengine is a subreaper, when mpirun exits, its SSH child processes
+ * become orphaned and get reparented to nv-hostengine. This function finds and
+ * reaps these orphaned processes to prevent zombie accumulation.
+ *
+ * @param[in] procPath Path to the proc filesystem (defaults to "/proc").
+ */
+void ReapOrphanedSshProcesses(std::filesystem::path const &procPath = "/proc");
 
 } // namespace DcgmNs::Common::ProcessUtils

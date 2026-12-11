@@ -54,13 +54,13 @@ dcgmFieldGroupInfo_t MakeFieldGroupInfo(dcgmFieldGrp_t id,
 struct FieldGroupTestFixture
 {
     FieldGroupTestFixture()
-        : dcgmOps(&mockDcgmOps)
+        : dcgmOps(mockDcgmOps)
     {
         mockDcgmOps.m_fieldGroupState.nextFieldGroupId = 12;
     }
 
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
 };
 
 } //namespace

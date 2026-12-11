@@ -58,14 +58,26 @@ int DcgmFieldGetAllFieldIds(std::vector<unsigned short> &fieldIds);
 /********************************************************************************/
 
 /**
- * Memory utilization samples
+ * Memory utilization samples in percent.
+ * @deprecated Use DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO instead.
  */
 #define DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES 210
 
 /*
- * SM utilization samples
+ * SM utilization samples in percent.
+ * @deprecated Use DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO instead.
  */
 #define DCGM_FI_DEV_GPU_UTIL_SAMPLES 211
+
+/**
+ * Per-process memory utilization samples as a ratio (0.0-1.0), with the PID stored alongside each value.
+ */
+#define DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO 212
+
+/**
+ * Per-process SM utilization samples as a ratio (0.0-1.0), with the PID stored alongside each value.
+ */
+#define DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO 213
 
 /**
  * Graphics processes running on the GPU.
@@ -75,7 +87,7 @@ int DcgmFieldGetAllFieldIds(std::vector<unsigned short> &fieldIds);
 /**
  * Compute processes running on the GPU.
  */
-#define DCGM_FI_DEV_COMPUTE_PIDS 221
+#define DCGM_FI_DEV_GPU_COMPUTE_PIDS 221
 
 
 /********************************************************************************/
@@ -83,51 +95,70 @@ int DcgmFieldGetAllFieldIds(std::vector<unsigned short> &fieldIds);
 /********************************************************************************/
 
 /* Profiling field ID ranges */
-#define DCGM_FI_PROF_FIRST_ID DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO
-#define DCGM_FI_PROF_LAST_ID  DCGM_FI_PROF_FP16_CYCLES_ACTIVE_TOTAL
+#define DCGM_FI_PROF_FIELD_FIRST_ID DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO
+#define DCGM_FI_PROF_FIELD_LAST_ID  DCGM_FI_PROF_FP16_CYCLES_ACTIVE_TOTAL
 
 /*
  * Private compatibility IDs for NVLink profiling fields deprecated in DCGM 4.7.
  * Keep internal runtime support independent of the public DCGM_DEPRECATED symbols.
  */
-#define DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST 1040
-#define DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST  1075
-#define DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID    1532
-#define DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID    1533
+#define DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID 1040
+#define DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID  1075
+#define DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID       1532
+#define DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID       1533
+#define DCGM_FI_PROF_FIELD_CACHE_RATIO_FIRST_ID        DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO
+#define DCGM_FI_PROF_FIELD_CACHE_RATIO_LAST_ID         DCGM_FI_PROF_PEERMEM_CACHE_MISS_RATIO
+
+/* Profiling/GPM fields cannot be watched faster than 10Hz. */
+#define DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS 100000
 
 /* Sysmon field IDs */
-#define DCGM_FI_SYSMON_FIRST_ID DCGM_FI_DEV_CPU_UTIL_RATIO
-#define DCGM_FI_SYSMON_LAST_ID  DCGM_FI_DEV_CPU_MODEL
+#define DCGM_FI_SYSTEM_CPU_FIRST_ID DCGM_FI_DEV_CPU_UTIL_RATIO
+#define DCGM_FI_SYSTEM_CPU_LAST_ID  DCGM_FI_DEV_CPU_MODEL
+
+#define DCGM_FIELD_ID_IS_SYSMON_FIELD(fieldId)                                             \
+    (((fieldId) >= DCGM_FI_SYSTEM_CPU_FIRST_ID && (fieldId) <= DCGM_FI_SYSTEM_CPU_LAST_ID) \
+     || (fieldId) == DCGM_FI_DEV_CPU_CLOCK_HERTZ)
 
 /* Macro to get whether a given fieldId is a profiling field or not */
-#define DCGM_FIELD_ID_IS_PROF_FIELD(fieldId)                                   \
-    (((fieldId) >= DCGM_FI_PROF_FIRST_ID && (fieldId) <= DCGM_FI_PROF_LAST_ID) \
-     || ((fieldId) >= DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID                 \
-         && (fieldId) <= DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID))
+#define DCGM_FIELD_ID_IS_PROF_FIELD(fieldId)                                               \
+    (((fieldId) >= DCGM_FI_PROF_FIELD_FIRST_ID && (fieldId) <= DCGM_FI_PROF_FIELD_LAST_ID) \
+     || ((fieldId) >= DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID                             \
+         && (fieldId) <= DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID)                         \
+     || ((fieldId) >= DCGM_FI_PROF_FIELD_CACHE_RATIO_FIRST_ID && (fieldId) <= DCGM_FI_PROF_FIELD_CACHE_RATIO_LAST_ID))
+
+/* NvSwitch module ownership: historical 700-899 block plus fields allocated outside it.
+ * List every new NvSwitch field ID outside that block here; otherwise Core will
+ * poll it and the NvSwitch module will ignore it. */
+#define DCGM_FIELD_IS_NVSWITCH_MODULE_OWNED(fieldId)                                                               \
+    (((fieldId) >= DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID && (fieldId) <= DCGM_FI_SYSTEM_NVSWITCH_LAST_ID)               \
+     || (fieldId) == DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION                                                         \
+     || ((fieldId) >= DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS && (fieldId) <= DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL) \
+     || ((fieldId) >= DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL && (fieldId) <= DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL))
 
 /* PCIe throughput field range (returns MiB/s from NVML GPM). */
-#define DCGM_FI_PROF_PCIE_THROUGHPUT_FIRST DCGM_FI_PROF_PCIE_TX_BYTES
-#define DCGM_FI_PROF_PCIE_THROUGHPUT_LAST  DCGM_FI_PROF_PCIE_RX_BYTES
+#define DCGM_FI_PROF_PCIE_THROUGHPUT_FIRST_ID DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND
+#define DCGM_FI_PROF_PCIE_THROUGHPUT_LAST_ID  DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND
 
 /* NVLink aggregate throughput field range (returns MiB/s from NVML GPM). */
-#define DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_FIRST DCGM_FI_PROF_NVLINK_TX_BYTES
-#define DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_LAST  DCGM_FI_PROF_NVLINK_RX_BYTES
+#define DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_FIRST_ID DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND
+#define DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_LAST_ID  DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND
 
 /* Per-link NVLink throughput fields keyed by dcgm_link_t (returns MiB/s from NVML GPM). */
-#define DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_FIRST DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID
-#define DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_LAST  DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID
+#define DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_FIRST_ID DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID
+#define DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_LAST_ID  DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID
 
 /* C2C throughput field range (returns MiB/s from NVML GPM). */
-#define DCGM_FI_PROF_C2C_THROUGHPUT_FIRST DCGM_FI_PROF_C2C_TX_ALL_BYTES
-#define DCGM_FI_PROF_C2C_THROUGHPUT_LAST  DCGM_FI_PROF_C2C_RX_DATA_BYTES
+#define DCGM_FI_PROF_C2C_THROUGHPUT_FIRST_ID DCGM_FI_PROF_C2C_TX_BYTES_PER_SECOND
+#define DCGM_FI_PROF_C2C_THROUGHPUT_LAST_ID  DCGM_FI_PROF_C2C_RX_DATA_BYTES_PER_SECOND
 
 /* GPM INT64 fields that NVML returns in MiB/s and must be scaled to bytes before caching. */
-#define DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(fieldId)                                                      \
-    (((fieldId) >= DCGM_FI_PROF_PCIE_THROUGHPUT_FIRST && (fieldId) <= DCGM_FI_PROF_PCIE_THROUGHPUT_LAST) \
-     || ((fieldId) >= DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_FIRST                                           \
-         && (fieldId) <= DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_LAST)                                        \
-     || ((fieldId) >= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST                                        \
-         && (fieldId) <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST)                                     \
-     || ((fieldId) >= DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_FIRST                                      \
-         && (fieldId) <= DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_LAST)                                   \
-     || ((fieldId) >= DCGM_FI_PROF_C2C_THROUGHPUT_FIRST && (fieldId) <= DCGM_FI_PROF_C2C_THROUGHPUT_LAST))
+#define DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(fieldId)                                                            \
+    (((fieldId) >= DCGM_FI_PROF_PCIE_THROUGHPUT_FIRST_ID && (fieldId) <= DCGM_FI_PROF_PCIE_THROUGHPUT_LAST_ID) \
+     || ((fieldId) >= DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_FIRST_ID                                              \
+         && (fieldId) <= DCGM_FI_PROF_NVLINK_AGG_THROUGHPUT_LAST_ID)                                           \
+     || ((fieldId) >= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID                                           \
+         && (fieldId) <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID)                                        \
+     || ((fieldId) >= DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_FIRST_ID                                         \
+         && (fieldId) <= DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_LAST_ID)                                      \
+     || ((fieldId) >= DCGM_FI_PROF_C2C_THROUGHPUT_FIRST_ID && (fieldId) <= DCGM_FI_PROF_C2C_THROUGHPUT_LAST_ID))

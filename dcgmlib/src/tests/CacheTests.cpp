@@ -15,13 +15,22 @@
  */
 #include <TimeLib.hpp>
 #include <array>
-#include <catch2/catch_all.hpp>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <dcgm_agent.h>
+#include <functional>
+#include <initializer_list>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include <DcgmCMUtils.h>
@@ -46,6 +55,28 @@ namespace
 class TestDcgmCacheManager : public DcgmCacheManager
 {
 public:
+    bool RecordDeduplicatedXidForTest(unsigned int gpuId,
+                                      unsigned long long xidCode,
+                                      bool isGoe,
+                                      std::chrono::steady_clock::time_point observedAt,
+                                      timelib64_t sampleTime)
+    {
+        auto const source = isGoe ? XidEventSource::Goe : XidEventSource::Legacy;
+        if (!ShouldRecordXidEvent(gpuId, xidCode, source, observedAt))
+        {
+            return false;
+        }
+
+        dcgmcm_update_thread_t threadCtx {};
+        RecordXidForGpu(gpuId, threadCtx, xidCode, NVML_SUCCESS, sampleTime);
+        return true;
+    }
+
+    static constexpr auto XidDedupWindowForTest()
+    {
+        return c_xidDedupWindow;
+    }
+
     void RunOneUpdateCycleForTest()
     {
         m_updateThreadCtx = std::make_unique<dcgmcm_update_thread_t>();
@@ -101,6 +132,7 @@ public:
     using DcgmCacheManager::GetGpuExcludeList;
     using DcgmCacheManager::GetGpuId;
     using DcgmCacheManager::GetGpuIdForEntity;
+    using DcgmCacheManager::GetGpuIdFromUuid;
     using DcgmCacheManager::GetGpuIds;
     using DcgmCacheManager::GetGpuStatus;
     using DcgmCacheManager::GetInstanceEntityId;
@@ -133,6 +165,7 @@ public:
     using DcgmCacheManager::m_delayedMigReconfigProcessingTimestamp;
     using DcgmCacheManager::m_driverFullVersion;
     using DcgmCacheManager::m_driverMajorVersion;
+    using DcgmCacheManager::ManageDeviceEvents;
 
     using DcgmCacheManager::m_driverVersion;
     using DcgmCacheManager::m_forceProfMetricsThroughGpm;
@@ -158,6 +191,7 @@ public:
     using DcgmCacheManager::PopulateCpuAffinity;
     using DcgmCacheManager::PopulateNvLinkLinkStatus;
     using DcgmCacheManager::PrecheckWatchInfoForSamples;
+    using DcgmCacheManager::ProcessNvmlEvent;
     using DcgmCacheManager::ReadAndCacheFBMemoryInfo;
     using DcgmCacheManager::ReadAndCacheNvLinkBer;
     using DcgmCacheManager::ReadAndCacheNvLinkCountField;
@@ -176,9 +210,16 @@ public:
     using DcgmCacheManager::SetValueImpl;
     using DcgmCacheManager::SetWorkloadPowerProfile;
 
+    using DcgmCacheManager::AttachDriverImpl;
+    using DcgmCacheManager::DetachDriverImpl;
+    using DcgmCacheManager::GetSafeVgpuInstance;
+    using DcgmCacheManager::PauseGpu;
+    using DcgmCacheManager::ResumeGpu;
+    using DcgmCacheManager::SelectGpusByTopologyImpl;
     using DcgmCacheManager::Start;
     using DcgmCacheManager::SubscribeForEvent;
     using DcgmCacheManager::UpdateAllFields;
+    using DcgmCacheManager::UpdateFvSubscribers;
     using DcgmCacheManager::UpdateNvLinkLinkState;
     using DcgmCacheManager::UpdateWatchFromWatchers;
 
@@ -216,6 +257,211 @@ dcgmcm_gpu_info_t MakeDetectedGpu(unsigned int gpuId,
     SafeCopyTo(gpu.pciInfo.busIdLegacy, busId);
     SafeCopyTo(gpu.deviceName, "detected-gpu");
     return gpu;
+}
+
+SCENARIO("DcgmCacheManager: rejects an invalid MIG profile result version without modifying output")
+{
+    DcgmCacheManager cacheManager;
+    dcgmMigProfileNameList_v1 profiles {};
+    profiles.version = GENERATE(0U, dcgmMigProfileNameList_version1 + 1, dcgmMigProfileNameList_version1 + (1U << 24));
+    profiles.count   = 2;
+    profiles.fullGpuSliceCount = 7;
+    SafeCopyTo(profiles.names[0], "preserve this name");
+    auto const original = profiles;
+
+    CHECK(cacheManager.GetFullGpuMigProfileNames(0, 0, profiles) == DCGM_ST_VER_MISMATCH);
+    CHECK(std::memcmp(&profiles, &original, sizeof(profiles)) == 0);
+}
+
+class DcgmCacheManagerMigProfileTestFixture
+{
+protected:
+    NvmlInjectionGuard restoreEnv;
+    ScopedDcgmFields dcgmFields;
+    NvmlInjectionGuard deferNvml;
+    TestDcgmCacheManager cacheManager;
+    nvmlDevice_t nvmlDevice {};
+    dcgmMigProfileNameList_v1 profiles {};
+    injectNvmlVal_t profileIndex {};
+    injectNvmlRet_t namedProfile {};
+
+    explicit DcgmCacheManagerMigProfileTestFixture(std::string const &sku = "B200.yaml")
+        : restoreEnv(WithNvmlInjectionSkuFile(sku))
+    {
+        if (!restoreEnv)
+        {
+            SKIP("Sku file not found: " + sku);
+        }
+        REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
+        deferNvml = std::make_unique<DcgmNs::Defer<std::function<void()>>>([] { nvmlShutdown(); });
+        REQUIRE(cacheManager.m_nvmlDriver->Start() == 0);
+        auto handles = cacheManager.m_nvmlDriver->GetSafeNvmlHandles();
+        REQUIRE(!handles.is_error());
+        REQUIRE(!handles.value().empty());
+        cacheManager.m_numGpus                = 1;
+        cacheManager.m_gpus[0].status         = DcgmEntityStatusOk;
+        cacheManager.m_gpus[0].safeNvmlHandle = handles.value()[0].first;
+        cacheManager.m_nvmlLoaded.store(true, std::memory_order_release);
+        nvmlDevice                                                        = handles.value()[0].first.nvmlDevice;
+        profiles.version                                                  = dcgmMigProfileNameList_version1;
+        profileIndex.type                                                 = INJECTION_UINT;
+        profileIndex.value.UInt                                           = NVML_GPU_INSTANCE_PROFILE_7_SLICE;
+        namedProfile.nvmlRet                                              = NVML_SUCCESS;
+        namedProfile.valueCount                                           = 1;
+        namedProfile.values[0].type                                       = INJECTION_GPUINSTANCEPROFILEINFO_V2;
+        namedProfile.values[0].value.GpuInstanceProfileInfo_v2.version    = nvmlGpuInstanceProfileInfo_v2;
+        namedProfile.values[0].value.GpuInstanceProfileInfo_v2.id         = 0;
+        namedProfile.values[0].value.GpuInstanceProfileInfo_v2.sliceCount = 7;
+        SafeCopyTo(namedProfile.values[0].value.GpuInstanceProfileInfo_v2.name, "MIG 7g.180gb");
+    }
+    void CheckLookup(unsigned int slices,
+                     dcgmReturn_t expectedStatus,
+                     std::initializer_list<std::string_view> names = {})
+    {
+        REQUIRE(nvmlDeviceInject(nvmlDevice, "GpuInstanceProfileInfoV", &profileIndex, 1, &namedProfile)
+                == NVML_SUCCESS);
+        auto const status = cacheManager.GetFullGpuMigProfileNames(0, slices, profiles);
+        CHECK(status == expectedStatus);
+        if (status == DCGM_ST_OK)
+        {
+            CHECK(profiles.fullGpuSliceCount == 7);
+            REQUIRE(profiles.count == names.size());
+            unsigned int index = 0;
+            for (auto const name : names)
+            {
+                CHECK(std::string_view(profiles.names[index++]) == name);
+            }
+        }
+        else
+        {
+            CHECK(profiles.count == 0);
+        }
+    }
+};
+
+SCENARIO_METHOD(DcgmCacheManagerMigProfileTestFixture,
+                "DcgmCacheManager: returns NVML-reported full-GPU MIG profile names")
+{
+    unsigned int fullGpuSliceCount = 7;
+    WHEN("the full-GPU slice count is supplied")
+    {}
+    WHEN("the full-GPU slice count is inferred")
+    {
+        fullGpuSliceCount = 0;
+    }
+    WHEN("a partial profile has its own name")
+    {
+        injectNvmlVal_t partialIndex {};
+        partialIndex.type                                                = INJECTION_UINT;
+        partialIndex.value.UInt                                          = NVML_GPU_INSTANCE_PROFILE_1_SLICE;
+        auto partialName                                                 = namedProfile;
+        partialName.values[0].value.GpuInstanceProfileInfo_v2.id         = 19;
+        partialName.values[0].value.GpuInstanceProfileInfo_v2.sliceCount = 1;
+        SafeCopyTo(partialName.values[0].value.GpuInstanceProfileInfo_v2.name, "MIG 1g.23gb");
+        REQUIRE(nvmlDeviceInject(nvmlDevice, "GpuInstanceProfileInfoV", &partialIndex, 1, &partialName)
+                == NVML_SUCCESS);
+    }
+
+    CheckLookup(fullGpuSliceCount, DCGM_ST_OK, { "MIG 7g.180gb" });
+}
+
+SCENARIO_METHOD(DcgmCacheManagerMigProfileTestFixture,
+                "DcgmCacheManager: returns all full-GPU MIG graphics profile names")
+{
+    WHEN("a graphics profile also covers the full GPU")
+    {
+        injectNvmlVal_t graphicsIndex {};
+        graphicsIndex.type       = INJECTION_UINT;
+        graphicsIndex.value.UInt = NVML_GPU_INSTANCE_PROFILE_1_SLICE_GFX;
+        injectNvmlRet_t graphicsProfile {};
+        graphicsProfile.nvmlRet                                              = NVML_SUCCESS;
+        graphicsProfile.valueCount                                           = 1;
+        graphicsProfile.values[0].type                                       = INJECTION_GPUINSTANCEPROFILEINFO;
+        graphicsProfile.values[0].value.GpuInstanceProfileInfo.id            = 12;
+        graphicsProfile.values[0].value.GpuInstanceProfileInfo.sliceCount    = 7;
+        graphicsProfile.values[0].value.GpuInstanceProfileInfo.instanceCount = 1;
+        REQUIRE(nvmlDeviceInject(nvmlDevice, "GpuInstanceProfileInfo", &graphicsIndex, 1, &graphicsProfile)
+                == NVML_SUCCESS);
+        auto graphicsName                                         = namedProfile;
+        graphicsName.values[0].value.GpuInstanceProfileInfo_v2.id = 12;
+        SafeCopyTo(graphicsName.values[0].value.GpuInstanceProfileInfo_v2.name, "MIG 7g.180gb+gfx");
+        REQUIRE(nvmlDeviceInject(nvmlDevice, "GpuInstanceProfileInfoV", &graphicsIndex, 1, &graphicsName)
+                == NVML_SUCCESS);
+        AND_WHEN("NVML reports an invalid argument for an unsupported profile")
+        {
+            injectNvmlVal_t unsupportedIndex {};
+            unsupportedIndex.type       = INJECTION_UINT;
+            unsupportedIndex.value.UInt = NVML_GPU_INSTANCE_PROFILE_8_SLICE;
+            injectNvmlRet_t invalidProfile {};
+            invalidProfile.nvmlRet = NVML_ERROR_INVALID_ARGUMENT;
+            REQUIRE(nvmlDeviceInject(nvmlDevice, "GpuInstanceProfileInfo", &unsupportedIndex, 1, &invalidProfile)
+                    == NVML_SUCCESS);
+        }
+        AND_WHEN("the other unsupported profiles use their default responses")
+        {}
+    }
+
+    CheckLookup(7, DCGM_ST_OK, { "MIG 7g.180gb", "MIG 7g.180gb+gfx" });
+}
+
+SCENARIO_METHOD(DcgmCacheManagerMigProfileTestFixture, "DcgmCacheManager: rejects invalid full-GPU MIG lookup requests")
+{
+    unsigned int fullGpuSliceCount = 7;
+    dcgmReturn_t expectedStatus    = DCGM_ST_OK;
+    WHEN("a partial slice count is supplied")
+    {
+        fullGpuSliceCount = 1;
+        expectedStatus    = DCGM_ST_BADPARAM;
+    }
+    WHEN("driver calls are skipped")
+    {
+        cacheManager.m_skipDriverCalls.store(true, std::memory_order_release);
+        expectedStatus = DCGM_ST_NVML_DRIVER_TIMEOUT;
+    }
+    CheckLookup(fullGpuSliceCount, expectedStatus);
+}
+
+SCENARIO_METHOD(DcgmCacheManagerMigProfileTestFixture,
+                "DcgmCacheManager: rejects unavailable full-GPU MIG profile names")
+{
+    dcgmReturn_t expectedStatus = DCGM_ST_OK;
+    WHEN("a full-GPU profile name is unterminated")
+    {
+        std::memset(namedProfile.values[0].value.GpuInstanceProfileInfo_v2.name,
+                    'x',
+                    sizeof(namedProfile.values[0].value.GpuInstanceProfileInfo_v2.name));
+        expectedStatus = DCGM_ST_NO_DATA;
+    }
+    WHEN("the named-profile query is unsupported")
+    {
+        namedProfile.nvmlRet    = NVML_ERROR_NOT_SUPPORTED;
+        namedProfile.valueCount = 0;
+        expectedStatus          = DCGM_ST_NOT_SUPPORTED;
+    }
+
+    CheckLookup(7, expectedStatus);
+}
+
+class DcgmCacheManagerOlderMigProfileTestFixture : public DcgmCacheManagerMigProfileTestFixture
+{
+protected:
+    DcgmCacheManagerOlderMigProfileTestFixture()
+        : DcgmCacheManagerMigProfileTestFixture("H200.yaml")
+    {}
+};
+
+SCENARIO_METHOD(DcgmCacheManagerOlderMigProfileTestFixture,
+                "DcgmCacheManager: returns full-GPU MIG names when NVML ends an older profile range")
+{
+    namedProfile.values[0].value.GpuInstanceProfileInfo_v2.version = 0;
+    SafeCopyTo(namedProfile.values[0].value.GpuInstanceProfileInfo_v2.name, "MIG 7g.141gb");
+    auto unsupportedIndex       = profileIndex;
+    unsupportedIndex.value.UInt = NVML_GPU_INSTANCE_PROFILE_1_SLICE_GFX;
+    injectNvmlRet_t endOfRange {};
+    endOfRange.nvmlRet = NVML_ERROR_INVALID_ARGUMENT;
+    REQUIRE(nvmlDeviceInject(nvmlDevice, "GpuInstanceProfileInfo", &unsupportedIndex, 1, &endOfRange) == NVML_SUCCESS);
+
+    CheckLookup(7, DCGM_ST_OK, { "MIG 7g.141gb" });
 }
 constexpr std::array<unsigned short, 3> VgpuTypeFieldIds {
     DCGM_FI_DEV_VGPU_TYPE_NAME,
@@ -313,6 +559,53 @@ uint32_t GetNvmlFuncCallCount(std::string_view funcName)
 } // namespace
 
 std::unordered_set<uint32_t> ReadEnvForFatalXids();
+
+SCENARIO("CacheManager: unavailable GOE registration is attempted once per NVML lifecycle")
+{
+    auto restoreEnv = WithNvmlInjectionSkuFile("H200.yaml");
+    if (!restoreEnv)
+    {
+        SKIP("Sku file not found: H200.yaml");
+    }
+
+    ScopedDcgmFields dcgmFields;
+    ScopedEnvVars disableGoeEvents("NVML_INJECTION_DISABLE_GOE_EVENTS", "1");
+    REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
+    DcgmNs::Defer deferNvml([] { nvmlShutdown(); });
+    REQUIRE(nvmlResetFuncCallCount() == NVML_SUCCESS);
+
+    TestDcgmCacheManager cacheManager;
+    REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+    auto const initialRegistrationCalls = GetNvmlFuncCallCount("nvmlEventSetRegisterGpuOperationalEvents_v1");
+    REQUIRE(initialRegistrationCalls == cacheManager.m_numGpus);
+
+    WHEN("device event management runs again without an event-mask change")
+    {
+        CHECK(cacheManager.ManageDeviceEvents(DCGM_GPU_ID_BAD, 0) == DCGM_ST_OK);
+        CHECK(cacheManager.ManageDeviceEvents(DCGM_GPU_ID_BAD, 0) == DCGM_ST_OK);
+
+        THEN("GOE registration is not retried")
+        {
+            CHECK(GetNvmlFuncCallCount("nvmlEventSetRegisterGpuOperationalEvents_v1") == initialRegistrationCalls);
+        }
+    }
+}
+
+SCENARIO("CacheManager: injected MIG devices can initialize without host root privileges")
+{
+    auto restoreEnv = WithNvmlInjectionSkuFile("H200-With-MIG.yaml");
+    if (!restoreEnv)
+    {
+        SKIP("Sku file not found: H200-With-MIG.yaml");
+    }
+
+    ScopedDcgmFields dcgmFields;
+    REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
+    DcgmNs::Defer deferNvml([] { nvmlShutdown(); });
+
+    DcgmCacheManager cacheManager(true);
+    CHECK(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+}
 
 #if defined(NV_VMWARE)
 /* No. of iterations corresponding to different sample set of vgpuIds */
@@ -1030,7 +1323,50 @@ TEST_CASE("CacheManager: field watch lifecycle helpers")
         CHECK(cm.RemoveFieldWatch(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, 0, watcher) == DCGM_ST_OK);
         CHECK(watchInfo->isWatched == 0);
         CHECK(watchInfo->watchers.empty());
-        CHECK(cm.RemoveGlobalFieldWatch(DCGM_FI_MAX_FIELDS, 0, watcher) == DCGM_ST_BADPARAM);
+        CHECK(cm.RemoveGlobalFieldWatch(DCGM_FI_SYSTEM_FIELD_MAX_IDS, 0, watcher) == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("GIVEN a profiling field WHEN watched faster than 10Hz THEN the request is rejected without state")
+    {
+        bool wereFirstWatcher    = false;
+        unsigned int const gpuId = cm.AddFakeGpu();
+
+        cm.m_nvmlLoaded.store(true, std::memory_order_release);
+
+        CHECK(cm.AddFieldWatch(DCGM_FE_GPU,
+                               gpuId,
+                               DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO,
+                               DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS - 1,
+                               60.0,
+                               2,
+                               watcher,
+                               false,
+                               false,
+                               wereFirstWatcher)
+              == DCGM_ST_WATCH_FREQUENCY);
+        CHECK_FALSE(wereFirstWatcher);
+        CHECK(cm.GetEntityWatchInfo(DCGM_FE_GPU, gpuId, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO, 0) == nullptr);
+    }
+
+    SECTION("GIVEN a profiling field WHEN watched at 10Hz THEN it is accepted")
+    {
+        bool wereFirstWatcher    = false;
+        unsigned int const gpuId = cm.AddFakeGpu();
+
+        cm.m_nvmlLoaded.store(true, std::memory_order_release);
+
+        CHECK(cm.AddFieldWatch(DCGM_FE_GPU,
+                               gpuId,
+                               DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO,
+                               DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS,
+                               60.0,
+                               2,
+                               watcher,
+                               false,
+                               false,
+                               wereFirstWatcher)
+              == DCGM_ST_OK);
+        CHECK(wereFirstWatcher);
     }
 
     SECTION("GIVEN fake GPU fields WHEN watched and removed THEN entity watch state is updated")
@@ -1064,7 +1400,8 @@ TEST_CASE("CacheManager: field watch lifecycle helpers")
         CHECK(cm.RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, watcher) == DCGM_ST_OK);
         CHECK(watchInfo->isWatched == 0);
         CHECK(watchInfo->watchers.empty());
-        CHECK(cm.RemoveEntityFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_MAX_FIELDS, 0, watcher) == DCGM_ST_BADPARAM);
+        CHECK(cm.RemoveEntityFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, 0, watcher)
+              == DCGM_ST_BADPARAM);
         CHECK(cm.RemoveFieldWatch(DCGM_FE_GPU, DCGM_MAX_NUM_DEVICES, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, watcher)
               == DCGM_ST_BADPARAM);
         CHECK(cm.RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, watcher) == DCGM_ST_OK);
@@ -1138,6 +1475,633 @@ TEST_CASE("CacheManager: field watch lifecycle helpers")
     }
 }
 
+
+SCENARIO_METHOD(TestDcgmCacheManager, "CacheManager: unwatch clearCache controls cached samples")
+{
+    ScopedDcgmFields dcgmFields;
+
+    SECTION("GIVEN an entity watch with a cached sample")
+    {
+        unsigned int const gpuId = AddFakeGpu();
+        DcgmWatcher const watcher(DcgmWatcherTypeClient, 7003);
+        dcgmcm_sample_t injectedSample {};
+        injectedSample.timestamp = timelib_usecSince1970();
+        injectedSample.val.i64   = 73;
+        bool wereFirstWatcher    = false;
+
+        m_nvmlLoaded.store(true, std::memory_order_release);
+        REQUIRE(AddFieldWatch(
+                    DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, 5000, 120.0, 4, watcher, false, false, wereFirstWatcher)
+                == DCGM_ST_OK);
+        REQUIRE(InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, &injectedSample, 1) == DCGM_ST_OK);
+
+        WHEN("the final watcher is removed without clearing the cache")
+        {
+            REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, 0, watcher) == DCGM_ST_OK);
+
+            THEN("the cached sample remains readable")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.i64 == injectedSample.val.i64);
+            }
+        }
+
+        WHEN("one of two watchers is removed with cache clearing")
+        {
+            DcgmWatcher const secondWatcher(DcgmWatcherTypeClient, 7004);
+            REQUIRE(AddFieldWatch(DCGM_FE_GPU,
+                                  gpuId,
+                                  DCGM_FI_DEV_ECC_MODE,
+                                  5000,
+                                  120.0,
+                                  4,
+                                  secondWatcher,
+                                  false,
+                                  false,
+                                  wereFirstWatcher)
+                    == DCGM_ST_OK);
+            REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, 1, watcher) == DCGM_ST_OK);
+
+            THEN("the remaining watcher retains the cached sample")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.i64 == injectedSample.val.i64);
+            }
+        }
+
+        WHEN("the final watcher is removed with cache clearing")
+        {
+            REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, 1, watcher) == DCGM_ST_OK);
+
+            THEN("the cached sample is no longer readable")
+            {
+                dcgmcm_sample_t sample {};
+                CHECK(GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, &sample, nullptr)
+                      == DCGM_ST_NOT_WATCHED);
+            }
+        }
+    }
+
+    SECTION("GIVEN a global watch with a cached sample")
+    {
+        DcgmWatcher const watcher(DcgmWatcherTypeClient, 7005);
+        std::array<char, sizeof("test-driver-version")> injectedValue { "test-driver-version" };
+        dcgmcm_sample_t injectedSample {};
+        injectedSample.timestamp = timelib_usecSince1970();
+        injectedSample.val.str   = injectedValue.data();
+        bool wereFirstWatcher    = false;
+
+        m_nvmlLoaded.store(false, std::memory_order_release);
+        REQUIRE(
+            AddFieldWatch(
+                DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, 5000, 120.0, 4, watcher, false, false, wereFirstWatcher)
+            == DCGM_ST_OK);
+        REQUIRE(InjectSamples(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, &injectedSample, 1) == DCGM_ST_OK);
+
+        WHEN("the final watcher is removed without clearing the cache")
+        {
+            REQUIRE(RemoveFieldWatch(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, 0, watcher) == DCGM_ST_OK);
+
+            THEN("the cached sample remains readable")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, &sample, nullptr)
+                        == DCGM_ST_OK);
+                REQUIRE(sample.val.str != nullptr);
+                CHECK(std::string_view(sample.val.str) == injectedSample.val.str);
+                REQUIRE(FreeSamples(&sample, 1, DCGM_FI_SYSTEM_DRIVER_VERSION) == DCGM_ST_OK);
+            }
+        }
+
+        WHEN("one of two watchers is removed with cache clearing")
+        {
+            DcgmWatcher const secondWatcher(DcgmWatcherTypeClient, 7006);
+            REQUIRE(AddFieldWatch(DCGM_FE_NONE,
+                                  0,
+                                  DCGM_FI_SYSTEM_DRIVER_VERSION,
+                                  5000,
+                                  120.0,
+                                  4,
+                                  secondWatcher,
+                                  false,
+                                  false,
+                                  wereFirstWatcher)
+                    == DCGM_ST_OK);
+            REQUIRE(RemoveFieldWatch(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, 1, watcher) == DCGM_ST_OK);
+
+            THEN("the remaining watcher retains the cached sample")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, &sample, nullptr)
+                        == DCGM_ST_OK);
+                REQUIRE(sample.val.str != nullptr);
+                CHECK(std::string_view(sample.val.str) == injectedSample.val.str);
+                REQUIRE(FreeSamples(&sample, 1, DCGM_FI_SYSTEM_DRIVER_VERSION) == DCGM_ST_OK);
+            }
+        }
+
+        WHEN("the final watcher is removed with cache clearing")
+        {
+            REQUIRE(RemoveFieldWatch(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, 1, watcher) == DCGM_ST_OK);
+
+            THEN("the cached sample is no longer readable")
+            {
+                dcgmcm_sample_t sample {};
+                CHECK(GetLatestSample(DCGM_FE_NONE, 0, DCGM_FI_SYSTEM_DRIVER_VERSION, &sample, nullptr)
+                      == DCGM_ST_NOT_WATCHED);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(TestDcgmCacheManager, "CacheManager: delayed typed appends honor cache lifecycle")
+{
+    ScopedDcgmFields dcgmFields;
+    unsigned int const gpuId = AddFakeGpu();
+    DcgmWatcher const watcher(DcgmWatcherTypeClient, 7007);
+
+    m_nvmlLoaded.store(true, std::memory_order_release);
+
+    auto addFieldWatch = [&](unsigned short fieldId) {
+        bool wereFirstWatcher = false;
+        REQUIRE(AddFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 5000, 120.0, 4, watcher, false, false, wereFirstWatcher)
+                == DCGM_ST_OK);
+        REQUIRE(wereFirstWatcher);
+    };
+
+    auto makeThreadCtx = [&](unsigned short fieldId) {
+        addFieldWatch(fieldId);
+
+        dcgmcm_update_thread_t threadCtx;
+        threadCtx.watchInfo               = GetEntityWatchInfo(DCGM_FE_GPU, gpuId, fieldId, 0);
+        threadCtx.entityKey.entityGroupId = DCGM_FE_GPU;
+        threadCtx.entityKey.entityId      = gpuId;
+        threadCtx.entityKey.fieldId       = fieldId;
+        REQUIRE(threadCtx.watchInfo != nullptr);
+        return threadCtx;
+    };
+
+    auto requireRewatchedCacheHasNoDelayedValue = [&](unsigned short fieldId) {
+        dcgmcm_sample_t sample {};
+        CHECK(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_NO_DATA);
+    };
+
+    SECTION("GIVEN a double watch cleared by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_BOARD_POWER_WATTS;
+        auto threadCtx                   = makeThreadCtx(fieldId);
+        timelib64_t const now            = timelib_usecSince1970();
+        REQUIRE(AppendEntityDouble(threadCtx, 125.5, 0.0, now, 0) == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 1, watcher) == DCGM_ST_OK);
+
+        WHEN("a delayed double append arrives while unwatched")
+        {
+            REQUIRE(AppendEntityDouble(threadCtx, 126.5, 0.0, now + 1, 0) == DCGM_ST_OK);
+            addFieldWatch(fieldId);
+
+            THEN("the rewatched cache has no delayed value")
+            {
+                requireRewatchedCacheHasNoDelayedValue(fieldId);
+            }
+        }
+
+        WHEN("a delayed double append arrives after rewatch")
+        {
+            addFieldWatch(fieldId);
+            REQUIRE(AppendEntityDouble(threadCtx, 126.5, 0.0, now + 1, 0) == DCGM_ST_OK);
+
+            THEN("the rewatched cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.d == 126.5);
+            }
+        }
+    }
+
+    SECTION("GIVEN an int64 watch cleared by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_ECC_MODE;
+        auto threadCtx                   = makeThreadCtx(fieldId);
+        timelib64_t const now            = timelib_usecSince1970();
+        REQUIRE(AppendEntityInt64(threadCtx, 2, 0, now, 0) == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 1, watcher) == DCGM_ST_OK);
+
+        WHEN("a delayed int64 append arrives while unwatched")
+        {
+            REQUIRE(AppendEntityInt64(threadCtx, 3, 0, now + 1, 0) == DCGM_ST_OK);
+            addFieldWatch(fieldId);
+
+            THEN("the rewatched cache has no delayed value")
+            {
+                requireRewatchedCacheHasNoDelayedValue(fieldId);
+            }
+        }
+
+        WHEN("a delayed int64 append arrives after rewatch")
+        {
+            addFieldWatch(fieldId);
+            REQUIRE(AppendEntityInt64(threadCtx, 3, 0, now + 1, 0) == DCGM_ST_OK);
+
+            THEN("the rewatched cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.i64 == 3);
+            }
+        }
+    }
+
+    SECTION("GIVEN a string watch cleared by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_GPU_NAME;
+        auto threadCtx                   = makeThreadCtx(fieldId);
+        timelib64_t const now            = timelib_usecSince1970();
+        REQUIRE(AppendEntityString(threadCtx, "initial", now, 0) == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 1, watcher) == DCGM_ST_OK);
+
+        WHEN("a delayed string append arrives while unwatched")
+        {
+            REQUIRE(AppendEntityString(threadCtx, "late", now + 1, 0) == DCGM_ST_OK);
+            addFieldWatch(fieldId);
+
+            THEN("the rewatched cache has no delayed value")
+            {
+                requireRewatchedCacheHasNoDelayedValue(fieldId);
+            }
+        }
+
+        WHEN("a delayed string append arrives after rewatch")
+        {
+            addFieldWatch(fieldId);
+            REQUIRE(AppendEntityString(threadCtx, "late", now + 1, 0) == DCGM_ST_OK);
+
+            THEN("the rewatched cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                REQUIRE(sample.val.str != nullptr);
+                CHECK(std::string_view(sample.val.str) == "late");
+                REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+            }
+        }
+    }
+
+    SECTION("GIVEN a blob watch cleared by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS;
+        std::array<unsigned char, 4> value { 0x1, 0x2, 0x3, 0x4 };
+        auto threadCtx        = makeThreadCtx(fieldId);
+        timelib64_t const now = timelib_usecSince1970();
+        REQUIRE(AppendEntityBlob(threadCtx, value.data(), static_cast<int>(value.size()), now, 0) == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 1, watcher) == DCGM_ST_OK);
+
+        WHEN("a delayed blob append arrives while unwatched")
+        {
+            REQUIRE(AppendEntityBlob(threadCtx, value.data(), static_cast<int>(value.size()), now + 1, 0)
+                    == DCGM_ST_OK);
+            addFieldWatch(fieldId);
+
+            THEN("the rewatched cache has no delayed value")
+            {
+                requireRewatchedCacheHasNoDelayedValue(fieldId);
+            }
+        }
+
+        WHEN("a delayed blob append arrives after rewatch")
+        {
+            addFieldWatch(fieldId);
+            REQUIRE(AppendEntityBlob(threadCtx, value.data(), static_cast<int>(value.size()), now + 1, 0)
+                    == DCGM_ST_OK);
+
+            THEN("the rewatched cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                REQUIRE(sample.val.blob != nullptr);
+                CHECK(sample.val2.ptrSize == static_cast<long long>(value.size()));
+                CHECK(std::memcmp(sample.val.blob, value.data(), value.size()) == 0);
+                REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+            }
+        }
+    }
+
+    SECTION("GIVEN a double watch retained by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_BOARD_POWER_WATTS;
+        auto threadCtx                   = makeThreadCtx(fieldId);
+        timelib64_t const now            = timelib_usecSince1970();
+        REQUIRE(AppendEntityDouble(threadCtx, 125.5, 0.0, now, 0) == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 0, watcher) == DCGM_ST_OK);
+
+        THEN("the initial value remains readable")
+        {
+            dcgmcm_sample_t sample {};
+            REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+            CHECK(sample.val.d == 125.5);
+        }
+
+        WHEN("a delayed double append arrives while the cache is retained")
+        {
+            REQUIRE(AppendEntityDouble(threadCtx, 126.5, 0.0, now + 1, 0) == DCGM_ST_OK);
+
+            THEN("the retained cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.d == 126.5);
+            }
+        }
+    }
+
+    SECTION("GIVEN an int64 watch retained by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_ECC_MODE;
+        auto threadCtx                   = makeThreadCtx(fieldId);
+        timelib64_t const now            = timelib_usecSince1970();
+        REQUIRE(AppendEntityInt64(threadCtx, 2, 0, now, 0) == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 0, watcher) == DCGM_ST_OK);
+
+        THEN("the initial value remains readable")
+        {
+            dcgmcm_sample_t sample {};
+            REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+            CHECK(sample.val.i64 == 2);
+        }
+
+        WHEN("a delayed int64 append arrives while the cache is retained")
+        {
+            REQUIRE(AppendEntityInt64(threadCtx, 3, 0, now + 1, 0) == DCGM_ST_OK);
+
+            THEN("the retained cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.i64 == 3);
+            }
+        }
+    }
+
+    SECTION("GIVEN a string watch retained by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_GPU_NAME;
+        auto threadCtx                   = makeThreadCtx(fieldId);
+        timelib64_t const now            = timelib_usecSince1970();
+        REQUIRE(AppendEntityString(threadCtx, "initial", now, 0) == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 0, watcher) == DCGM_ST_OK);
+
+        THEN("the initial value remains readable")
+        {
+            dcgmcm_sample_t sample {};
+            REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+            REQUIRE(sample.val.str != nullptr);
+            CHECK(std::string_view(sample.val.str) == "initial");
+            REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+        }
+
+        WHEN("a delayed string append arrives while the cache is retained")
+        {
+            REQUIRE(AppendEntityString(threadCtx, "late", now + 1, 0) == DCGM_ST_OK);
+
+            THEN("the retained cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                REQUIRE(sample.val.str != nullptr);
+                CHECK(std::string_view(sample.val.str) == "late");
+                REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+            }
+        }
+    }
+
+    SECTION("GIVEN a blob watch retained by its final unwatch")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS;
+        std::array<unsigned char, 4> initialValue { 0x1, 0x2, 0x3, 0x4 };
+        std::array<unsigned char, 4> delayedValue { 0x5, 0x6, 0x7, 0x8 };
+        auto threadCtx        = makeThreadCtx(fieldId);
+        timelib64_t const now = timelib_usecSince1970();
+        REQUIRE(AppendEntityBlob(threadCtx, initialValue.data(), static_cast<int>(initialValue.size()), now, 0)
+                == DCGM_ST_OK);
+        REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 0, watcher) == DCGM_ST_OK);
+
+        THEN("the initial value remains readable")
+        {
+            dcgmcm_sample_t sample {};
+            REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+            REQUIRE(sample.val.blob != nullptr);
+            CHECK(sample.val2.ptrSize == static_cast<long long>(initialValue.size()));
+            CHECK(std::memcmp(sample.val.blob, initialValue.data(), initialValue.size()) == 0);
+            REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+        }
+
+        WHEN("a delayed blob append arrives while the cache is retained")
+        {
+            REQUIRE(AppendEntityBlob(threadCtx, delayedValue.data(), static_cast<int>(delayedValue.size()), now + 1, 0)
+                    == DCGM_ST_OK);
+
+            THEN("the retained cache has the delayed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                REQUIRE(sample.val.blob != nullptr);
+                CHECK(sample.val2.ptrSize == static_cast<long long>(delayedValue.size()));
+                CHECK(std::memcmp(sample.val.blob, delayedValue.data(), delayedValue.size()) == 0);
+                REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+            }
+        }
+    }
+
+    SECTION("GIVEN a double watch with an update in flight")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_BOARD_POWER_WATTS;
+        auto threadCtx                   = makeThreadCtx(fieldId);
+        timelib64_t const now            = timelib_usecSince1970();
+
+        WHEN("another watcher is added")
+        {
+            DcgmWatcher const secondWatcher(DcgmWatcherTypeClient, 7009);
+            bool wereFirstWatcher = true;
+            REQUIRE(AddFieldWatch(
+                        DCGM_FE_GPU, gpuId, fieldId, 2500, 120.0, 4, secondWatcher, false, false, wereFirstWatcher)
+                    == DCGM_ST_OK);
+            REQUIRE(AppendEntityDouble(threadCtx, 126.5, 0.0, now, 0) == DCGM_ST_OK);
+
+            THEN("the active watch has the completed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.d == 126.5);
+            }
+        }
+
+        WHEN("the existing watcher is updated")
+        {
+            bool wereFirstWatcher = true;
+            REQUIRE(AddFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 2500, 120.0, 4, watcher, false, false, wereFirstWatcher)
+                    == DCGM_ST_OK);
+            REQUIRE(AppendEntityDouble(threadCtx, 126.5, 0.0, now, 0) == DCGM_ST_OK);
+
+            THEN("the active watch has the completed value")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+                CHECK(sample.val.d == 126.5);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(TestDcgmCacheManager, "CacheManager: module samples do not restore a cleared cache")
+{
+    ScopedDcgmFields dcgmFields;
+    unsigned int const gpuId = AddFakeGpu();
+    DcgmWatcher const watcher(DcgmWatcherTypeClient, 7008);
+    unsigned short constexpr fieldId = DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO;
+
+    m_nvmlLoaded.store(true, std::memory_order_release);
+    bool wereFirstWatcher = false;
+    REQUIRE(IsModulePushedFieldId(fieldId));
+    REQUIRE(AddFieldWatch(DCGM_FE_GPU,
+                          gpuId,
+                          fieldId,
+                          DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS,
+                          120.0,
+                          4,
+                          watcher,
+                          false,
+                          false,
+                          wereFirstWatcher)
+            == DCGM_ST_OK);
+    REQUIRE(wereFirstWatcher);
+    timelib64_t const now = timelib_usecSince1970();
+    DcgmFvBuffer initialBuffer;
+    REQUIRE(initialBuffer.AddDoubleValue(DCGM_FE_GPU, gpuId, fieldId, 0.25, now, DCGM_ST_OK) != nullptr);
+    REQUIRE(AppendSamples(&initialBuffer) == DCGM_ST_OK);
+    dcgmcm_sample_t initialSample {};
+    REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &initialSample, nullptr) == DCGM_ST_OK);
+    REQUIRE(RemoveFieldWatch(DCGM_FE_GPU, gpuId, fieldId, 1, watcher) == DCGM_ST_OK);
+    dcgmcm_sample_t clearedSample {};
+    REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &clearedSample, nullptr) == DCGM_ST_NOT_WATCHED);
+
+    DcgmFvBuffer delayedBuffer;
+    REQUIRE(delayedBuffer.AddDoubleValue(DCGM_FE_GPU, gpuId, fieldId, 0.5, now + 1, DCGM_ST_OK) != nullptr);
+
+    WHEN("a module pushes a later value")
+    {
+        REQUIRE(AppendSamples(&delayedBuffer) == DCGM_ST_OK);
+
+        THEN("the cleared cache remains unavailable")
+        {
+            dcgmcm_sample_t sample {};
+            CHECK(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_NOT_WATCHED);
+        }
+    }
+}
+
+SCENARIO_METHOD(TestDcgmCacheManager, "CacheManager: global module samples publish without a client watch")
+{
+    ScopedDcgmFields dcgmFields;
+    unsigned short constexpr fieldId = DCGM_FI_DEV_DIAG_CPU_SDC_RESULT;
+    timelib64_t const now            = timelib_usecSince1970();
+    DcgmFvBuffer buffer;
+
+    REQUIRE(buffer.AddInt64Value(DCGM_FE_NONE, 0, fieldId, 42, now, DCGM_ST_OK) != nullptr);
+
+    WHEN("a module publishes a global value")
+    {
+        REQUIRE(AppendSamples(&buffer) == DCGM_ST_OK);
+
+        THEN("the value is readable without a client watch")
+        {
+            dcgmcm_sample_t sample {};
+            REQUIRE(GetLatestSample(DCGM_FE_NONE, 0, fieldId, &sample, nullptr) == DCGM_ST_OK);
+            CHECK(sample.val.i64 == 42);
+        }
+    }
+}
+
+SCENARIO_METHOD(TestDcgmCacheManager, "CacheManager: injected samples publish without a client watch")
+{
+    ScopedDcgmFields dcgmFields;
+    unsigned int const gpuId         = AddFakeGpu();
+    unsigned short constexpr fieldId = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
+    timelib64_t const now            = timelib_usecSince1970();
+    dcgmcm_sample_t injectedSample {};
+    injectedSample.timestamp = now;
+    injectedSample.val.i64   = 42;
+
+    WHEN("a value is injected without a client watch")
+    {
+        REQUIRE(InjectSamples(DCGM_FE_GPU, gpuId, fieldId, &injectedSample, 1) == DCGM_ST_OK);
+
+        THEN("the value is readable")
+        {
+            dcgmcm_sample_t sample {};
+            REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+            CHECK(sample.val.i64 == 42);
+        }
+    }
+}
+
+SCENARIO_METHOD(TestDcgmCacheManager, "CacheManager: injected typed samples publish without a client watch")
+{
+    ScopedDcgmFields dcgmFields;
+    unsigned int const gpuId = AddFakeGpu();
+    timelib64_t const now    = timelib_usecSince1970();
+
+    SECTION("double values")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_BOARD_POWER_WATTS;
+        dcgmcm_sample_t injectedSample {};
+        injectedSample.timestamp = now;
+        injectedSample.val.d     = 42.5;
+
+        REQUIRE(InjectSamples(DCGM_FE_GPU, gpuId, fieldId, &injectedSample, 1) == DCGM_ST_OK);
+
+        dcgmcm_sample_t sample {};
+        REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+        CHECK(sample.val.d == 42.5);
+    }
+
+    SECTION("string values")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_GPU_NAME;
+        dcgmcm_sample_t injectedSample {};
+        injectedSample.timestamp = now;
+        injectedSample.val.str   = const_cast<char *>("injected-name");
+
+        REQUIRE(InjectSamples(DCGM_FE_GPU, gpuId, fieldId, &injectedSample, 1) == DCGM_ST_OK);
+
+        dcgmcm_sample_t sample {};
+        REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+        REQUIRE(sample.val.str != nullptr);
+        CHECK(std::string_view(sample.val.str) == "injected-name");
+        REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+    }
+
+    SECTION("blob values")
+    {
+        unsigned short constexpr fieldId = DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS;
+        std::array<unsigned char, 4> payload { 0x1, 0x2, 0x3, 0x4 };
+        dcgmcm_sample_t injectedSample {};
+        injectedSample.timestamp    = now;
+        injectedSample.val.blob     = payload.data();
+        injectedSample.val2.ptrSize = payload.size();
+
+        REQUIRE(InjectSamples(DCGM_FE_GPU, gpuId, fieldId, &injectedSample, 1) == DCGM_ST_OK);
+
+        dcgmcm_sample_t sample {};
+        REQUIRE(GetLatestSample(DCGM_FE_GPU, gpuId, fieldId, &sample, nullptr) == DCGM_ST_OK);
+        REQUIRE(sample.val.blob != nullptr);
+        CHECK(sample.val2.ptrSize == static_cast<long long>(payload.size()));
+        CHECK(std::memcmp(sample.val.blob, payload.data(), payload.size()) == 0);
+        REQUIRE(FreeSamples(&sample, 1, fieldId) == DCGM_ST_OK);
+    }
+}
+
 TEST_CASE("CacheManager: watch key and practical entity helpers")
 {
     ScopedDcgmFields dcgmFields;
@@ -1178,7 +2142,7 @@ TEST_CASE("CacheManager: watch key and practical entity helpers")
         CHECK(cm.SetPracticalEntityInfo(badGroup) == DCGM_ST_BADPARAM);
 
         dcgmcm_watch_info_t badField {};
-        cm.EntityIdToWatchKey(&badField.watchKey, DCGM_FE_GPU_I, 1, DCGM_FI_MAX_FIELDS);
+        cm.EntityIdToWatchKey(&badField.watchKey, DCGM_FE_GPU_I, 1, DCGM_FI_SYSTEM_FIELD_MAX_IDS);
         CHECK(cm.SetPracticalEntityInfo(badField) == DCGM_ST_BADPARAM);
     }
 
@@ -1211,7 +2175,7 @@ SCENARIO("CacheManager: canonical NVLink GPU and LINK watches remain independent
     {
         REQUIRE(cacheManager.AddFieldWatch(DCGM_FE_GPU,
                                            gpuId,
-                                           DCGM_FI_PROF_NVLINK_TX_BYTES,
+                                           DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND,
                                            1000000,
                                            60.0,
                                            2,
@@ -1222,7 +2186,7 @@ SCENARIO("CacheManager: canonical NVLink GPU and LINK watches remain independent
                 == DCGM_ST_OK);
         REQUIRE(cacheManager.AddFieldWatch(DCGM_FE_LINK,
                                            link.raw,
-                                           DCGM_FI_PROF_NVLINK_TX_BYTES,
+                                           DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND,
                                            1000000,
                                            60.0,
                                            2,
@@ -1232,8 +2196,10 @@ SCENARIO("CacheManager: canonical NVLink GPU and LINK watches remain independent
                                            wereFirstWatcher)
                 == DCGM_ST_OK);
 
-        auto *gpuWatch  = cacheManager.GetEntityWatchInfo(DCGM_FE_GPU, gpuId, DCGM_FI_PROF_NVLINK_TX_BYTES, 0);
-        auto *linkWatch = cacheManager.GetEntityWatchInfo(DCGM_FE_LINK, link.raw, DCGM_FI_PROF_NVLINK_TX_BYTES, 0);
+        auto *gpuWatch
+            = cacheManager.GetEntityWatchInfo(DCGM_FE_GPU, gpuId, DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, 0);
+        auto *linkWatch
+            = cacheManager.GetEntityWatchInfo(DCGM_FE_LINK, link.raw, DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, 0);
 
         THEN("the cache uses distinct watch records")
         {
@@ -1246,8 +2212,9 @@ SCENARIO("CacheManager: canonical NVLink GPU and LINK watches remain independent
 
         WHEN("the GPU watch is removed")
         {
-            REQUIRE(cacheManager.RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_PROF_NVLINK_TX_BYTES, 0, watcher)
-                    == DCGM_ST_OK);
+            REQUIRE(
+                cacheManager.RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, 0, watcher)
+                == DCGM_ST_OK);
 
             THEN("the LINK watch remains active")
             {
@@ -1306,7 +2273,8 @@ TEST_CASE("CacheManager: sample API edge cases")
 
         count = 2;
         CHECK(
-            cm.GetSamples(DCGM_FE_GPU, gpuId, DCGM_FI_MAX_FIELDS, samples, &count, 0, 0, DCGM_ORDER_ASCENDING, nullptr)
+            cm.GetSamples(
+                DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, samples, &count, 0, 0, DCGM_ORDER_ASCENDING, nullptr)
             == DCGM_ST_UNKNOWN_FIELD);
         CHECK(count == 0);
 
@@ -1623,12 +2591,24 @@ TEST_CASE("DcgmCacheManager: NVLink TX/RX throughput watches with NVML field inj
     std::vector<unsigned short> throughputFields;
     throughputFields.reserve(
         static_cast<size_t>(DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL - DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0 + 1)
-        + static_cast<size_t>(DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL - DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0 + 1));
+        + static_cast<size_t>(DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND - DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND + 1)
+        + static_cast<size_t>(DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL - DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0 + 1)
+        + static_cast<size_t>(DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND - DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND + 1));
     for (unsigned short fid = DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0; fid <= DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL; ++fid)
     {
         throughputFields.push_back(fid);
     }
+    for (unsigned short fid = DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND; fid <= DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND;
+         ++fid)
+    {
+        throughputFields.push_back(fid);
+    }
     for (unsigned short fid = DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0; fid <= DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL; ++fid)
+    {
+        throughputFields.push_back(fid);
+    }
+    for (unsigned short fid = DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND; fid <= DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND;
+         ++fid)
     {
         throughputFields.push_back(fid);
     }
@@ -2088,6 +3068,83 @@ TEST_CASE("DcgmCacheManager: pure state helpers")
     }
 }
 
+SCENARIO("CacheManager: driver attach, vGPU lookup, and bind-event helpers")
+{
+    GIVEN("field metadata is initialized")
+    {
+        ScopedDcgmFields dcgmFields;
+
+        WHEN("driver attach and setter preconditions run")
+        {
+            TestDcgmCacheManager cacheManager;
+            unsigned int const gpuId = cacheManager.AddFakeGpu();
+            dcgmcm_sample_t sample {};
+
+            cacheManager.m_nvmlLoaded.store(false, std::memory_order_release);
+            REQUIRE(cacheManager.DetachDriverImpl() == DCGM_ST_OK);
+            cacheManager.m_nvmlLoaded.store(true, std::memory_order_release);
+            REQUIRE(cacheManager.AttachDriverImpl() == DCGM_ST_OK);
+            cacheManager.m_nvmlLoaded.store(false, std::memory_order_release);
+
+            THEN("local errors are reported before NVML work")
+            {
+                CHECK(cacheManager.SetValueImpl(gpuId, DCGM_FI_DEV_CLOCKS_AUTOBOOST_MODE, nullptr) == DCGM_ST_BADPARAM);
+                CHECK(cacheManager.SetValueImpl(gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS + 1, &sample)
+                      == DCGM_ST_UNKNOWN_FIELD);
+                CHECK(cacheManager.SetValueImpl(gpuId, DCGM_FI_DEV_CLOCKS_AUTOBOOST_MODE, &sample)
+                      == DCGM_ST_NVML_NOT_LOADED);
+            }
+        }
+
+        WHEN("cached vGPU and topology state is queried")
+        {
+            TestDcgmCacheManager cacheManager;
+            unsigned int const gpuId            = cacheManager.AddFakeGpu();
+            auto first                          = std::make_unique<dcgmcm_vgpu_info_t>();
+            auto second                         = std::make_unique<dcgmcm_vgpu_info_t>();
+            first->vgpuId.vgpuInstance          = 0x101;
+            second->vgpuId.vgpuInstance         = 0x202;
+            first->found                        = true;
+            second->found                       = true;
+            first->next                         = second.get();
+            cacheManager.m_gpus[gpuId].vgpuList = first.get();
+            DcgmNs::Defer cleanupVgpuList([&] { cacheManager.m_gpus[gpuId].vgpuList = nullptr; });
+
+            THEN("lookup helpers return deterministic local results")
+            {
+                auto found = cacheManager.GetSafeVgpuInstance(0x202);
+                REQUIRE(found.has_value());
+                CHECK(found->vgpuInstance == 0x202);
+                CHECK_FALSE(cacheManager.GetSafeVgpuInstance(0x303).has_value());
+
+                dcgmAffinity_t affinity {};
+                cacheManager.m_nvmlLoaded.store(false, std::memory_order_release);
+                CHECK(cacheManager.PopulateCpuAffinity(affinity) == DCGM_ST_NVML_NOT_LOADED);
+
+                std::vector<unsigned int> gpuIds { gpuId };
+                uint64_t outputGpus = 0;
+                CHECK(cacheManager.SelectGpusByTopologyImpl(gpuIds, 2, outputGpus) == DCGM_ST_INSUFFICIENT_SIZE);
+                CHECK(outputGpus == (1ULL << gpuId));
+            }
+        }
+
+        WHEN("a system bind event is recorded")
+        {
+            TestDcgmCacheManager cacheManager;
+            cacheManager.RecordBindUnbindEvent(DcgmBUEventStateSystemReinitializationCompleted);
+
+            THEN("the latest bind-event sample exposes that state")
+            {
+                dcgmcm_sample_t sample {};
+                REQUIRE(cacheManager.GetLatestSample(
+                            DCGM_FE_NONE, DCGM_FE_NONE, DCGM_FI_SYSTEM_GPU_BIND_EVENT, &sample, nullptr)
+                        == DCGM_ST_OK);
+                CHECK(sample.val.i64 == DcgmBUEventStateSystemReinitializationCompleted);
+            }
+        }
+    }
+}
+
 TEST_CASE("GetMultipleLatestLiveSamples: MIG entity remapping for mapped fields")
 {
     auto restoreEnv = WithNvmlInjectionSkuFile("H200.yaml");
@@ -2443,9 +3500,19 @@ TEST_CASE("DcgmCacheManager::IsModulePushedFieldId")
 
     SECTION("Returns true for NvSwitch fields (700-899)")
     {
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_FIRST_NVSWITCH_FIELD_ID) == true);
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_LAST_NVSWITCH_FIELD_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSTEM_NVSWITCH_LAST_ID) == true);
         CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND));
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND));
     }
 
     SECTION("Returns false for NVLink TX/RX throughput fields (IDs overlap NvSwitch range)")
@@ -2458,22 +3525,46 @@ TEST_CASE("DcgmCacheManager::IsModulePushedFieldId")
         CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL) == false);
     }
 
+    SECTION("Returns false for NVLink TX/RX bytes-per-second fields allocated after the NvSwitch block")
+    {
+        auto const fieldId = GENERATE(DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L1_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L8_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L16_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L17_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L1_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L8_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L16_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L17_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND);
+        CAPTURE(fieldId);
+        CHECK(cm.IsModulePushedFieldId(fieldId) == false);
+    }
+
     SECTION("Returns true for profiling fields")
     {
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_PROF_FIRST_ID) == true);
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_PROF_LAST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_PROF_FIELD_FIRST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_PROF_FIELD_LAST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_PROF_FIELD_CACHE_RATIO_FIRST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_PROF_FIELD_CACHE_RATIO_LAST_ID) == true);
     }
 
     SECTION("Returns true for sysmon fields (1100-1141)")
     {
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSMON_FIRST_ID) == true);
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSMON_LAST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSTEM_CPU_FIRST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSTEM_CPU_LAST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_CPU_CLOCK_HERTZ) == true);
     }
 
     SECTION("Returns true for ConnectX fields (1300-1399)")
     {
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID) == true);
-        CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSTEM_CONNECTX_FIRST_ID) == true);
+        CHECK(cm.IsModulePushedFieldId(DCGM_FI_SYSTEM_CONNECTX_LAST_ID) == true);
         CHECK(cm.IsModulePushedFieldId(DCGM_FI_DEV_CONNECTX_HEALTH) == true);
     }
 
@@ -2508,11 +3599,13 @@ TEST_CASE("DcgmCacheManager::IsModulePushedFieldId")
 
 TEST_CASE("DCGM_FIELD_ID_IS_PROF_FIELD")
 {
-    static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_FIRST_ID));
-    static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_LAST_ID));
+    static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_FIELD_FIRST_ID));
+    static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_FIELD_LAST_ID));
     static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_FP16_CYCLES_ACTIVE_TOTAL));
     static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID));
     static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID));
+    static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_FIELD_CACHE_RATIO_FIRST_ID));
+    static_assert(DCGM_FIELD_ID_IS_PROF_FIELD(DCGM_FI_PROF_FIELD_CACHE_RATIO_LAST_ID));
 
     static_assert(!DCGM_FIELD_ID_IS_PROF_FIELD(1000));
     static_assert(!DCGM_FIELD_ID_IS_PROF_FIELD(1097));
@@ -2523,19 +3616,19 @@ TEST_CASE("DCGM_FIELD_ID_IS_PROF_FIELD")
 TEST_CASE("DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH")
 {
     // PCIe throughput
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_PCIE_TX_BYTES));
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_PCIE_RX_BYTES));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND));
     // NVLink aggregate throughput
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_TX_BYTES));
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_RX_BYTES));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND));
     // NVLink per-link throughput (legacy L0-L17 and dcgm_link_t-keyed)
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST));
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID));
     static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID));
     static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID));
     // C2C throughput
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_C2C_TX_ALL_BYTES));
-    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_C2C_RX_DATA_BYTES));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_C2C_TX_BYTES_PER_SECOND));
+    static_assert(DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_C2C_RX_DATA_BYTES_PER_SECOND));
 
     // Ratio fields are not bandwidth
     static_assert(!DCGM_FIELD_ID_IS_GPM_MIB_BANDWIDTH(DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO));
@@ -3054,7 +4147,7 @@ TEST_CASE("GetMultipleLatestLiveSamples: GPU-only legacy NVLink profiling fields
     std::vector<dcgmGroupEntityPair_t> entities = { { DCGM_FE_LINK, link.raw } };
 
     for (unsigned short const fieldId :
-         { DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST, DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST })
+         { DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID, DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID })
     {
         CAPTURE(fieldId);
         std::vector<unsigned short> fieldIds = { fieldId };
@@ -3088,8 +4181,8 @@ SCENARIO("CacheManager: legacy NVLink profiling dispatch rejects missing watch i
         WHEN("each legacy NVLink profiling field is dispatched")
         {
             std::vector<std::pair<unsigned short, dcgmReturn_t>> results;
-            for (unsigned short fieldId = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST;
-                 fieldId <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST;
+            for (unsigned short fieldId = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID;
+                 fieldId <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID;
                  ++fieldId)
             {
                 auto *fieldMeta = DcgmFieldGetById(fieldId);
@@ -3897,7 +4990,7 @@ SCENARIO("CacheManager: field info reports validation, watcher, and timeseries s
                 CHECK(cm.GetCacheManagerFieldInfo(&info) == DCGM_ST_VER_MISMATCH);
 
                 info.version = dcgmCacheManagerFieldInfo_version4;
-                info.fieldId = DCGM_FI_MAX_FIELDS;
+                info.fieldId = DCGM_FI_SYSTEM_FIELD_MAX_IDS;
                 CHECK(cm.GetCacheManagerFieldInfo(&info) == DCGM_ST_BADPARAM);
 
                 info.fieldId = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
@@ -4085,7 +5178,7 @@ SCENARIO("CacheManager: time-series allocation, quota, and SetValue local errors
         WHEN("local validation handles nulls, unknown fields, unloaded NVML, bad GPUs, and lost GPUs")
         {
             auto const nullRet         = cacheManager.SetValueImpl(gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, nullptr);
-            auto const unknownFieldRet = cacheManager.SetValueImpl(gpuId, DCGM_FI_MAX_FIELDS, &value);
+            auto const unknownFieldRet = cacheManager.SetValueImpl(gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, &value);
             cacheManager.m_nvmlLoaded.store(false, std::memory_order_release);
             auto const nvmlNotLoadedRet = cacheManager.SetValueImpl(gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &value);
             cacheManager.m_nvmlLoaded.store(true, std::memory_order_release);
@@ -4148,6 +5241,181 @@ SCENARIO("CacheManager: XID recording and live-sample helpers use cached fake en
             }
         }
 
+        WHEN("a normalized v3 NVML XID event is processed")
+        {
+            nvmlEventData_t eventData {
+                .device            = nullptr,
+                .eventType         = nvmlEventTypeXidCriticalError,
+                .eventData         = 95,
+                .gpuInstanceId     = DCGM_BLANK_ENTITY_ID,
+                .computeInstanceId = DCGM_BLANK_ENTITY_ID,
+            };
+            unsigned int updatedMigGpuId = DCGM_MAX_NUM_DEVICES;
+
+            cacheManager.ProcessNvmlEvent(eventData, gpuId, threadCtx, now, updatedMigGpuId);
+
+            THEN("the normalized event is recorded through the legacy-compatible path")
+            {
+                dcgmcm_sample_t latest {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_XID_ERROR, &latest, nullptr)
+                        == DCGM_ST_OK);
+                CHECK(latest.timestamp == now);
+                CHECK(latest.val.i64 == 95);
+                CHECK(updatedMigGpuId == DCGM_MAX_NUM_DEVICES);
+            }
+        }
+
+        WHEN("a legacy XID is followed by its GOE copy")
+        {
+            auto const observedAt     = std::chrono::steady_clock::time_point {};
+            bool const recordedLegacy = cacheManager.RecordDeduplicatedXidForTest(gpuId, 96, false, observedAt, now);
+            bool const recordedGoe    = cacheManager.RecordDeduplicatedXidForTest(
+                gpuId, 96, true, observedAt + std::chrono::seconds { 1 }, now + 1);
+
+            THEN("only the first copy is recorded")
+            {
+                CHECK(recordedLegacy);
+                CHECK_FALSE(recordedGoe);
+
+                std::array<dcgmcm_sample_t, 2> samples {};
+                int sampleCount = samples.size();
+                REQUIRE(cacheManager.GetSamples(DCGM_FE_GPU,
+                                                gpuId,
+                                                DCGM_FI_DEV_XID_ERROR,
+                                                samples.data(),
+                                                &sampleCount,
+                                                0,
+                                                0,
+                                                DCGM_ORDER_ASCENDING,
+                                                nullptr)
+                        == DCGM_ST_OK);
+                CHECK(sampleCount == 1);
+                CHECK(samples[0].val.i64 == 96);
+            }
+        }
+
+        WHEN("a GOE XID is followed by its legacy copy")
+        {
+            auto const observedAt     = std::chrono::steady_clock::time_point {};
+            bool const recordedGoe    = cacheManager.RecordDeduplicatedXidForTest(gpuId, 97, true, observedAt, now);
+            bool const recordedLegacy = cacheManager.RecordDeduplicatedXidForTest(
+                gpuId, 97, false, observedAt + std::chrono::seconds { 1 }, now + 1);
+
+            THEN("only the first copy is recorded")
+            {
+                CHECK(recordedGoe);
+                CHECK_FALSE(recordedLegacy);
+
+                std::array<dcgmcm_sample_t, 2> samples {};
+                int sampleCount = samples.size();
+                REQUIRE(cacheManager.GetSamples(DCGM_FE_GPU,
+                                                gpuId,
+                                                DCGM_FI_DEV_XID_ERROR,
+                                                samples.data(),
+                                                &sampleCount,
+                                                0,
+                                                0,
+                                                DCGM_ORDER_ASCENDING,
+                                                nullptr)
+                        == DCGM_ST_OK);
+                CHECK(sampleCount == 1);
+                CHECK(samples[0].val.i64 == 97);
+            }
+        }
+
+        WHEN("the same source reports the same XID twice")
+        {
+            auto const observedAt       = std::chrono::steady_clock::time_point {};
+            bool const recordedFirst    = cacheManager.RecordDeduplicatedXidForTest(gpuId, 98, true, observedAt, now);
+            bool const recordedRepeated = cacheManager.RecordDeduplicatedXidForTest(
+                gpuId, 98, true, observedAt + std::chrono::seconds { 1 }, now + 1);
+
+            THEN("both same-source events are retained")
+            {
+                CHECK(recordedFirst);
+                CHECK(recordedRepeated);
+
+                std::array<dcgmcm_sample_t, 2> samples {};
+                int sampleCount = samples.size();
+                REQUIRE(cacheManager.GetSamples(DCGM_FE_GPU,
+                                                gpuId,
+                                                DCGM_FI_DEV_XID_ERROR,
+                                                samples.data(),
+                                                &sampleCount,
+                                                0,
+                                                0,
+                                                DCGM_ORDER_ASCENDING,
+                                                nullptr)
+                        == DCGM_ST_OK);
+                CHECK(sampleCount == 2);
+            }
+        }
+
+        WHEN("multiple same-code XIDs are delivered by each source")
+        {
+            auto const observedAt = std::chrono::steady_clock::time_point {};
+            std::array<bool, 4> const recorded {
+                cacheManager.RecordDeduplicatedXidForTest(gpuId, 100, false, observedAt, now),
+                cacheManager.RecordDeduplicatedXidForTest(
+                    gpuId, 100, false, observedAt + std::chrono::seconds { 1 }, now + 1),
+                cacheManager.RecordDeduplicatedXidForTest(
+                    gpuId, 100, true, observedAt + std::chrono::seconds { 2 }, now + 2),
+                cacheManager.RecordDeduplicatedXidForTest(
+                    gpuId, 100, true, observedAt + std::chrono::seconds { 3 }, now + 3),
+            };
+
+            THEN("each opposite-source copy consumes one unmatched event")
+            {
+                CHECK(recorded == std::array { true, true, false, false });
+
+                std::array<dcgmcm_sample_t, 4> samples {};
+                int sampleCount = samples.size();
+                REQUIRE(cacheManager.GetSamples(DCGM_FE_GPU,
+                                                gpuId,
+                                                DCGM_FI_DEV_XID_ERROR,
+                                                samples.data(),
+                                                &sampleCount,
+                                                0,
+                                                0,
+                                                DCGM_ORDER_ASCENDING,
+                                                nullptr)
+                        == DCGM_ST_OK);
+                CHECK(sampleCount == 2);
+            }
+        }
+
+        WHEN("opposite-source copies arrive outside the deduplication window")
+        {
+            auto const observedAt      = std::chrono::steady_clock::time_point {};
+            bool const recordedLegacy  = cacheManager.RecordDeduplicatedXidForTest(gpuId, 99, false, observedAt, now);
+            bool const recordedLateGoe = cacheManager.RecordDeduplicatedXidForTest(
+                gpuId,
+                99,
+                true,
+                observedAt + TestDcgmCacheManager::XidDedupWindowForTest() + std::chrono::seconds { 1 },
+                now + 1);
+
+            THEN("both events are retained")
+            {
+                CHECK(recordedLegacy);
+                CHECK(recordedLateGoe);
+
+                std::array<dcgmcm_sample_t, 2> samples {};
+                int sampleCount = samples.size();
+                REQUIRE(cacheManager.GetSamples(DCGM_FE_GPU,
+                                                gpuId,
+                                                DCGM_FI_DEV_XID_ERROR,
+                                                samples.data(),
+                                                &sampleCount,
+                                                0,
+                                                0,
+                                                DCGM_ORDER_ASCENDING,
+                                                nullptr)
+                        == DCGM_ST_OK);
+                CHECK(sampleCount == 2);
+            }
+        }
+
         WHEN("the XID is requested through the multi-entity latest-sample helper")
         {
             cacheManager.RecordXidForGpu(gpuId, threadCtx, 31, NVML_SUCCESS, now);
@@ -4181,6 +5449,24 @@ SCENARIO("CacheManager: XID recording and live-sample helpers use cached fake en
                 CHECK(fv->entityId == gpuId + 1);
                 CHECK(fv->fieldId == DCGM_FI_DEV_XID_ERROR);
                 CHECK(fv->status != DCGM_ST_OK);
+            }
+        }
+    }
+
+    GIVEN("a cached GPU UUID")
+    {
+        SafeCopyTo(cacheManager.m_gpus[gpuId].uuid, "GPU-01234567-89ab-cdef-0123-456789abcdef");
+
+        WHEN("v3 event UUIDs are resolved")
+        {
+            auto const matchingGpuId = cacheManager.GetGpuIdFromUuid("GPU-01234567-89ab-cdef-0123-456789abcdef");
+            auto const unknownGpuId  = cacheManager.GetGpuIdFromUuid("GPU-fedcba98-7654-3210-fedc-ba9876543210");
+
+            THEN("only the cached UUID maps to a GPU")
+            {
+                REQUIRE(matchingGpuId.has_value());
+                CHECK(*matchingGpuId == gpuId);
+                CHECK_FALSE(unknownGpuId.has_value());
             }
         }
     }
@@ -4929,7 +6215,7 @@ SCENARIO("CacheManager: string and blob samples are copied and released through 
         WHEN("null arrays and unknown fields are passed to FreeSamples")
         {
             auto const nullRet         = cacheManager.FreeSamples(nullptr, 1, DCGM_FI_DEV_GPU_NAME);
-            auto const unknownFieldRet = cacheManager.FreeSamples(&sample, 1, DCGM_FI_MAX_FIELDS);
+            auto const unknownFieldRet = cacheManager.FreeSamples(&sample, 1, DCGM_FI_SYSTEM_FIELD_MAX_IDS);
             auto const intFieldRet     = cacheManager.FreeSamples(&sample, 1, DCGM_FI_DEV_ECC_MODE);
 
             THEN("null cleanup is rejected, unknown fields fail, and non-owned field types are accepted")
@@ -5129,10 +6415,10 @@ SCENARIO("CacheManager: local helpers cover field validation SKU and CUDA visibl
         {
             auto const validGlobalRet   = cacheManager.CheckValidGlobalField(DCGM_FI_SYSTEM_DRIVER_VERSION);
             auto const deviceGlobalRet  = cacheManager.CheckValidGlobalField(DCGM_FI_DEV_GPU_TEMP_CELSIUS);
-            auto const unknownGlobalRet = cacheManager.CheckValidGlobalField(DCGM_FI_MAX_FIELDS);
+            auto const unknownGlobalRet = cacheManager.CheckValidGlobalField(DCGM_FI_SYSTEM_FIELD_MAX_IDS);
             auto const validGpuRet      = cacheManager.CheckValidGpuField(gpu0, DCGM_FI_DEV_GPU_TEMP_CELSIUS);
             auto const globalGpuRet     = cacheManager.CheckValidGpuField(gpu0, DCGM_FI_SYSTEM_DRIVER_VERSION);
-            auto const unknownGpuRet    = cacheManager.CheckValidGpuField(gpu0, DCGM_FI_MAX_FIELDS);
+            auto const unknownGpuRet    = cacheManager.CheckValidGpuField(gpu0, DCGM_FI_SYSTEM_FIELD_MAX_IDS);
             auto const badGpuRet = cacheManager.CheckValidGpuField(DCGM_MAX_NUM_DEVICES, DCGM_FI_DEV_GPU_TEMP_CELSIUS);
 
             THEN("each invalid domain reports the specific local status")
@@ -5774,10 +7060,16 @@ SCENARIO("CacheManager: process accounting helper validation stays local and det
                 DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, pidInfo.data(), &numPids, 0, 0);
             auto const unwatchedStructRet = cacheManager.GetUniquePidLists(
                 DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GRAPHICS_PIDS, 0, pidInfo.data(), &numPids, 0, 0);
-            auto const nullPidArrayRet = cacheManager.GetUniquePidLists(
-                DCGM_FE_GPU, gpuId, DCGM_FI_DEV_COMPUTE_PIDS, 0, static_cast<unsigned int *>(nullptr), &numPids, 0, 0);
+            auto const nullPidArrayRet      = cacheManager.GetUniquePidLists(DCGM_FE_GPU,
+                                                                             gpuId,
+                                                                             DCGM_FI_DEV_GPU_COMPUTE_PIDS,
+                                                                             0,
+                                                                             static_cast<unsigned int *>(nullptr),
+                                                                             &numPids,
+                                                                             0,
+                                                                             0);
             auto const unwatchedPidArrayRet = cacheManager.GetUniquePidLists(
-                DCGM_FE_GPU, gpuId, DCGM_FI_DEV_COMPUTE_PIDS, 0, pids.data(), &numPids, 0, 0);
+                DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_COMPUTE_PIDS, 0, pids.data(), &numPids, 0, 0);
 
             THEN("the overloads return precise validation statuses without modifying caller buffers")
             {
@@ -6421,9 +7713,9 @@ SCENARIO("CacheManager: GPU field reader buffers NVML errors with a blocked task
                 size_t elementCount;
             };
 
-            std::array<ExpectedBlockedField, 8> const fields {
+            std::array<ExpectedBlockedField, 10> const fields {
                 ExpectedBlockedField {
-                    DCGM_FI_DEV_COMPUTE_PIDS, DCGM_ST_BADPARAM, NVML_ERROR_INVALID_ARGUMENT, DCGM_FT_BINARY, 0 },
+                    DCGM_FI_DEV_GPU_COMPUTE_PIDS, DCGM_ST_BADPARAM, NVML_ERROR_INVALID_ARGUMENT, DCGM_FT_BINARY, 0 },
                 ExpectedBlockedField {
                     DCGM_FI_DEV_GRAPHICS_PIDS, DCGM_ST_BADPARAM, NVML_ERROR_INVALID_ARGUMENT, DCGM_FT_BINARY, 0 },
                 ExpectedBlockedField { DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS,
@@ -6434,6 +7726,16 @@ SCENARIO("CacheManager: GPU field reader buffers NVML errors with a blocked task
                 ExpectedBlockedField {
                     DCGM_FI_DEV_GPU_UTIL_SAMPLES, DCGM_ST_BADPARAM, NVML_ERROR_INVALID_ARGUMENT, DCGM_FT_DOUBLE, 1 },
                 ExpectedBlockedField { DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES,
+                                       DCGM_ST_BADPARAM,
+                                       NVML_ERROR_INVALID_ARGUMENT,
+                                       DCGM_FT_DOUBLE,
+                                       1 },
+                ExpectedBlockedField { DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO,
+                                       DCGM_ST_BADPARAM,
+                                       NVML_ERROR_INVALID_ARGUMENT,
+                                       DCGM_FT_DOUBLE,
+                                       1 },
+                ExpectedBlockedField { DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO,
                                        DCGM_ST_BADPARAM,
                                        NVML_ERROR_INVALID_ARGUMENT,
                                        DCGM_FT_DOUBLE,
@@ -6670,8 +7972,20 @@ SCENARIO("CacheManager: live GPU sampling covers injected NVML success fields")
             {
                 fieldIds.push_back(fieldId);
             }
+            for (unsigned short fieldId = DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND;
+                 fieldId <= DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND;
+                 ++fieldId)
+            {
+                fieldIds.push_back(fieldId);
+            }
             for (unsigned short fieldId = DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0;
                  fieldId <= DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL;
+                 ++fieldId)
+            {
+                fieldIds.push_back(fieldId);
+            }
+            for (unsigned short fieldId = DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND;
+                 fieldId <= DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND;
                  ++fieldId)
             {
                 fieldIds.push_back(fieldId);
@@ -6736,6 +8050,88 @@ SCENARIO("CacheManager: live GPU sampling covers injected NVML success fields")
                 {
                     CAPTURE(fieldId);
                     CHECK(observedFields.contains(fieldId));
+                }
+            }
+        }
+    }
+
+    GIVEN("legacy and base-unit per-link throughput watches without background polling")
+    {
+        std::array<std::tuple<unsigned short, unsigned short, DcgmcmDirection_t>, 3> const fields { {
+            { DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+              DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK,
+              DcgmcmDirectionAll },
+            { DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND,
+              DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK,
+              DcgmcmDirectionTx },
+            { DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND,
+              DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK,
+              DcgmcmDirectionRx },
+        } };
+        std::array<std::tuple<unsigned long long, unsigned long long, long long, long long>, 3> const cases { {
+            { 42'000, 0, 43'008'000, 43 },
+            { 1ULL << 53, 0, DCGM_INT64_BLANK, 9'223'372'036'854LL },
+            { 1, 2, DCGM_INT64_BLANK, 0 },
+        } };
+        TestDcgmCacheManager cacheManager;
+        REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+        nvmlDevice_t device {};
+        REQUIRE(nvmlDeviceGetHandleByIndex(0, &device) == NVML_SUCCESS);
+        dcgm_link_t link {};
+        link.parsed.type = DCGM_FE_GPU;
+        DcgmWatcher watcher(DcgmWatcherTypeClient, 7580);
+        WHEN("two polls sample counters one second apart")
+        {
+            // Reuse initialization across cases to keep sanitizer runs within the test timeout.
+            for (auto const &[fieldId, legacyFieldId, direction] : fields)
+            {
+                for (auto const &[counter, previousCounter, expected, legacyExpected] : cases)
+                {
+                    CAPTURE(fieldId, counter, previousCounter);
+                    std::vector<unsigned short> fieldIds { legacyFieldId, fieldId };
+                    for (auto id : fieldIds)
+                    {
+                        bool firstWatcher = false;
+                        REQUIRE(cacheManager.AddFieldWatch(
+                                    DCGM_FE_LINK, link.raw, id, 0, 14400.0, 2, watcher, false, false, firstWatcher)
+                                == DCGM_ST_OK);
+                    }
+
+                    timelib64_t const startTime = timelib_usecSince1970();
+                    for (auto sampleIndex : { 0, 1 })
+                    {
+                        auto const value = sampleIndex == 0 ? previousCounter : counter;
+                        for (auto nvmlFieldId :
+                             { NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX })
+                        {
+                            nvmlFieldValue_t raw {};
+                            raw.fieldId      = nvmlFieldId;
+                            raw.nvmlReturn   = NVML_SUCCESS;
+                            raw.valueType    = NVML_VALUE_TYPE_UNSIGNED_LONG_LONG;
+                            raw.timestamp    = startTime + sampleIndex * static_cast<timelib64_t>(1e6);
+                            bool const isTx  = nvmlFieldId == NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX;
+                            raw.value.ullVal = isTx == (direction == DcgmcmDirectionTx) ? value : 0;
+                            if (direction == DcgmcmDirectionAll)
+                            {
+                                raw.value.ullVal = isTx ? value / 2 : value - value / 2;
+                            }
+                            REQUIRE(nvmlDeviceInjectFieldValue(device, &raw) == NVML_SUCCESS);
+                        }
+                        cacheManager.RunOneUpdateCycleForTest();
+                        for (auto id : fieldIds)
+                        {
+                            CAPTURE(sampleIndex, id);
+                            dcgmcm_sample_t cached {};
+                            REQUIRE(cacheManager.GetLatestSample(DCGM_FE_LINK, link.raw, id, &cached, nullptr)
+                                    == DCGM_ST_OK);
+                            CHECK(cached.val.i64
+                                  == (sampleIndex == 0 ? 0 : (id == fieldId ? expected : legacyExpected)));
+                        }
+                    }
+                    for (auto id : fieldIds)
+                    {
+                        REQUIRE(cacheManager.RemoveFieldWatch(DCGM_FE_LINK, link.raw, id, 1, watcher) == DCGM_ST_OK);
+                    }
                 }
             }
         }
@@ -6883,6 +8279,26 @@ SCENARIO("CacheManager: watch metadata update helper validates inputs and update
             }
         }
 
+        WHEN("the helper is called for a watched profiling field faster than 10Hz")
+        {
+            auto *profWatchInfo
+                = cacheManager.GetEntityWatchInfo(DCGM_FE_GPU, gpuId, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO, 1);
+            REQUIRE(profWatchInfo != nullptr);
+            profWatchInfo->isWatched           = 1;
+            profWatchInfo->monitorIntervalUsec = DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS;
+            profWatchInfo->maxAgeUsec          = 9;
+
+            auto const ret = cacheManager.UpdateFieldWatch(
+                profWatchInfo, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS - 1, 45.0, 5, watcher);
+
+            THEN("the request is rejected and the timing metadata is preserved")
+            {
+                CHECK(ret == DCGM_ST_WATCH_FREQUENCY);
+                CHECK(profWatchInfo->monitorIntervalUsec == DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS);
+                CHECK(profWatchInfo->maxAgeUsec == 9);
+            }
+        }
+
         WHEN("the helper is called for a watched field")
         {
             watchInfo->isWatched           = 1;
@@ -6957,6 +8373,29 @@ SCENARIO("CacheManager: injected and buffered samples cover boundary field types
                 dcgmcm_sample_t latest {};
                 CHECK(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &latest, nullptr)
                       == DCGM_ST_NOT_WATCHED);
+            }
+        }
+    }
+
+    GIVEN("an unwatched global diagnostic result")
+    {
+        DcgmFvBuffer fvBuffer;
+        timelib64_t const now = timelib_usecSince1970();
+        REQUIRE(fvBuffer.AddInt64Value(
+                    DCGM_FE_NONE, 0, DCGM_FI_DEV_DIAG_CPU_SDC_RESULT, DCGM_DIAG_RESULT_PASS, now, DCGM_ST_OK)
+                != nullptr);
+
+        WHEN("the diagnostic module appends the result")
+        {
+            auto const appendRet = cacheManager.AppendSamples(&fvBuffer);
+
+            THEN("the result remains available to a later reader")
+            {
+                REQUIRE(appendRet == DCGM_ST_OK);
+                dcgmcm_sample_t latest {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_NONE, 0, DCGM_FI_DEV_DIAG_CPU_SDC_RESULT, &latest, nullptr)
+                        == DCGM_ST_OK);
+                CHECK(latest.val.i64 == DCGM_DIAG_RESULT_PASS);
             }
         }
     }
@@ -7389,7 +8828,7 @@ SCENARIO("CacheManager: broad sample and watch contracts stay deterministic for 
                                                              static_cast<dcgmOrder_t>(99),
                                                              nullptr);
             auto const unknownFieldRet
-                = cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_MAX_FIELDS, &sample, nullptr);
+                = cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, &sample, nullptr);
             auto const badInjectRet = cacheManager.InjectSamples(DCGM_FE_GPU, gpuId, 0, &sample, 1);
 
             THEN("the public APIs reject each single-fault invalid request")
@@ -7433,7 +8872,8 @@ SCENARIO("CacheManager: global sample paths normalize entity metadata and skip i
         }
 
         DcgmFvBuffer fvBuffer;
-        REQUIRE(fvBuffer.AddInt64Value(DCGM_FE_GPU, gpuId, DCGM_FI_MAX_FIELDS, 111, 4000, DCGM_ST_OK) != nullptr);
+        REQUIRE(fvBuffer.AddInt64Value(DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, 111, 4000, DCGM_ST_OK)
+                != nullptr);
         REQUIRE(fvBuffer.AddStringValue(
                     DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_DRIVER_VERSION, "global-driver-row", 4010, DCGM_ST_OK)
                 != nullptr);
@@ -7475,7 +8915,8 @@ SCENARIO("CacheManager: global sample paths normalize entity metadata and skip i
 
         WHEN("the sample is injected")
         {
-            auto const injectRet = cacheManager.InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_MAX_FIELDS, &sample, 1);
+            auto const injectRet
+                = cacheManager.InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, &sample, 1);
 
             THEN("the missing field metadata is reported as a generic injection failure")
             {
@@ -9206,7 +10647,7 @@ SCENARIO("CacheManager: cached sample edge contracts preserve public outputs")
 
         std::vector<dcgmGroupEntityPair_t> entities { { DCGM_FE_GPU, gpuId } };
         std::vector<unsigned short> noFields;
-        std::vector<unsigned short> badFields { DCGM_FI_MAX_FIELDS };
+        std::vector<unsigned short> badFields { DCGM_FI_SYSTEM_FIELD_MAX_IDS };
 
         WHEN("the request is empty, missing output, or names an unknown field")
         {
@@ -9363,6 +10804,12 @@ SCENARIO("CacheManager: public cleanup and fabric error helpers expose determini
                                            wereFirstWatcher)
                 == DCGM_ST_OK);
         REQUIRE(wereFirstWatcher);
+
+        dcgmcm_sample_t injectedSample {};
+        injectedSample.timestamp = timelib_usecSince1970();
+        injectedSample.val.i64   = 71;
+        REQUIRE(cacheManager.InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &injectedSample, 1)
+                == DCGM_ST_OK);
         cacheManager.AddMetaGroupWatchedField(
             DCGM_GROUP_ALL_GPUS, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 1000, 60.0, 2, clientWatcher);
         REQUIRE_FALSE(cacheManager.m_metaGroupWatchedFields[DCGM_GROUP_ALL_GPUS].empty());
@@ -9378,6 +10825,14 @@ SCENARIO("CacheManager: public cleanup and fabric error helpers expose determini
                 CHECK(gpuWatch->watchers.empty());
                 CHECK(gpuWatch->isWatched == 0);
                 CHECK(gpuWatch->hasSubscribedWatchers == 0);
+
+                // Characterizes current disconnect behavior; remove if ordinary connection cleanup clears cached
+                // samples.
+                dcgmcm_sample_t latestSample {};
+                REQUIRE(cacheManager.GetLatestSample(
+                            DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &latestSample, nullptr)
+                        == DCGM_ST_OK);
+                CHECK(latestSample.val.i64 == injectedSample.val.i64);
 
                 auto *globalWatch = cacheManager.GetGlobalWatchInfo(DCGM_FI_SYSTEM_DRIVER_VERSION, 0);
                 REQUIRE(globalWatch != nullptr);
@@ -12030,7 +13485,133 @@ SCENARIO("CacheManager: percent fields convert to ratio")
     }
 }
 
-SCENARIO("CacheManager: nanosecond violation fields convert to seconds")
+SCENARIO("CacheManager: power smoothing percentages convert to ratios")
+{
+    constexpr std::array<std::tuple<double, double, nvmlReturn_t>, 8> conversionCases { {
+        { 0.0, 0.0, NVML_SUCCESS },
+        { 0.01, 0.0001, NVML_SUCCESS },
+        { 34.56, 0.3456, NVML_SUCCESS },
+        { 99.99, 0.9999, NVML_SUCCESS },
+        { 100.0, 1.0, NVML_SUCCESS },
+        { 34.56, 0.0, NVML_ERROR_NOT_SUPPORTED },
+        { 34.56, 0.0, NVML_ERROR_NO_PERMISSION },
+        { 34.56, 0.0, NVML_ERROR_UNKNOWN },
+    } };
+
+    auto restoreEnv = WithNvmlInjectionSkuFile("H200.yaml");
+    if (!restoreEnv)
+    {
+        SKIP("Sku file not found: H200.yaml");
+    }
+
+    ScopedDcgmFields dcgmFields;
+
+    REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
+    DcgmNs::Defer deferNvml([] { nvmlShutdown(); });
+
+    struct PercentageToRatioField
+    {
+        unsigned short legacyFieldId; // percentage DOUBLE
+        unsigned short ratioFieldId;  // ratio DOUBLE
+        unsigned int nvmlFieldId;
+    };
+
+    constexpr std::array fields {
+        PercentageToRatioField { DCGM_FI_DEV_PWR_SMOOTHING_MAX_PERCENT_TMP_FLOOR_SETTING,
+                                 DCGM_FI_DEV_PWR_SMOOTHING_MAX_TMP_FLOOR_RATIO,
+                                 NVML_FI_PWR_SMOOTHING_MAX_PERCENT_TMP_FLOOR_SETTING },
+        PercentageToRatioField { DCGM_FI_DEV_PWR_SMOOTHING_MIN_PERCENT_TMP_FLOOR_SETTING,
+                                 DCGM_FI_DEV_PWR_SMOOTHING_MIN_TMP_FLOOR_RATIO,
+                                 NVML_FI_PWR_SMOOTHING_MIN_PERCENT_TMP_FLOOR_SETTING },
+        PercentageToRatioField { DCGM_FI_DEV_PWR_SMOOTHING_HW_CIRCUITRY_PERCENT_LIFETIME_REMAINING,
+                                 DCGM_FI_DEV_PWR_SMOOTHING_LIFETIME_REMAINING_RATIO,
+                                 NVML_FI_PWR_SMOOTHING_HW_CIRCUITRY_PERCENT_LIFETIME_REMAINING },
+        PercentageToRatioField { DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_PERCENT_TMP_FLOOR,
+                                 DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_TMP_FLOOR_RATIO,
+                                 NVML_FI_PWR_SMOOTHING_PROFILE_PERCENT_TMP_FLOOR },
+        PercentageToRatioField { DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_PERCENT_TMP_FLOOR,
+                                 DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_TMP_FLOOR_RATIO,
+                                 NVML_FI_PWR_SMOOTHING_ADMIN_OVERRIDE_PERCENT_TMP_FLOOR },
+    };
+
+    GIVEN("an initialized cache manager and injected GPU without background polling")
+    {
+        TestDcgmCacheManager cacheManager;
+        REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+        DcgmNs::Defer shutdownCacheManager([&] { cacheManager.Shutdown(); });
+
+        unsigned int constexpr gpuId = 0;
+        nvmlDevice_t nvmlDevice {};
+        REQUIRE(nvmlDeviceGetHandleByIndex(gpuId, &nvmlDevice) == NVML_SUCCESS);
+        DcgmWatcher watcher(DcgmWatcherTypeClient, 5584);
+
+        auto injectPercentage = [&](PercentageToRatioField const &field, nvmlReturn_t status, double percentage) {
+            nvmlFieldValue_t fv {};
+            fv.fieldId    = field.nvmlFieldId;
+            fv.nvmlReturn = status;
+            fv.valueType  = NVML_VALUE_TYPE_DOUBLE;
+            fv.value.dVal = percentage;
+            fv.timestamp  = timelib_usecSince1970();
+            REQUIRE(nvmlDeviceInjectFieldValue(nvmlDevice, &fv) == NVML_SUCCESS);
+        };
+
+        auto samplePair = [&](PercentageToRatioField const &field) {
+            dcgmcm_sample_t legacySample {};
+            dcgmcm_sample_t ratioSample {};
+            REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, field.legacyFieldId, &legacySample, nullptr)
+                    == DCGM_ST_OK);
+            REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, field.ratioFieldId, &ratioSample, nullptr)
+                    == DCGM_ST_OK);
+            // Clear watches and old samples before the next injection resets NVML values.
+            REQUIRE(cacheManager.RemoveFieldWatch(DCGM_FE_GPU, gpuId, field.legacyFieldId, 1, watcher) == DCGM_ST_OK);
+            REQUIRE(cacheManager.RemoveFieldWatch(DCGM_FE_GPU, gpuId, field.ratioFieldId, 1, watcher) == DCGM_ST_OK);
+            return std::pair { legacySample, ratioSample };
+        };
+
+        // Reuse NVML and cache-manager setup across cases to keep sanitizer runs within the test timeout.
+        for (auto const &[rawValue, expectedRatio, nvmlRet] : conversionCases)
+        {
+            CAPTURE(rawValue, nvmlRet);
+            REQUIRE(nvmlDeviceReset(nvmlDevice) == NVML_SUCCESS);
+            for (auto const &field : fields)
+            {
+                CAPTURE(field.legacyFieldId, field.ratioFieldId);
+                injectPercentage(field, nvmlRet, rawValue);
+                WatchField(cacheManager, gpuId, field.legacyFieldId, watcher);
+                WatchField(cacheManager, gpuId, field.ratioFieldId, watcher);
+            }
+            cacheManager.RunOneUpdateCycleForTest();
+
+            for (auto const &field : fields)
+            {
+                CAPTURE(field.legacyFieldId, field.ratioFieldId, rawValue, nvmlRet);
+                auto const *fieldMeta = DcgmFieldGetById(field.ratioFieldId);
+                REQUIRE(fieldMeta != nullptr);
+                CHECK(fieldMeta->fieldType == DCGM_FT_DOUBLE);
+                CHECK(fieldMeta->entityLevel == DCGM_FE_GPU);
+                CHECK(std::cmp_equal(fieldMeta->nvmlFieldId, field.nvmlFieldId));
+                CHECK_FALSE(cacheManager.IsModulePushedFieldId(field.ratioFieldId));
+
+                auto [legacySample, ratioSample] = samplePair(field);
+
+                if (nvmlRet == NVML_SUCCESS)
+                {
+                    CHECK(legacySample.val.d == rawValue);
+                    CHECK_THAT(ratioSample.val.d, Catch::Matchers::WithinRel(expectedRatio, 1e-12));
+                }
+                else
+                {
+                    CHECK(legacySample.val.d == NvmlErrorToDoubleValue(nvmlRet));
+                    CHECK(ratioSample.val.d == NvmlErrorToDoubleValue(nvmlRet));
+                }
+                REQUIRE(cacheManager.FreeSamples(&legacySample, 1, field.legacyFieldId) == DCGM_ST_OK);
+                REQUIRE(cacheManager.FreeSamples(&ratioSample, 1, field.ratioFieldId) == DCGM_ST_OK);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager: duration fields convert to seconds")
 {
     auto restoreEnv = WithNvmlInjectionSkuFile("H200.yaml");
     if (!restoreEnv)
@@ -12043,45 +13624,62 @@ SCENARIO("CacheManager: nanosecond violation fields convert to seconds")
     REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
     DcgmNs::Defer deferNvml([] { nvmlShutdown(); });
 
-    struct NanoToSecondsField
+    struct DurationToSecondsField
     {
-        unsigned short legacyFieldId;  // ns INT64
+        unsigned short legacyFieldId;  // ns or ms INT64
         unsigned short secondsFieldId; // seconds DOUBLE
         unsigned int nvmlFieldId;
+        bool milliseconds = false;
     };
 
-    // Add future ns→seconds migrations that share nvmlDeviceInjectFieldValue here.
+    // Add future duration→seconds migrations that share nvmlDeviceInjectFieldValue here.
     constexpr std::array fields {
-        NanoToSecondsField {
+        DurationToSecondsField {
             DCGM_FI_DEV_POWER_VIOLATION, DCGM_FI_DEV_GPU_POWER_THROTTLE_SECONDS_TOTAL, NVML_FI_DEV_PERF_POLICY_POWER },
-        NanoToSecondsField { DCGM_FI_DEV_THERMAL_VIOLATION,
-                             DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL,
-                             NVML_FI_DEV_PERF_POLICY_THERMAL },
-        NanoToSecondsField { DCGM_FI_DEV_SYNC_BOOST_VIOLATION,
-                             DCGM_FI_DEV_GPU_SYNC_BOOST_THROTTLE_SECONDS_TOTAL,
-                             NVML_FI_DEV_PERF_POLICY_SYNC_BOOST },
-        NanoToSecondsField { DCGM_FI_DEV_BOARD_LIMIT_VIOLATION,
-                             DCGM_FI_DEV_GPU_LIMIT_THROTTLE_SECONDS_TOTAL,
-                             NVML_FI_DEV_PERF_POLICY_BOARD_LIMIT },
-        NanoToSecondsField { DCGM_FI_DEV_LOW_UTIL_VIOLATION,
-                             DCGM_FI_DEV_GPU_LOW_UTIL_THROTTLE_SECONDS_TOTAL,
-                             NVML_FI_DEV_PERF_POLICY_LOW_UTILIZATION },
-        NanoToSecondsField { DCGM_FI_DEV_RELIABILITY_VIOLATION,
-                             DCGM_FI_DEV_GPU_RELIABILITY_THROTTLE_SECONDS_TOTAL,
-                             NVML_FI_DEV_PERF_POLICY_RELIABILITY },
-        NanoToSecondsField { DCGM_FI_DEV_TOTAL_APP_CLOCKS_VIOLATION,
-                             DCGM_FI_DEV_GPU_APP_THROTTLE_SECONDS_TOTAL,
-                             NVML_FI_DEV_PERF_POLICY_TOTAL_APP_CLOCKS },
-        NanoToSecondsField { DCGM_FI_DEV_TOTAL_BASE_CLOCKS_VIOLATION,
-                             DCGM_FI_DEV_GPU_BASE_THROTTLE_SECONDS_TOTAL,
-                             NVML_FI_DEV_PERF_POLICY_TOTAL_BASE_CLOCKS },
-    };
-
-    constexpr std::array conversionCases {
-        std::pair { 0ull, 0.0 },
-        std::pair { 1000000000ull, 1.0 },
-        std::pair { 500000000ull, 0.5 },
-        std::pair { 1500000000ull, 1.5 },
+        DurationToSecondsField { DCGM_FI_DEV_THERMAL_VIOLATION,
+                                 DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_PERF_POLICY_THERMAL },
+        DurationToSecondsField { DCGM_FI_DEV_SYNC_BOOST_VIOLATION,
+                                 DCGM_FI_DEV_GPU_SYNC_BOOST_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_PERF_POLICY_SYNC_BOOST },
+        DurationToSecondsField { DCGM_FI_DEV_BOARD_LIMIT_VIOLATION,
+                                 DCGM_FI_DEV_GPU_LIMIT_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_PERF_POLICY_BOARD_LIMIT },
+        DurationToSecondsField { DCGM_FI_DEV_LOW_UTIL_VIOLATION,
+                                 DCGM_FI_DEV_GPU_LOW_UTIL_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_PERF_POLICY_LOW_UTILIZATION },
+        DurationToSecondsField { DCGM_FI_DEV_RELIABILITY_VIOLATION,
+                                 DCGM_FI_DEV_GPU_RELIABILITY_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_PERF_POLICY_RELIABILITY },
+        DurationToSecondsField { DCGM_FI_DEV_TOTAL_APP_CLOCKS_VIOLATION,
+                                 DCGM_FI_DEV_GPU_APP_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_PERF_POLICY_TOTAL_APP_CLOCKS },
+        DurationToSecondsField { DCGM_FI_DEV_TOTAL_BASE_CLOCKS_VIOLATION,
+                                 DCGM_FI_DEV_GPU_BASE_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_PERF_POLICY_TOTAL_BASE_CLOCKS },
+        DurationToSecondsField { DCGM_FI_DEV_CLOCKS_EVENT_REASON_SW_POWER_CAP_NS,
+                                 DCGM_FI_DEV_GPU_POWER_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_CLOCKS_EVENT_REASON_SW_POWER_CAP },
+        DurationToSecondsField { DCGM_FI_DEV_CLOCKS_EVENT_REASON_SYNC_BOOST_NS,
+                                 DCGM_FI_DEV_GPU_SYNC_BOOST_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_CLOCKS_EVENT_REASON_SYNC_BOOST },
+        DurationToSecondsField { DCGM_FI_DEV_CLOCKS_EVENT_REASON_SW_THERM_SLOWDOWN_NS,
+                                 DCGM_FI_DEV_GPU_SW_THERMAL_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_CLOCKS_EVENT_REASON_SW_THERM_SLOWDOWN },
+        DurationToSecondsField { DCGM_FI_DEV_CLOCKS_EVENT_REASON_HW_THERM_SLOWDOWN_NS,
+                                 DCGM_FI_DEV_GPU_HW_THERMAL_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_CLOCKS_EVENT_REASON_HW_THERM_SLOWDOWN },
+        DurationToSecondsField { DCGM_FI_DEV_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN_NS,
+                                 DCGM_FI_DEV_GPU_HW_POWER_BRAKE_THROTTLE_SECONDS_TOTAL,
+                                 NVML_FI_DEV_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN },
+        DurationToSecondsField { DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_RAMP_DOWN_HYST_VAL,
+                                 DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_RAMP_DOWN_HYST_SECONDS,
+                                 NVML_FI_PWR_SMOOTHING_PROFILE_RAMP_DOWN_HYST_VAL,
+                                 true },
+        DurationToSecondsField { DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_VAL,
+                                 DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_SECONDS,
+                                 NVML_FI_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_VAL,
+                                 true },
     };
 
     GIVEN("an initialized cache manager and injected GPU")
@@ -12089,37 +13687,41 @@ SCENARIO("CacheManager: nanosecond violation fields convert to seconds")
         TestDcgmCacheManager cacheManager;
         REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
         cacheManager.Start();
+        DcgmNs::Defer shutdownCacheManager([&] { cacheManager.Shutdown(); });
 
         unsigned int constexpr gpuId = 0;
         nvmlDevice_t nvmlDevice {};
         REQUIRE(nvmlDeviceGetHandleByIndex(gpuId, &nvmlDevice) == NVML_SUCCESS);
         DcgmWatcher watcher(DcgmWatcherTypeClient, 5584);
 
-        auto injectNanoseconds
-            = [&](NanoToSecondsField const &field, nvmlReturn_t nvmlRet, unsigned long long nanoseconds) {
+        auto injectDuration
+            = [&](DurationToSecondsField const &field, nvmlReturn_t nvmlRet, unsigned long long rawValue) {
                   REQUIRE(nvmlDeviceReset(nvmlDevice) == NVML_SUCCESS);
 
                   nvmlFieldValue_t fv {};
                   fv.fieldId      = field.nvmlFieldId;
                   fv.nvmlReturn   = nvmlRet;
                   fv.valueType    = NVML_VALUE_TYPE_UNSIGNED_LONG_LONG;
-                  fv.value.ullVal = nanoseconds;
+                  fv.value.ullVal = rawValue;
                   fv.timestamp    = timelib_usecSince1970();
                   REQUIRE(nvmlDeviceInjectFieldValue(nvmlDevice, &fv) == NVML_SUCCESS);
               };
 
-        auto samplePair = [&](NanoToSecondsField const &field) {
+        auto samplePair = [&](DurationToSecondsField const &field) {
             WatchField(cacheManager, gpuId, field.legacyFieldId, watcher);
             WatchField(cacheManager, gpuId, field.secondsFieldId, watcher);
             REQUIRE(cacheManager.UpdateAllFields(1) == DCGM_ST_OK);
 
-            dcgmcm_sample_t nanoSample {};
+            dcgmcm_sample_t legacySample {};
             dcgmcm_sample_t secondsSample {};
-            REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, field.legacyFieldId, &nanoSample, nullptr)
+            REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, field.legacyFieldId, &legacySample, nullptr)
                     == DCGM_ST_OK);
             REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, field.secondsFieldId, &secondsSample, nullptr)
                     == DCGM_ST_OK);
-            return std::pair { nanoSample, secondsSample };
+            // Stop polling and clear old samples before the next injection resets NVML values.
+            REQUIRE(cacheManager.RemoveFieldWatch(DCGM_FE_GPU, gpuId, field.legacyFieldId, 1, watcher) == DCGM_ST_OK);
+            REQUIRE(cacheManager.RemoveFieldWatch(DCGM_FE_GPU, gpuId, field.secondsFieldId, 1, watcher) == DCGM_ST_OK);
+            return std::pair { legacySample, secondsSample };
         };
 
         THEN("each seconds field is registered as DOUBLE")
@@ -12129,21 +13731,40 @@ SCENARIO("CacheManager: nanosecond violation fields convert to seconds")
                 auto *fieldMeta = DcgmFieldGetById(field.secondsFieldId);
                 REQUIRE(fieldMeta != nullptr);
                 CHECK(fieldMeta->fieldType == DCGM_FT_DOUBLE);
+                CHECK(fieldMeta->entityLevel == DCGM_FE_GPU);
+                CHECK(std::cmp_equal(fieldMeta->nvmlFieldId, field.nvmlFieldId));
+                CHECK_FALSE(cacheManager.IsModulePushedFieldId(field.secondsFieldId));
             }
         }
 
-        WHEN("NVML reports successful nanosecond values")
+        WHEN("NVML reports successful duration values")
         {
-            for (auto const &field : fields)
+            constexpr std::array<std::tuple<unsigned long long, double, double>, 9> conversionCases { {
+                { 0ull, 0.0, 0.0 },
+                { 1ull, 1e-9, 0.001 },
+                { 500ull, 5e-7, 0.5 },
+                { 1500ull, 1.5e-6, 1.5 },
+                { 500000000ull, 0.5, 500000.0 },
+                { 1000000000ull, 1.0, 1000000.0 },
+                { 1500000000ull, 1.5, 1500000.0 },
+                // Highest ordinary INT64 samples, immediately below DCGM's reserved blank values.
+                { 0x7fffffffffffffeeull, 9.223372036854776e9, 9.223372036854776e15 },
+                { 0x7fffffffffffffefull, 9.223372036854776e9, 9.223372036854776e15 },
+            } };
+            // Share the expensive NVML/cache-manager setup across conversion cases.
+            for (auto const &[rawValue, nanosecondsAsSeconds, millisecondsAsSeconds] : conversionCases)
             {
-                for (auto const &[nanoseconds, expectedSeconds] : conversionCases)
+                for (auto const &field : fields)
                 {
-                    injectNanoseconds(field, NVML_SUCCESS, nanoseconds);
-                    auto [nanoSample, secondsSample] = samplePair(field);
+                    CAPTURE(field.legacyFieldId, field.secondsFieldId, rawValue);
+                    injectDuration(field, NVML_SUCCESS, rawValue);
+                    auto [legacySample, secondsSample] = samplePair(field);
 
-                    CHECK(nanoSample.val.i64 == static_cast<long long>(nanoseconds));
-                    CHECK(secondsSample.val.d == Catch::Approx(expectedSeconds));
-                    REQUIRE(cacheManager.FreeSamples(&nanoSample, 1, field.legacyFieldId) == DCGM_ST_OK);
+                    CHECK(legacySample.val.i64 == static_cast<long long>(rawValue));
+                    CHECK_THAT(secondsSample.val.d,
+                               Catch::Matchers::WithinRel(
+                                   field.milliseconds ? millisecondsAsSeconds : nanosecondsAsSeconds, 1e-12));
+                    REQUIRE(cacheManager.FreeSamples(&legacySample, 1, field.legacyFieldId) == DCGM_ST_OK);
                     REQUIRE(cacheManager.FreeSamples(&secondsSample, 1, field.secondsFieldId) == DCGM_ST_OK);
                 }
             }
@@ -12153,13 +13774,1185 @@ SCENARIO("CacheManager: nanosecond violation fields convert to seconds")
         {
             for (auto const &field : fields)
             {
-                injectNanoseconds(field, NVML_ERROR_NOT_SUPPORTED, 0);
-                auto [nanoSample, secondsSample] = samplePair(field);
+                injectDuration(field, NVML_ERROR_NOT_SUPPORTED, 0);
+                auto [legacySample, secondsSample] = samplePair(field);
 
-                CHECK(nanoSample.val.i64 == NvmlErrorToInt64Value(NVML_ERROR_NOT_SUPPORTED));
+                CHECK(legacySample.val.i64 == NvmlErrorToInt64Value(NVML_ERROR_NOT_SUPPORTED));
                 CHECK(secondsSample.val.d == NvmlErrorToDoubleValue(NVML_ERROR_NOT_SUPPORTED));
-                REQUIRE(cacheManager.FreeSamples(&nanoSample, 1, field.legacyFieldId) == DCGM_ST_OK);
+                REQUIRE(cacheManager.FreeSamples(&legacySample, 1, field.legacyFieldId) == DCGM_ST_OK);
                 REQUIRE(cacheManager.FreeSamples(&secondsSample, 1, field.secondsFieldId) == DCGM_ST_OK);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager: pause and resume GPU state helpers")
+{
+    GIVEN("fake GPUs in ok, disabled, and detached states")
+    {
+        ScopedDcgmFields dcgmFields;
+        TestDcgmCacheManager cm;
+        unsigned int const gpu0 = cm.AddFakeGpu();
+        unsigned int const gpu1 = cm.AddFakeGpu();
+        unsigned int const gpu2 = cm.AddFakeGpu();
+        cm.m_gpus[gpu0].status  = DcgmEntityStatusOk;
+        cm.m_gpus[gpu1].status  = DcgmEntityStatusDisabled;
+        cm.m_gpus[gpu2].status  = DcgmEntityStatusDetached;
+
+        WHEN("pause and resume are called on a valid GPU")
+        {
+            auto pauseResult = cm.PauseGpu(gpu0);
+            REQUIRE_FALSE(pauseResult.is_error());
+            CHECK(pauseResult.value());
+            CHECK(cm.m_gpus[gpu0].status == DcgmEntityStatusDisabled);
+
+            auto pauseAgainResult = cm.PauseGpu(gpu0);
+            REQUIRE_FALSE(pauseAgainResult.is_error());
+            CHECK_FALSE(pauseAgainResult.value());
+
+            auto resumeResult = cm.ResumeGpu(gpu0);
+            REQUIRE_FALSE(resumeResult.is_error());
+            CHECK(resumeResult.value());
+            CHECK(cm.m_gpus[gpu0].status == DcgmEntityStatusOk);
+
+            THEN("only valid state transitions report changes")
+            {
+                auto resumeAgainResult = cm.ResumeGpu(gpu0);
+                REQUIRE_FALSE(resumeAgainResult.is_error());
+                CHECK_FALSE(resumeAgainResult.value());
+            }
+        }
+
+        WHEN("pause and resume are called with an invalid GPU id")
+        {
+            THEN("bad parameters are returned")
+            {
+                auto pauseResult = cm.PauseGpu(DCGM_MAX_NUM_DEVICES);
+                REQUIRE(pauseResult.is_error());
+                CHECK(pauseResult.error() == DCGM_ST_BADPARAM);
+
+                auto resumeResult = cm.ResumeGpu(DCGM_MAX_NUM_DEVICES);
+                REQUIRE(resumeResult.is_error());
+                CHECK(resumeResult.error() == DCGM_ST_BADPARAM);
+            }
+        }
+
+        WHEN("pause and resume are called on disabled and detached GPUs")
+        {
+            THEN("no-op states are reported")
+            {
+                auto pauseDisabledResult = cm.PauseGpu(gpu1);
+                REQUIRE_FALSE(pauseDisabledResult.is_error());
+                CHECK_FALSE(pauseDisabledResult.value());
+                CHECK(cm.m_gpus[gpu1].status == DcgmEntityStatusDisabled);
+
+                auto resumeDisabledResult = cm.ResumeGpu(gpu1);
+                REQUIRE_FALSE(resumeDisabledResult.is_error());
+                CHECK(resumeDisabledResult.value());
+                CHECK(cm.m_gpus[gpu1].status == DcgmEntityStatusOk);
+
+                auto pauseDetachedResult = cm.PauseGpu(gpu2);
+                REQUIRE_FALSE(pauseDetachedResult.is_error());
+                CHECK_FALSE(pauseDetachedResult.value());
+                CHECK(cm.m_gpus[gpu2].status == DcgmEntityStatusDetached);
+
+                auto resumeDetachedResult = cm.ResumeGpu(gpu2);
+                REQUIRE_FALSE(resumeDetachedResult.is_error());
+                CHECK_FALSE(resumeDetachedResult.value());
+                CHECK(cm.m_gpus[gpu2].status == DcgmEntityStatusDetached);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager: vGPU list management watches and clears instance fields")
+{
+    GIVEN("a fake GPU with an initial vGPU list")
+    {
+        ScopedDcgmFields dcgmFields;
+        TestDcgmCacheManager cm;
+        unsigned int const gpuId = cm.AddFakeGpu();
+
+        SafeVgpuInstance initialVgpus[] = { { 2, 0 }, { 41, 0 }, { 52, 0 } };
+        REQUIRE(cm.ManageVgpuList(gpuId, initialVgpus) == DCGM_ST_OK);
+
+        WHEN("the list is managed")
+        {
+            THEN("per-vGPU fields are watched")
+            {
+                dcgmcm_watch_info_p vmIdWatch = cm.GetEntityWatchInfo(DCGM_FE_VGPU, 41, DCGM_FI_DEV_VGPU_VM_ID, 0);
+                REQUIRE(vmIdWatch != nullptr);
+                CHECK(vmIdWatch->isWatched == 1);
+                CHECK(vmIdWatch->watchers.size() == 1);
+                CHECK(vmIdWatch->watchKey.entityGroupId == DCGM_FE_VGPU);
+                CHECK(vmIdWatch->watchKey.entityId == 41);
+
+                auto ownerGpu = cm.GetGpuIdForEntity(DCGM_FE_VGPU, 52);
+                REQUIRE(ownerGpu.has_value());
+                CHECK(*ownerGpu == gpuId);
+            }
+        }
+
+        WHEN("an updated list drops a vGPU id")
+        {
+            dcgmcm_sample_t sample {};
+            sample.timestamp = timelib_usecSince1970();
+            sample.val.i64   = 7;
+            REQUIRE(cm.InjectSamples(DCGM_FE_VGPU, 41, DCGM_FI_DEV_VGPU_TYPE, &sample, 1) == DCGM_ST_OK);
+
+            SafeVgpuInstance refreshedVgpus[] = { { 1, 0 }, { 52, 0 } };
+            REQUIRE(cm.ManageVgpuList(gpuId, refreshedVgpus) == DCGM_ST_OK);
+
+            THEN("the dropped id's watched fields are cleared")
+            {
+                dcgmcm_sample_t latest {};
+                CHECK(cm.GetLatestSample(DCGM_FE_VGPU, 41, DCGM_FI_DEV_VGPU_TYPE, &latest, nullptr)
+                      == DCGM_ST_NOT_WATCHED);
+                CHECK_FALSE(cm.GetGpuIdForEntity(DCGM_FE_VGPU, 41).has_value());
+                REQUIRE(cm.GetGpuIdForEntity(DCGM_FE_VGPU, 52).has_value());
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager fake entity validation and MIG population helpers")
+{
+    ScopedDcgmFields dcgmFields;
+
+    TestDcgmCacheManager cacheManager;
+    unsigned int const gpuId                   = cacheManager.AddFakeGpu();
+    unsigned int const gpuInstanceId           = cacheManager.AddFakeInstance(gpuId);
+    unsigned int const computeInstanceId       = cacheManager.AddFakeComputeInstance(gpuInstanceId);
+    dcgm_field_eid_t constexpr missingEntityId = 4242;
+
+    GIVEN("fake GPU, GPU instance, compute instance, and packed link entities")
+    {
+        WHEN("entity ids are validated through the public helper")
+        {
+            dcgm_link_t gpuLink {};
+            gpuLink.parsed.type  = DCGM_FE_GPU;
+            gpuLink.parsed.gpuId = gpuId;
+            gpuLink.parsed.index = DCGM_NVLINK_MAX_LINKS_PER_GPU * 2 - 1;
+
+            dcgm_link_t switchLink {};
+            switchLink.parsed.type  = DCGM_FE_SWITCH;
+            switchLink.parsed.index = DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH * 2 - 1;
+
+            dcgm_link_t invalidLink {};
+            invalidLink.parsed.type = DCGM_FE_NONE;
+
+            THEN("known local entities are accepted and unsupported or out-of-range ids are rejected")
+            {
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_GPU, gpuId));
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_GPU, DCGM_MAX_NUM_DEVICES));
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_GPU_I, gpuInstanceId));
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_GPU_I, missingEntityId));
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_GPU_CI, computeInstanceId));
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_GPU_CI, missingEntityId));
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_NONE, 0));
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_CPU, 17));
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_CPU_CORE, 23));
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_SWITCH, 0));
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_CONNECTX, 0));
+
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_LINK, gpuLink.raw));
+                gpuLink.parsed.index = DCGM_NVLINK_MAX_LINKS_PER_GPU * 2;
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_LINK, gpuLink.raw));
+                gpuLink.parsed.index = 0;
+                gpuLink.parsed.gpuId = DCGM_MAX_NUM_DEVICES;
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_LINK, gpuLink.raw));
+
+                CHECK(cacheManager.GetIsValidEntityId(DCGM_FE_LINK, switchLink.raw));
+                switchLink.parsed.index = DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH * 2;
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_LINK, switchLink.raw));
+                CHECK_FALSE(cacheManager.GetIsValidEntityId(DCGM_FE_LINK, invalidLink.raw));
+            }
+        }
+    }
+
+    GIVEN("MIG entities watching a GPU-scoped field")
+    {
+        WHEN("practical entity information is computed")
+        {
+            dcgmcm_watch_info_t instanceWatch {};
+            cacheManager.EntityIdToWatchKey(
+                &instanceWatch.watchKey, DCGM_FE_GPU_I, gpuInstanceId, DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+            dcgmReturn_t const instanceRet = cacheManager.SetPracticalEntityInfo(instanceWatch);
+
+            dcgmcm_watch_info_t computeWatch {};
+            cacheManager.EntityIdToWatchKey(
+                &computeWatch.watchKey, DCGM_FE_GPU_CI, computeInstanceId, DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+            dcgmReturn_t const computeRet = cacheManager.SetPracticalEntityInfo(computeWatch);
+
+            dcgmcm_watch_info_t missingWatch {};
+            cacheManager.EntityIdToWatchKey(
+                &missingWatch.watchKey, DCGM_FE_GPU_I, missingEntityId, DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+            dcgmReturn_t const missingRet = cacheManager.SetPracticalEntityInfo(missingWatch);
+
+            THEN("MIG ids are remapped to their parent GPU or return the lookup error")
+            {
+                REQUIRE(instanceRet == DCGM_ST_OK);
+                CHECK(instanceWatch.practicalEntityGroupId == DCGM_FE_GPU);
+                CHECK(instanceWatch.practicalEntityId == gpuId);
+
+                REQUIRE(computeRet == DCGM_ST_OK);
+                CHECK(computeWatch.practicalEntityGroupId == DCGM_FE_GPU);
+                CHECK(computeWatch.practicalEntityId == gpuId);
+
+                CHECK(missingRet == DCGM_ST_INSTANCE_NOT_FOUND);
+            }
+        }
+    }
+
+    GIVEN("fake MIG population state")
+    {
+        WHEN("GPU, instance, and compute-instance population helpers are queried")
+        {
+            size_t capacityGpcs = 77;
+            size_t usedGpcs     = 88;
+
+            DcgmCacheManager nonMigCacheManager;
+            unsigned int const nonMigGpuId = nonMigCacheManager.AddFakeGpu();
+            dcgmReturn_t const nonMigRet
+                = nonMigCacheManager.GetMigGpuPopulation(nonMigGpuId, &capacityGpcs, &usedGpcs);
+
+            THEN("non-MIG GPUs report no data without mutating caller outputs")
+            {
+                CHECK(nonMigRet == DCGM_ST_NO_DATA);
+                CHECK(capacityGpcs == 77);
+                CHECK(usedGpcs == 88);
+            }
+        }
+
+        WHEN("the fake MIG entities have population data")
+        {
+            size_t capacityGpcs = 0;
+            size_t usedGpcs     = 0;
+
+            dcgmReturn_t const gpuRet = cacheManager.GetMigGpuPopulation(gpuId, &capacityGpcs, &usedGpcs);
+            size_t const gpuCapacity  = capacityGpcs;
+            size_t const gpuUsed      = usedGpcs;
+
+            dcgmReturn_t const instanceRet = cacheManager.GetMigInstancePopulation(
+                gpuId, DcgmNs::Mig::Nvml::GpuInstanceId { 0 }, &capacityGpcs, &usedGpcs);
+            size_t const instanceCapacity = capacityGpcs;
+            size_t const instanceUsed     = usedGpcs;
+
+            dcgmReturn_t const computeRet
+                = cacheManager.GetMigComputeInstancePopulation(gpuId,
+                                                               DcgmNs::Mig::Nvml::GpuInstanceId { 0 },
+                                                               DcgmNs::Mig::Nvml::ComputeInstanceId { 0 },
+                                                               &capacityGpcs,
+                                                               &usedGpcs);
+            size_t const computeCapacity = capacityGpcs;
+            size_t const computeUsed     = usedGpcs;
+
+            THEN("the helpers return deterministic fake population values")
+            {
+                REQUIRE(gpuRet == DCGM_ST_OK);
+                CHECK(gpuCapacity == DCGM_MAX_INSTANCES_PER_GPU);
+                CHECK(gpuUsed == 1);
+
+                REQUIRE(instanceRet == DCGM_ST_OK);
+                CHECK(instanceCapacity == 0);
+                CHECK(instanceUsed == 1);
+
+                REQUIRE(computeRet == DCGM_ST_OK);
+                CHECK(computeCapacity == 1);
+                CHECK(computeUsed == 1);
+            }
+        }
+
+        WHEN("unknown MIG ids are queried for population")
+        {
+            size_t capacityGpcs = 0;
+            size_t usedGpcs     = 0;
+
+            dcgmReturn_t const instanceRet = cacheManager.GetMigInstancePopulation(
+                gpuId, DcgmNs::Mig::Nvml::GpuInstanceId { 99 }, &capacityGpcs, &usedGpcs);
+            dcgmReturn_t const computeRet
+                = cacheManager.GetMigComputeInstancePopulation(gpuId,
+                                                               DcgmNs::Mig::Nvml::GpuInstanceId { 0 },
+                                                               DcgmNs::Mig::Nvml::ComputeInstanceId { 99 },
+                                                               &capacityGpcs,
+                                                               &usedGpcs);
+
+            THEN("no-data is returned for missing instance and compute-instance ids")
+            {
+                CHECK(instanceRet == DCGM_ST_NO_DATA);
+                CHECK(computeRet == DCGM_ST_NO_DATA);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager: int64 summary helpers compute requested aggregates")
+{
+    GIVEN("a fake GPU with injected integer samples")
+    {
+        ScopedDcgmFields dcgmFields;
+        TestDcgmCacheManager cm;
+        unsigned int const gpuId = cm.AddFakeGpu();
+        timelib64_t const t0     = timelib_usecSince1970() + 1000000;
+
+        dcgmcm_sample_t samples[3] {};
+        samples[0].timestamp = t0;
+        samples[0].val.i64   = 2;
+        samples[1].timestamp = t0 + 10;
+        samples[1].val.i64   = 4;
+        samples[2].timestamp = t0 + 30;
+        samples[2].val.i64   = 8;
+        REQUIRE(cm.InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_ECC_MODE, samples, 3) == DCGM_ST_OK);
+
+        WHEN("summaries are requested over all samples")
+        {
+            DcgmcmSummaryType_t summaryTypes[]
+                = { DcgmcmSummaryTypeMinimum,   DcgmcmSummaryTypeMaximum, DcgmcmSummaryTypeAverage,
+                    DcgmcmSummaryTypeSum,       DcgmcmSummaryTypeCount,   DcgmcmSummaryTypeIntegral,
+                    DcgmcmSummaryTypeDifference };
+            constexpr int summaryTypeCount = sizeof(summaryTypes) / sizeof(summaryTypes[0]);
+            long long summaryValues[summaryTypeCount] {};
+
+            REQUIRE(cm.GetInt64SummaryData(DCGM_FE_GPU,
+                                           gpuId,
+                                           DCGM_FI_DEV_ECC_MODE,
+                                           summaryTypeCount,
+                                           summaryTypes,
+                                           summaryValues,
+                                           t0,
+                                           t0 + 30,
+                                           nullptr,
+                                           nullptr)
+                    == DCGM_ST_OK);
+
+            THEN("aggregate values are returned")
+            {
+                CHECK(summaryValues[0] == 2);
+                CHECK(summaryValues[1] == 8);
+                CHECK(summaryValues[2] == 4);
+                CHECK(summaryValues[3] == 14);
+                CHECK(summaryValues[4] == 3);
+                CHECK(summaryValues[5] == 150);
+                CHECK(summaryValues[6] == 6);
+            }
+        }
+
+        WHEN("a filtered callback skips early samples")
+        {
+            struct Filter
+            {
+                timelib64_t keepAfter;
+            } filter { t0 + 10 };
+
+            auto useEntry = [](timeseries_entry_p entry, void *userData) {
+                auto const *filter = static_cast<Filter const *>(userData);
+                return entry->usecSince1970 >= filter->keepAfter;
+            };
+
+            DcgmcmSummaryType_t summaryTypes[] = { DcgmcmSummaryTypeMinimum, DcgmcmSummaryTypeCount };
+            constexpr int summaryTypeCount     = sizeof(summaryTypes) / sizeof(summaryTypes[0]);
+            long long summaryValues[summaryTypeCount] {};
+
+            REQUIRE(cm.GetInt64SummaryData(DCGM_FE_GPU,
+                                           gpuId,
+                                           DCGM_FI_DEV_ECC_MODE,
+                                           summaryTypeCount,
+                                           summaryTypes,
+                                           summaryValues,
+                                           t0,
+                                           t0 + 30,
+                                           useEntry,
+                                           &filter)
+                    == DCGM_ST_OK);
+
+            THEN("skipped entries are excluded")
+            {
+                CHECK(summaryValues[0] == 4);
+                CHECK(summaryValues[1] == 2);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager: fp64 summary helpers validate inputs and compute aggregates")
+{
+    GIVEN("a fake GPU with injected floating-point samples")
+    {
+        ScopedDcgmFields dcgmFields;
+        TestDcgmCacheManager cm;
+        unsigned int const gpuId = cm.AddFakeGpu();
+        timelib64_t const t0     = timelib_usecSince1970() + 1000000;
+
+        dcgmcm_sample_t samples[3] {};
+        samples[0].timestamp = t0;
+        samples[0].val.d     = 1.5;
+        samples[1].timestamp = t0 + 10;
+        samples[1].val.d     = 2.5;
+        samples[2].timestamp = t0 + 20;
+        samples[2].val.d     = 4.5;
+        REQUIRE(cm.InjectSamples(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_BOARD_POWER_WATTS, samples, 3) == DCGM_ST_OK);
+
+        WHEN("summaries are requested")
+        {
+            DcgmcmSummaryType_t summaryTypes[]
+                = { DcgmcmSummaryTypeMinimum,   DcgmcmSummaryTypeMaximum, DcgmcmSummaryTypeAverage,
+                    DcgmcmSummaryTypeSum,       DcgmcmSummaryTypeCount,   DcgmcmSummaryTypeIntegral,
+                    DcgmcmSummaryTypeDifference };
+            constexpr int summaryTypeCount = sizeof(summaryTypes) / sizeof(summaryTypes[0]);
+            double summaryValues[summaryTypeCount] {};
+
+            REQUIRE(cm.GetFp64SummaryData(DCGM_FE_GPU,
+                                          gpuId,
+                                          DCGM_FI_DEV_BOARD_POWER_WATTS,
+                                          summaryTypeCount,
+                                          summaryTypes,
+                                          summaryValues,
+                                          t0,
+                                          t0 + 20,
+                                          nullptr,
+                                          nullptr)
+                    == DCGM_ST_OK);
+
+            THEN("aggregate values are returned")
+            {
+                CHECK(summaryValues[0] == 1.5);
+                CHECK(summaryValues[1] == 4.5);
+                CHECK_THAT(summaryValues[2], Catch::Matchers::WithinAbs(2.8333333333333335, 1.0e-12));
+                CHECK_THAT(summaryValues[3], Catch::Matchers::WithinAbs(8.5, 1.0e-12));
+                CHECK(summaryValues[4] == 3.0);
+                CHECK_THAT(summaryValues[5], Catch::Matchers::WithinAbs(55.0, 1.0e-12));
+                CHECK(summaryValues[6] == 3.0);
+            }
+        }
+
+        WHEN("invalid summary requests are made")
+        {
+            DcgmcmSummaryType_t summaryType = DcgmcmSummaryTypeMinimum;
+            double fp64Value                = 0.0;
+            long long int64Value            = 0;
+
+            THEN("bad parameters and type mismatches are reported")
+            {
+                CHECK(cm.GetFp64SummaryData(
+                          DCGM_FE_GPU, gpuId, 0, 1, &summaryType, &fp64Value, t0, t0 + 20, nullptr, nullptr)
+                      == DCGM_ST_BADPARAM);
+                CHECK(cm.GetFp64SummaryData(DCGM_FE_GPU,
+                                            gpuId,
+                                            DCGM_FI_DEV_BOARD_POWER_WATTS,
+                                            0,
+                                            &summaryType,
+                                            &fp64Value,
+                                            t0,
+                                            t0 + 20,
+                                            nullptr,
+                                            nullptr)
+                      == DCGM_ST_BADPARAM);
+                CHECK(cm.GetInt64SummaryData(DCGM_FE_GPU,
+                                             gpuId,
+                                             DCGM_FI_DEV_BOARD_POWER_WATTS,
+                                             1,
+                                             &summaryType,
+                                             &int64Value,
+                                             t0,
+                                             t0 + 20,
+                                             nullptr,
+                                             nullptr)
+                      == DCGM_ST_GENERIC_ERROR);
+            }
+        }
+    }
+}
+
+TEST_CASE("DcgmCacheManager deterministic NVML injection watches cache simple GPU fields")
+{
+    auto restoreEnv = WithNvmlInjectionSkuFile("H200.yaml");
+    if (!restoreEnv)
+    {
+        SKIP("Sku file not found: H200.yaml");
+    }
+
+    ScopedDcgmFields dcgmFields;
+
+    auto nvmlRet = nvmlInit_v2();
+    REQUIRE(nvmlRet == NVML_SUCCESS);
+    DcgmNs::Defer deferNvml([&] { nvmlShutdown(); });
+
+    TestDcgmCacheManager cacheManager;
+    REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+    cacheManager.Start();
+
+    unsigned int constexpr gpuId = 0;
+    DcgmWatcher watcher(DcgmWatcherTypeClient, 6100);
+
+    INFO("GPU string integer and double fields watched through injected NVML");
+    {
+        std::array<unsigned short, 8> const fieldIds { DCGM_FI_DEV_GPU_BRAND,        DCGM_FI_DEV_GPU_NAME,
+                                                       DCGM_FI_DEV_GPU_UUID,         DCGM_FI_DEV_BOARD_SERIAL,
+                                                       DCGM_FI_DEV_PCI_BUS_ID,       DCGM_FI_DEV_GPU_MINOR_NUMBER,
+                                                       DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_FI_DEV_BOARD_POWER_WATTS };
+
+        for (auto fieldId : fieldIds)
+        {
+            bool wereFirstWatcher = false;
+            auto const ret        = cacheManager.AddFieldWatch(
+                DCGM_FE_GPU, gpuId, fieldId, 0, 14400.0, 4, watcher, false, false, wereFirstWatcher);
+            CAPTURE(fieldId);
+            REQUIRE(ret == DCGM_ST_OK);
+            CHECK(wereFirstWatcher);
+        }
+
+        INFO("the manual update loop reads injected NVML values");
+        {
+            auto const updateRet = cacheManager.UpdateAllFields(1);
+
+            INFO("public latest-sample APIs expose the deterministic cached values");
+            {
+                REQUIRE(updateRet == DCGM_ST_OK);
+
+                dcgmcm_sample_t brand {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_BRAND, &brand, nullptr)
+                        == DCGM_ST_OK);
+                REQUIRE(brand.val.str != nullptr);
+                CHECK(std::string_view(brand.val.str) == "NVIDIA");
+                CHECK(cacheManager.FreeSamples(&brand, 1, DCGM_FI_DEV_GPU_BRAND) == DCGM_ST_OK);
+
+                dcgmcm_sample_t name {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_NAME, &name, nullptr)
+                        == DCGM_ST_OK);
+                REQUIRE(name.val.str != nullptr);
+                CHECK(std::string_view(name.val.str) == "NVIDIA H200");
+                CHECK(cacheManager.FreeSamples(&name, 1, DCGM_FI_DEV_GPU_NAME) == DCGM_ST_OK);
+
+                dcgmcm_sample_t uuid {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_UUID, &uuid, nullptr)
+                        == DCGM_ST_OK);
+                REQUIRE(uuid.val.str != nullptr);
+                CHECK(std::string_view(uuid.val.str) == "GPU-26a0ce63-ce32-b34e-acf2-5a0273328ee5");
+                CHECK(cacheManager.FreeSamples(&uuid, 1, DCGM_FI_DEV_GPU_UUID) == DCGM_ST_OK);
+
+                dcgmcm_sample_t serial {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_BOARD_SERIAL, &serial, nullptr)
+                        == DCGM_ST_OK);
+                REQUIRE(serial.val.str != nullptr);
+                CHECK(std::string_view(serial.val.str) == "1585023730101");
+                CHECK(cacheManager.FreeSamples(&serial, 1, DCGM_FI_DEV_BOARD_SERIAL) == DCGM_ST_OK);
+
+                dcgmcm_sample_t busId {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_PCI_BUS_ID, &busId, nullptr)
+                        == DCGM_ST_OK);
+                REQUIRE(busId.val.str != nullptr);
+                CHECK(std::string_view(busId.val.str) == "00000000:1B:00.0");
+                CHECK(cacheManager.FreeSamples(&busId, 1, DCGM_FI_DEV_PCI_BUS_ID) == DCGM_ST_OK);
+
+                dcgmcm_sample_t minor {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_MINOR_NUMBER, &minor, nullptr)
+                        == DCGM_ST_OK);
+                CHECK(minor.val.i64 == 0);
+
+                dcgmcm_sample_t temperature {};
+                REQUIRE(cacheManager.GetLatestSample(
+                            DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &temperature, nullptr)
+                        == DCGM_ST_OK);
+                CHECK(temperature.val.i64 == 31);
+
+                dcgmcm_sample_t power {};
+                REQUIRE(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_BOARD_POWER_WATTS, &power, nullptr)
+                        == DCGM_ST_OK);
+                CHECK_THAT(power.val.d, Catch::Matchers::WithinAbs(78.674, 1.0e-12));
+            }
+        }
+
+        INFO("field-info snapshots are requested after the injected update");
+        {
+            REQUIRE(cacheManager.UpdateAllFields(1) == DCGM_ST_OK);
+
+            dcgmCacheManagerFieldInfo_v4_t tempInfo {};
+            tempInfo.version       = dcgmCacheManagerFieldInfo_version4;
+            tempInfo.entityGroupId = DCGM_FE_GPU;
+            tempInfo.entityId      = gpuId;
+            tempInfo.fieldId       = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
+
+            dcgmCacheManagerFieldInfo_v4_t brandInfo {};
+            brandInfo.version       = dcgmCacheManagerFieldInfo_version4;
+            brandInfo.entityGroupId = DCGM_FE_GPU;
+            brandInfo.entityId      = gpuId;
+            brandInfo.fieldId       = DCGM_FI_DEV_GPU_BRAND;
+
+            auto const tempInfoRet  = cacheManager.GetCacheManagerFieldInfo(&tempInfo);
+            auto const brandInfoRet = cacheManager.GetCacheManagerFieldInfo(&brandInfo);
+
+            INFO("watch metadata records successful NVML reads and allocated time-series state");
+            {
+                CHECK(tempInfoRet == DCGM_ST_OK);
+                CHECK(brandInfoRet == DCGM_ST_OK);
+                CHECK(tempInfo.lastStatus == NVML_SUCCESS);
+                CHECK(brandInfo.lastStatus == NVML_SUCCESS);
+                CHECK(tempInfo.numSamples >= 1);
+                CHECK(brandInfo.numSamples >= 1);
+                CHECK(tempInfo.monitorIntervalUsec == 0);
+                CHECK(brandInfo.monitorIntervalUsec == 0);
+            }
+        }
+    }
+
+    INFO("invalid watch and sample requests while NVML is available");
+    {
+        INFO("bad fields entities and output pointers are passed");
+        {
+            bool unknownWereFirstWatcher = true;
+            auto const unknownWatchRet   = cacheManager.AddFieldWatch(DCGM_FE_GPU,
+                                                                      gpuId,
+                                                                      DCGM_FI_SYSTEM_FIELD_MAX_IDS,
+                                                                      0,
+                                                                      14400.0,
+                                                                      1,
+                                                                      watcher,
+                                                                      false,
+                                                                      false,
+                                                                      unknownWereFirstWatcher);
+            bool badGpuWereFirstWatcher  = false;
+            auto const badGpuWatchRet    = cacheManager.AddFieldWatch(DCGM_FE_GPU,
+                                                                      DCGM_MAX_NUM_DEVICES,
+                                                                      DCGM_FI_DEV_GPU_TEMP_CELSIUS,
+                                                                      0,
+                                                                      14400.0,
+                                                                      1,
+                                                                      watcher,
+                                                                      false,
+                                                                      false,
+                                                                      badGpuWereFirstWatcher);
+
+            dcgmcm_sample_t sample {};
+            auto const unknownSampleRet
+                = cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, &sample, nullptr);
+            auto const noOutputRet
+                = cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, nullptr, nullptr);
+            auto const removeUnknownRet
+                = cacheManager.RemoveFieldWatch(DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, 0, watcher);
+
+            INFO("local validation reports precise status codes and leaves first-watch output false");
+            {
+                CHECK(unknownWatchRet == DCGM_ST_UNKNOWN_FIELD);
+                CHECK(badGpuWatchRet == DCGM_ST_GENERIC_ERROR);
+                CHECK(unknownSampleRet == DCGM_ST_UNKNOWN_FIELD);
+                CHECK(noOutputRet == DCGM_ST_BADPARAM);
+                CHECK(removeUnknownRet == DCGM_ST_UNKNOWN_FIELD);
+                CHECK(unknownWereFirstWatcher);
+                CHECK_FALSE(badGpuWereFirstWatcher);
+            }
+        }
+    }
+}
+
+SCENARIO("DcgmCacheManager cache and status paths serve cached identity fields for inactive GPUs")
+{
+    ScopedDcgmFields dcgmFields;
+
+    TestDcgmCacheManager cacheManager;
+    unsigned int const gpuId = cacheManager.AddFakeGpu();
+    SafeCopyTo(cacheManager.m_gpus[gpuId].uuid, "GPU-cached-detached");
+    SafeCopyTo(cacheManager.m_gpus[gpuId].deviceName, "cached-detached-name");
+    SafeCopyTo(cacheManager.m_gpus[gpuId].pciInfo.busId, "00000000:AA:00.0");
+    cacheManager.m_gpus[gpuId].status = DcgmEntityStatusDetached;
+    cacheManager.m_nvmlLoaded.store(true, std::memory_order_release);
+
+    GIVEN("cached identity fields and a non-identity field for a detached GPU")
+    {
+        std::vector<dcgmGroupEntityPair_t> entities { { DCGM_FE_GPU, gpuId }, { DCGM_FE_GPU, DCGM_MAX_NUM_DEVICES } };
+        std::vector<unsigned short> fieldIds {
+            DCGM_FI_DEV_GPU_UUID, DCGM_FI_DEV_GPU_NAME, DCGM_FI_DEV_PCI_BUS_ID, DCGM_FI_DEV_GPU_TEMP_CELSIUS
+        };
+
+        WHEN("live latest values are requested into a field-value buffer")
+        {
+            DcgmFvBuffer fvBuffer;
+            auto const ret = cacheManager.GetMultipleLatestLiveSamples(entities, fieldIds, &fvBuffer);
+
+            THEN("cached identity values are returned and invalid entities are reported per field")
+            {
+                CHECK(ret == DCGM_ST_OK);
+
+                bool sawUuid        = false;
+                bool sawName        = false;
+                bool sawBusId       = false;
+                bool sawBlankTemp   = false;
+                int badEntityValues = 0;
+
+                dcgmBufferedFvCursor_t cursor = 0;
+                for (dcgmBufferedFv_t *fv = fvBuffer.GetNextFv(&cursor); fv != nullptr;
+                     fv                   = fvBuffer.GetNextFv(&cursor))
+                {
+                    if (fv->entityId == gpuId && fv->fieldId == DCGM_FI_DEV_GPU_UUID)
+                    {
+                        sawUuid = true;
+                        CHECK(fv->status == DCGM_ST_OK);
+                        CHECK(std::string_view(fv->value.str) == "GPU-cached-detached");
+                    }
+                    else if (fv->entityId == gpuId && fv->fieldId == DCGM_FI_DEV_GPU_NAME)
+                    {
+                        sawName = true;
+                        CHECK(fv->status == DCGM_ST_OK);
+                        CHECK(std::string_view(fv->value.str) == "cached-detached-name");
+                    }
+                    else if (fv->entityId == gpuId && fv->fieldId == DCGM_FI_DEV_PCI_BUS_ID)
+                    {
+                        sawBusId = true;
+                        CHECK(fv->status == DCGM_ST_OK);
+                        CHECK(std::string_view(fv->value.str) == "00000000:AA:00.0");
+                    }
+                    else if (fv->entityId == gpuId && fv->fieldId == DCGM_FI_DEV_GPU_TEMP_CELSIUS)
+                    {
+                        sawBlankTemp = true;
+                        CHECK(fv->status == DCGM_ST_OK);
+                        CHECK(DCGM_INT64_IS_BLANK(fv->value.i64));
+                    }
+                    else if (fv->entityId == DCGM_MAX_NUM_DEVICES)
+                    {
+                        badEntityValues++;
+                        CHECK(fv->status == DCGM_ST_BADPARAM);
+                    }
+                }
+
+                CHECK(sawUuid);
+                CHECK(sawName);
+                CHECK(sawBusId);
+                CHECK(sawBlankTemp);
+                CHECK(badEntityValues == static_cast<int>(fieldIds.size()));
+            }
+        }
+
+        WHEN("watching the detached GPU and querying unsupported live inputs")
+        {
+            bool wereFirstWatcher = true;
+            DcgmWatcher watcher(DcgmWatcherTypeClient, 6101);
+            auto const watchRet      = cacheManager.AddFieldWatch(DCGM_FE_GPU,
+                                                                  gpuId,
+                                                                  DCGM_FI_DEV_GPU_TEMP_CELSIUS,
+                                                                  1000,
+                                                                  30.0,
+                                                                  1,
+                                                                  watcher,
+                                                                  false,
+                                                                  false,
+                                                                  wereFirstWatcher);
+            auto const nullBufferRet = cacheManager.GetMultipleLatestLiveSamples(entities, fieldIds, nullptr);
+
+            DcgmFvBuffer unsupportedBuffer;
+            std::vector<dcgmGroupEntityPair_t> unsupportedEntities { { DCGM_FE_VGPU, 7 } };
+            std::vector<unsigned short> unsupportedFields { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
+            auto const unsupportedRet
+                = cacheManager.GetMultipleLatestLiveSamples(unsupportedEntities, unsupportedFields, &unsupportedBuffer);
+
+            THEN("the cache manager rejects the watch and reports live-sample argument errors locally")
+            {
+                CHECK(watchRet == DCGM_ST_GPU_IS_LOST);
+                CHECK(nullBufferRet == DCGM_ST_BADPARAM);
+                CHECK(unsupportedRet == DCGM_ST_OK);
+
+                dcgmBufferedFvCursor_t cursor = 0;
+                dcgmBufferedFv_t *fv          = unsupportedBuffer.GetNextFv(&cursor);
+                REQUIRE(fv != nullptr);
+                CHECK(fv->entityGroupId == DCGM_FE_VGPU);
+                CHECK(fv->entityId == 7);
+                CHECK(fv->fieldId == DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+                CHECK(fv->status == DCGM_ST_FIELD_UNSUPPORTED_BY_API);
+                CHECK(unsupportedBuffer.GetNextFv(&cursor) == nullptr);
+            }
+        }
+    }
+}
+
+TEST_CASE("DcgmCacheManager::GetMultipleLatestLiveSamples handles malformed PRM counter success payloads")
+{
+    auto restoreEnv = WithNvmlInjectionSkuFile("B200.yaml");
+    if (!restoreEnv)
+    {
+        SKIP("Sku file not found: B200.yaml");
+    }
+
+    ScopedDcgmFields dcgmFields;
+
+    REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
+    DcgmNs::Defer deferNvml([] { nvmlShutdown(); });
+
+    TestDcgmCacheManager cacheManager;
+    REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+
+    auto runPrmLiveRead = [&](nvmlPRMCounterList_v1_t counterList, dcgmReturn_t expectedStatus, int64_t expectedValue) {
+        unsigned int constexpr gpuId = 0;
+        nvmlDevice_t nvmlDevice {};
+        REQUIRE(nvmlDeviceGetHandleByIndex(gpuId, &nvmlDevice) == NVML_SUCCESS);
+
+        injectNvmlRet_t injectedReturn {};
+        injectedReturn.nvmlRet                           = NVML_SUCCESS;
+        injectedReturn.valueCount                        = 1;
+        injectedReturn.values[0].type                    = INJECTION_PRMCOUNTERLIST_V1;
+        injectedReturn.values[0].value.PRMCounterList_v1 = counterList;
+        REQUIRE(nvmlDeviceInjectForFollowingCalls(nvmlDevice, "ReadPRMCounters", nullptr, 0, &injectedReturn, 1)
+                == NVML_SUCCESS);
+
+        dcgm_link_t link {};
+        link.parsed.type  = DCGM_FE_GPU;
+        link.parsed.gpuId = gpuId;
+        link.parsed.index = 0;
+
+        std::vector<dcgmGroupEntityPair_t> entities = { { DCGM_FE_LINK, link.raw } };
+        std::vector<unsigned short> fieldIds        = { DCGM_FI_DEV_NVLINK_PPRM_OPER_RECOVERY };
+        DcgmFvBuffer fvBuffer(1024);
+
+        REQUIRE(nvmlResetFuncCallCount() == NVML_SUCCESS);
+        REQUIRE(cacheManager.GetMultipleLatestLiveSamples(entities, fieldIds, &fvBuffer) == DCGM_ST_OK);
+        REQUIRE(GetNvmlFuncCallCount("nvmlDeviceReadPRMCounters_v1") == 1);
+
+        dcgmBufferedFvCursor_t cursor = 0;
+        dcgmBufferedFv_t *fv          = fvBuffer.GetNextFv(&cursor);
+        REQUIRE(fv != nullptr);
+        CHECK(fv->entityGroupId == DCGM_FE_LINK);
+        CHECK(fv->entityId == link.raw);
+        CHECK(fv->fieldId == DCGM_FI_DEV_NVLINK_PPRM_OPER_RECOVERY);
+        CHECK(fv->status == expectedStatus);
+        CHECK(fv->value.i64 == expectedValue);
+        CHECK(fvBuffer.GetNextFv(&cursor) == nullptr);
+    };
+
+    INFO("NVML reports success with a null counter array");
+    {
+        nvmlPRMCounterList_v1_t counterList {};
+        counterList.numCounters = 1;
+        counterList.counters    = nullptr;
+        runPrmLiveRead(counterList, DCGM_ST_NVML_ERROR, DCGM_INT64_BLANK);
+    }
+
+    INFO("NVML reports more counters than requested");
+    {
+        std::array<nvmlPRMCounter_v1_t, 2> counters {};
+        auto counterList        = MakeInjectedPrmCounterResponse(counters[0], 42);
+        counters[1]             = counters[0];
+        counterList.numCounters = counters.size();
+        counterList.counters    = counters.data();
+        runPrmLiveRead(counterList, DCGM_ST_NVML_ERROR, DCGM_INT64_BLANK);
+    }
+
+    INFO("NVML returns an unsupported counter value type");
+    {
+        nvmlPRMCounter_v1_t counter {};
+        auto counterList = MakeInjectedPrmCounterResponse(counter, 42, NVML_SUCCESS, NVML_VALUE_TYPE_DOUBLE);
+        runPrmLiveRead(counterList, DCGM_ST_NVML_ERROR, NvmlErrorToInt64Value(NVML_ERROR_UNKNOWN));
+    }
+
+    INFO("NVML returns an unsigned-long counter value");
+    {
+        nvmlPRMCounter_v1_t counter {};
+        auto counterList                       = MakeInjectedPrmCounterResponse(counter, 0);
+        counter.counterValue.outputType        = NVML_VALUE_TYPE_UNSIGNED_LONG;
+        counter.counterValue.outputValue.ulVal = 123456UL;
+        counterList.counters                   = &counter;
+        runPrmLiveRead(counterList, DCGM_ST_OK, 123456LL);
+    }
+}
+
+TEST_CASE("CacheManager NVML injection APIs validate and forward observable requests")
+{
+    auto restoreEnv = WithNvmlInjectionSkuFile("H200.yaml");
+    if (!restoreEnv)
+    {
+        SKIP("Sku file not found: H200.yaml");
+    }
+
+    ScopedDcgmFields dcgmFields;
+
+    REQUIRE(nvmlInit_v2() == NVML_SUCCESS);
+    DcgmNs::Defer deferNvml([] { nvmlShutdown(); });
+
+    INFO("an initialized cache manager using NVML injection");
+    {
+        TestDcgmCacheManager cacheManager;
+        REQUIRE(cacheManager.Init(1, 14400.0, true) == DCGM_ST_OK);
+
+        unsigned int constexpr gpuId = 0;
+
+        injectNvmlRet_t injectedError {};
+        injectedError.nvmlRet    = NVML_ERROR_UNKNOWN;
+        injectedError.valueCount = 0;
+
+        injectNvmlRet_t injectedTemperature {};
+        injectedTemperature.nvmlRet              = NVML_SUCCESS;
+        injectedTemperature.valueCount           = 1;
+        injectedTemperature.values[0].type       = INJECTION_UINT;
+        injectedTemperature.values[0].value.UInt = 63U;
+
+        INFO("single-call injection envelopes are invalid");
+        {
+            injectNvmlVal_t extraKey {};
+            auto const nullKeyRet       = cacheManager.InjectNvmlGpu(gpuId, nullptr, nullptr, 0, injectedError);
+            auto const nullExtraKeysRet = cacheManager.InjectNvmlGpu(gpuId, "Temperature", nullptr, 1, injectedError);
+            auto const tooManyExtraKeysRet = cacheManager.InjectNvmlGpu(
+                gpuId, "Temperature", &extraKey, NVML_INJECTION_MAX_EXTRA_KEYS + 1, injectedError);
+
+            INFO("the injection manager returns precise bad-parameter failures");
+            {
+                CHECK(nullKeyRet == DCGM_ST_BADPARAM);
+                CHECK(nullExtraKeysRet == DCGM_ST_BADPARAM);
+                CHECK(tooManyExtraKeysRet == DCGM_ST_BADPARAM);
+            }
+        }
+
+        INFO("single-call and following-call injections are valid");
+        {
+            injectNvmlRet_t followingRets[2] {};
+            followingRets[0]                      = injectedTemperature;
+            followingRets[0].values[0].value.UInt = 64U;
+            followingRets[1]                      = injectedError;
+
+            auto const resetCountRet = cacheManager.ResetNvmlInjectFuncCallCount();
+            auto const singleRet = cacheManager.InjectNvmlGpu(gpuId, "Temperature", nullptr, 0, injectedTemperature);
+            auto const sequenceRet
+                = cacheManager.InjectNvmlGpuForFollowingCalls(gpuId, "PowerUsage", nullptr, 0, followingRets, 2);
+
+            injectNvmlFuncCallCounts_t counts {};
+            auto const countRet     = cacheManager.GetNvmlInjectFuncCallCount(&counts);
+            auto const nullCountRet = cacheManager.GetNvmlInjectFuncCallCount(nullptr);
+
+            INFO("the requests are forwarded through the cache manager wrapper");
+            {
+                REQUIRE(resetCountRet == DCGM_ST_OK);
+                REQUIRE(singleRet == DCGM_ST_OK);
+                REQUIRE(sequenceRet == DCGM_ST_OK);
+                REQUIRE(countRet == DCGM_ST_OK);
+                CHECK(nullCountRet == DCGM_ST_BADPARAM);
+                CHECK(counts.numFuncs <= NVML_MAX_FUNCS);
+            }
+        }
+
+        INFO("the public field-value injection API receives unsupported field metadata");
+        {
+            dcgmFieldValue_v1 value {};
+            value.version   = dcgmFieldValue_version1;
+            value.fieldId   = DCGM_FI_PROF_SM_UTIL_RATIO;
+            value.fieldType = DCGM_FT_DOUBLE;
+            value.ts        = timelib_usecSince1970();
+            value.value.dbl = 1.0;
+            auto *fieldMeta = DcgmFieldGetById(value.fieldId);
+            REQUIRE(fieldMeta != nullptr);
+
+            auto const injectRet = cacheManager.InjectNvmlFieldValue(gpuId, value, fieldMeta);
+
+            INFO("the cache manager rejects fields that do not map to NVML field injection");
+            {
+                CHECK(injectRet == DCGM_ST_BADPARAM);
+            }
+        }
+
+        INFO("remove and restore requests reach the NVML injection layer");
+        {
+            unsigned int initialGpuCount = 0;
+            REQUIRE(nvmlDeviceGetCount(&initialGpuCount) == NVML_SUCCESS);
+            REQUIRE(initialGpuCount > 0);
+
+            nvmlDevice_t nvmlDevice {};
+            REQUIRE(nvmlDeviceGetHandleByIndex(0, &nvmlDevice) == NVML_SUCCESS);
+            std::array<char, NVML_DEVICE_UUID_BUFFER_SIZE> uuid {};
+            REQUIRE(nvmlDeviceGetUUID(nvmlDevice, uuid.data(), static_cast<unsigned int>(uuid.size())) == NVML_SUCCESS);
+
+            auto const removeRet = cacheManager.RemoveNvmlInjectedGpu(uuid.data());
+            bool isRemoved       = removeRet == DCGM_ST_OK;
+            DcgmNs::Defer restoreGpu([&] {
+                if (isRemoved)
+                {
+                    cacheManager.RestoreNvmlInjectedGpu(uuid.data());
+                }
+            });
+
+            unsigned int removedGpuCount = 0;
+            auto const removedCountRet   = nvmlDeviceGetCount(&removedGpuCount);
+            auto const restoreRet        = cacheManager.RestoreNvmlInjectedGpu(uuid.data());
+            if (restoreRet == DCGM_ST_OK)
+            {
+                isRemoved = false;
+            }
+
+            unsigned int restoredGpuCount = 0;
+            auto const restoredCountRet   = nvmlDeviceGetCount(&restoredGpuCount);
+            auto const unknownRemoveRet   = cacheManager.RemoveNvmlInjectedGpu("GPU-does-not-exist");
+            auto const unknownRestoreRet  = cacheManager.RestoreNvmlInjectedGpu("GPU-does-not-exist");
+
+            INFO("device enumeration reflects forwarding and unknown UUIDs are rejected");
+            {
+                REQUIRE(removeRet == DCGM_ST_OK);
+                REQUIRE(removedCountRet == NVML_SUCCESS);
+                CHECK(removedGpuCount + 1 == initialGpuCount);
+                REQUIRE(restoreRet == DCGM_ST_OK);
+                REQUIRE(restoredCountRet == NVML_SUCCESS);
+                CHECK(restoredGpuCount == initialGpuCount);
+                CHECK(unknownRemoveRet == DCGM_ST_BADPARAM);
+                CHECK(unknownRestoreRet == DCGM_ST_BADPARAM);
+            }
+        }
+
+        INFO("an injected GPU reset is requested for a live entity");
+        {
+            auto const resetRet = cacheManager.InjectedNvmlGpuReset(gpuId);
+
+            INFO("the cache manager forwards the reset through the injection layer");
+            {
+                CHECK(resetRet == DCGM_ST_OK);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager public sample APIs report errors and edge values through observable results")
+{
+    ScopedDcgmFields dcgmFields;
+
+    TestDcgmCacheManager cacheManager;
+    unsigned int const gpuId = cacheManager.AddFakeGpu();
+
+    GIVEN("an empty cache and public sample APIs")
+    {
+        WHEN("latest samples are requested into a field-value buffer")
+        {
+            dcgmcm_sample_t sample {};
+            DcgmFvBuffer fvBuffer;
+
+            CHECK(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_SYSTEM_FIELD_MAX_IDS, &sample, &fvBuffer)
+                  == DCGM_ST_UNKNOWN_FIELD);
+            CHECK(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &sample, &fvBuffer)
+                  == DCGM_ST_NOT_WATCHED);
+
+            THEN("unknown fields do not buffer a value and unwatched fields buffer a typed blank status")
+            {
+                dcgmBufferedFvCursor_t cursor = 0;
+                dcgmBufferedFv_t *fv          = fvBuffer.GetNextFv(&cursor);
+                REQUIRE(fv != nullptr);
+                CHECK(fv->entityGroupId == DCGM_FE_GPU);
+                CHECK(fv->entityId == gpuId);
+                CHECK(fv->fieldId == DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+                CHECK(fv->fieldType == DCGM_FT_INT64);
+                CHECK(fv->status == DCGM_ST_NOT_WATCHED);
+                CHECK(fv->value.i64 == DCGM_INT64_BLANK);
+                CHECK(fvBuffer.GetNextFv(&cursor) == nullptr);
+            }
+        }
+
+        WHEN("multi-latest samples are requested with invalid and empty buffers")
+        {
+            std::vector<dcgmGroupEntityPair_t> entities { { DCGM_FE_GPU, gpuId } };
+            std::vector<unsigned short> fieldIds { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
+
+            THEN("invalid parameters fail and empty requests succeed without adding values")
+            {
+                CHECK(cacheManager.GetMultipleLatestSamples(entities, fieldIds, nullptr) == DCGM_ST_BADPARAM);
+
+                DcgmFvBuffer emptyBuffer;
+                entities.clear();
+                fieldIds.clear();
+                CHECK(cacheManager.GetMultipleLatestSamples(entities, fieldIds, &emptyBuffer) == DCGM_ST_OK);
+
+                dcgmBufferedFvCursor_t cursor = 0;
+                CHECK(emptyBuffer.GetNextFv(&cursor) == nullptr);
+            }
+        }
+    }
+
+    GIVEN("partially invalid string and blob sample batches")
+    {
+        WHEN("a string batch contains a null sample after a valid one")
+        {
+            char validName[] = "cache-test-gpu";
+            std::array<dcgmcm_sample_t, 2> stringSamples {};
+            stringSamples[0].timestamp = 3000;
+            stringSamples[0].val.str   = validName;
+            stringSamples[1].timestamp = 4000;
+            stringSamples[1].val.str   = nullptr;
+
+            CHECK(cacheManager.InjectSamples(DCGM_FE_GPU,
+                                             gpuId,
+                                             DCGM_FI_DEV_GPU_NAME,
+                                             stringSamples.data(),
+                                             static_cast<int>(stringSamples.size()))
+                  == DCGM_ST_BADPARAM);
+
+            THEN("the rejected batch does not publish a partial string sample")
+            {
+                dcgmcm_sample_t latest {};
+                CHECK(cacheManager.GetLatestSample(DCGM_FE_GPU, gpuId, DCGM_FI_DEV_GPU_NAME, &latest, nullptr)
+                      == DCGM_ST_NOT_WATCHED);
+            }
+        }
+
+        WHEN("a blob batch contains a null sample after a valid one")
+        {
+            std::array<unsigned char, 4> validBlob { 0x9, 0x8, 0x7, 0x6 };
+            std::array<dcgmcm_sample_t, 2> blobSamples {};
+            blobSamples[0].timestamp    = 5000;
+            blobSamples[0].val.blob     = validBlob.data();
+            blobSamples[0].val2.ptrSize = validBlob.size();
+            blobSamples[1].timestamp    = 6000;
+            blobSamples[1].val.blob     = nullptr;
+            blobSamples[1].val2.ptrSize = validBlob.size();
+
+            CHECK(cacheManager.InjectSamples(DCGM_FE_GPU,
+                                             gpuId,
+                                             DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS,
+                                             blobSamples.data(),
+                                             static_cast<int>(blobSamples.size()))
+                  == DCGM_ST_BADPARAM);
+
+            THEN("the rejected batch does not publish a partial blob sample")
+            {
+                dcgmcm_sample_t latest {};
+                CHECK(cacheManager.GetLatestSample(
+                          DCGM_FE_GPU, gpuId, DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS, &latest, nullptr)
+                      == DCGM_ST_NOT_WATCHED);
+            }
+        }
+    }
+}
+
+SCENARIO("CacheManager field-value subscription validation covers no-op and bad-input paths")
+{
+    GIVEN("a cache manager with no field value buffer")
+    {
+        TestDcgmCacheManager cacheManager;
+
+        WHEN("field-value subscriptions are invalid")
+        {
+            dcgmcmEventSubscription_t sub {};
+            sub.type                   = DcgmcmEventTypeFvUpdate;
+            auto const nullCallbackRet = cacheManager.SubscribeForEvent(sub);
+
+            sub.type                  = static_cast<DcgmcmEventType_t>(DcgmcmEventTypeSize);
+            sub.fn.fvCb               = FvSubscriptionCallback;
+            auto const invalidTypeRet = cacheManager.SubscribeForEvent(sub);
+
+            THEN("bad parameters are returned without registering callbacks")
+            {
+                CHECK(nullCallbackRet == DCGM_ST_BADPARAM);
+                CHECK(invalidTypeRet == DCGM_ST_BADPARAM);
+            }
+        }
+
+        WHEN("a valid subscription is updated without a buffer or watcher mask")
+        {
+            FvSubscriptionCallbackState state {};
+            dcgmcmEventSubscription_t sub {};
+            sub.type     = DcgmcmEventTypeFvUpdate;
+            sub.fn.fvCb  = FvSubscriptionCallback;
+            sub.userData = &state;
+            REQUIRE(cacheManager.SubscribeForEvent(sub) == DCGM_ST_OK);
+
+            dcgmcm_update_thread_t threadCtx {};
+            auto const noBufferRet = cacheManager.UpdateFvSubscribers(threadCtx);
+            DcgmFvBuffer fvBuffer;
+            threadCtx.fvBuffer       = &fvBuffer;
+            auto const noWatchersRet = cacheManager.UpdateFvSubscribers(threadCtx);
+
+            THEN("the update is a no-op")
+            {
+                CHECK(noBufferRet == DCGM_ST_OK);
+                CHECK(noWatchersRet == DCGM_ST_OK);
+                CHECK(state.calls == 0);
             }
         }
     }

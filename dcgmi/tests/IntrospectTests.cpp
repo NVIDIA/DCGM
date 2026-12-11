@@ -29,7 +29,7 @@ namespace
 struct IntrospectTestFixture
 {
     IntrospectTestFixture()
-        : dcgmOps(&mockDcgmOps)
+        : dcgmOps(mockDcgmOps)
     {
         dcgmIntrospectMemory_t memory {};
         memory.version                       = dcgmIntrospectMemory_version1;
@@ -43,7 +43,7 @@ struct IntrospectTestFixture
     }
 
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
 };
 } // namespace
 

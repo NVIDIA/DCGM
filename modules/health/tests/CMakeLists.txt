@@ -26,6 +26,11 @@ target_sources(healthtests
         DcgmModuleHealthTests.cpp
 )
 
+target_compile_definitions(healthtests
+    PRIVATE
+        DEFAULT_THRESHOLDS_YAML_DIR="${CMAKE_BINARY_DIR}/common/ErrorThresholds"
+)
+
 target_link_libraries(healthtests
     PRIVATE
         dcgm_logging
@@ -43,6 +48,8 @@ target_link_libraries(healthtests
         dcgm_mutex
         mock_common
         modules_objects
+        error_thresholds
+        test-utils
 )
 target_link_libraries(healthtests PRIVATE yaml-cpp::yaml-cpp jsoncpp_static rt dl)
 target_link_libraries(healthtests PRIVATE Threads::Threads)

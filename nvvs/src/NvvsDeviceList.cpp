@@ -18,12 +18,12 @@
 #include "NvvsCommon.h"
 #include "timelib.h"
 #include <DcgmGroup.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmSystem.h>
 
 /*****************************************************************************/
 
-NvvsDevice::NvvsDevice(Plugin *plugin, DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle)
+NvvsDevice::NvvsDevice(Plugin *plugin, DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle)
     : m_dcgmOps(dcgmOps)
 {
     /* Initialize to bad values */
@@ -101,13 +101,15 @@ int NvvsDevice::RestoreState(std::string const &testName)
     }
 
     // Create a group
-    dcgmConfig_v2 config;
-    config.version                         = dcgmConfig_version2;
+    dcgmConfig_t config {};
+    config.version                         = dcgmConfig_version;
     config.gpuId                           = m_gpuId;
     config.eccMode                         = DCGM_INT32_BLANK;
     config.computeMode                     = m_savedState.computeMode;
-    config.perfState.targetClocks.memClock = DCGM_INT32_BLANK;
-    config.perfState.targetClocks.smClock  = DCGM_INT32_BLANK;
+    config.perfState.syncBoost             = DCGM_INT32_BLANK;
+    config.perfState.targetClocks.version  = dcgmClockSet_version;
+    config.perfState.targetClocks.memClock = DCGM_INT64_BLANK;
+    config.perfState.targetClocks.smClock  = DCGM_INT64_BLANK;
     config.powerLimit.val                  = DCGM_INT32_BLANK;
     for (unsigned int i = 0; i < DCGM_POWER_PROFILE_ARRAY_SIZE; i++)
     {
@@ -124,7 +126,7 @@ int NvvsDevice::RestoreState(std::string const &testName)
         dcgmReturn_t ret = dg.AddGpu(m_gpuId);
         if (ret == DCGM_ST_OK)
         {
-            ret = m_dcgmOps->dcgmConfigSet(m_handle, dg.GetGroupId(), &config, 0);
+            ret = m_dcgmOps.dcgmConfigSet(m_handle, dg.GetGroupId(), &config, 0);
         }
 
         if (ret != DCGM_ST_OK)
@@ -197,7 +199,7 @@ void NvvsDevice::RecordWarning(std::string const &testName, DcgmError const &d, 
 /*****************************************************************************/
 /*****************************************************************************/
 /*****************************************************************************/
-NvvsDeviceList::NvvsDeviceList(Plugin *plugin, DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle)
+NvvsDeviceList::NvvsDeviceList(Plugin *plugin, DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle)
     : m_dcgmOps(dcgmOps)
 {
     m_plugin = plugin;

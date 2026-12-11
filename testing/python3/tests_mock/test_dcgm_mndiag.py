@@ -126,3 +126,7 @@ def test_dcgm_nvloom_multinode_basic_failure_3():
 
 def test_dcgm_nvloom_validate_duration():
     trampoline()
+
+
+def test_dcgm_mndiag_mnnvbandwidth_forwards_boolean_flags():
+    trampoline()

@@ -20,24 +20,29 @@
 #include "dcgm_fields.h"
 #include "dcgm_structs.h"
 #include "dcgm_structs_internal.h"
+#include <DcgmSettings.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <expected>
+#include <filesystem>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <tuple>
 #include <utility>
 
 namespace detail
 {
-inline void CopyPolicyToInfo(DcgmPolicy const &policy, dcgmPolicyInfo_t &info)
+void CopyPolicyToInfo(DcgmPolicy const &policy, dcgmPolicyInfo_t &info)
 {
     std::memset(&info, 0, sizeof(info));
     info.version                = dcgmPolicyInfo_version;
@@ -58,36 +63,133 @@ inline void CopyPolicyToInfo(DcgmPolicy const &policy, dcgmPolicyInfo_t &info)
     info.entityCount     = std::min<unsigned int>(entities.size(), DCGM_MAX_NUM_DEVICES);
     for (unsigned int i = 0; i < info.entityCount; ++i)
     {
-        info.entities[i] = entities[i];
+        info.entities[i] = { .entityGroupId = entities[i].entityGroupId, .entityId = entities[i].entityId };
     }
 }
 
-inline std::vector<dcgmGroupEntityPair_t> CopyEntities(dcgmPolicySpec_t const &spec)
+std::expected<std::vector<DcgmPolicyEntity>, dcgmReturn_t> CopyEntities(
+    dcgmPolicySpec_t const &spec,
+    DcgmCoreProxy &coreProxy,
+    std::vector<DcgmPolicyEntity> const &existingEntities)
 {
-    std::vector<dcgmGroupEntityPair_t> entities;
     auto const count = std::min<unsigned int>(spec.entityCount, DCGM_MAX_NUM_DEVICES);
+    // Per group: {existing unresolved count, requested unresolved count}.
+    std::array<std::pair<std::size_t, std::size_t>, DCGM_FE_COUNT> unresolvedCounts {};
+    for (auto const &entity : existingEntities)
+    {
+        if (entity.entityId != DCGM_ENTITY_ID_BAD)
+        {
+            continue;
+        }
+        if (entity.entityGroupId < DCGM_FE_NONE || entity.entityGroupId >= DCGM_FE_COUNT)
+        {
+            log_error("Invalid entity group {}", entity.entityGroupId);
+            return std::unexpected(DCGM_ST_BADPARAM);
+        }
+        ++unresolvedCounts[entity.entityGroupId].first;
+    }
+    for (auto const &entity : std::span(spec.entities, count))
+    {
+        if (entity.entityId != DCGM_ENTITY_ID_BAD)
+        {
+            continue;
+        }
+        if (entity.entityGroupId < DCGM_FE_NONE || entity.entityGroupId >= DCGM_FE_COUNT)
+        {
+            log_error("Invalid entity group {}", entity.entityGroupId);
+            return std::unexpected(DCGM_ST_BADPARAM);
+        }
+        ++unresolvedCounts[entity.entityGroupId].second;
+    }
+    for (std::size_t groupId = 0; groupId < unresolvedCounts.size(); ++groupId)
+    {
+        auto const [existingCount, requestedCount] = unresolvedCounts[groupId];
+        if (existingCount > 1 && requestedCount != 0 && requestedCount != existingCount)
+        {
+            log_error("Cannot identify which unavailable entities from group {} should be retained", groupId);
+            return std::unexpected(DCGM_ST_BADPARAM);
+        }
+    }
+
+    std::vector<DcgmPolicyEntity> entities;
     entities.reserve(count);
+    std::vector<bool> preservedEntities(existingEntities.size(), false);
     for (unsigned int i = 0; i < count; ++i)
     {
-        entities.push_back(spec.entities[i]);
+        if (spec.entities[i].entityId == DCGM_ENTITY_ID_BAD)
+        {
+            auto existingIndex = existingEntities.size();
+            for (std::size_t j = 0; j < existingEntities.size(); ++j)
+            {
+                auto const &entity = existingEntities[j];
+                if (!preservedEntities[j] && entity.entityGroupId == spec.entities[i].entityGroupId
+                    && entity.entityId == DCGM_ENTITY_ID_BAD)
+                {
+                    existingIndex = j;
+                    break;
+                }
+            }
+            if (existingIndex == existingEntities.size())
+            {
+                log_error("Cannot preserve unresolved policy entity for group {}", spec.entities[i].entityGroupId);
+                return std::unexpected(DCGM_ST_BADPARAM);
+            }
+
+            preservedEntities[existingIndex] = true;
+            entities.push_back(existingEntities[existingIndex]);
+            continue;
+        }
+
+        auto componentUuid = DcgmPolicyUtils::GetComponentUuid(coreProxy, spec.entities[i]);
+        if (!componentUuid.has_value())
+        {
+            return std::unexpected(componentUuid.error());
+        }
+        entities.push_back({ .entityGroupId = spec.entities[i].entityGroupId,
+                             .entityId      = spec.entities[i].entityId,
+                             .componentUuid = std::move(*componentUuid) });
     }
     return entities;
 }
 
-inline DcgmPolicy BuildPolicy(dcgmPolicySpec_t const &spec)
+std::expected<std::vector<DcgmPolicyEntity>, dcgmReturn_t> CopyEntities(dcgmPolicySpec_t const &spec,
+                                                                        DcgmCoreProxy &coreProxy)
 {
+    std::vector<DcgmPolicyEntity> entities;
+    auto const count = std::min<unsigned int>(spec.entityCount, DCGM_MAX_NUM_DEVICES);
+    entities.reserve(count);
+    for (auto const &entity : std::span(spec.entities, count))
+    {
+        auto componentUuid = DcgmPolicyUtils::GetComponentUuid(coreProxy, entity);
+        if (!componentUuid.has_value())
+        {
+            return std::unexpected(componentUuid.error());
+        }
+        entities.push_back(
+            { .entityGroupId = entity.entityGroupId, .entityId = entity.entityId, .componentUuid = *componentUuid });
+    }
+    return entities;
+}
+
+std::expected<DcgmPolicy, dcgmReturn_t> BuildPolicy(dcgmPolicySpec_t const &spec, DcgmCoreProxy &coreProxy)
+{
+    auto entities = CopyEntities(spec, coreProxy);
+    if (!entities.has_value())
+    {
+        return std::unexpected(entities.error());
+    }
     return DcgmPolicy(spec.fieldId,
                       spec.name,
                       0.0,
                       spec.threshold,
                       spec.policyOperator,
-                      CopyEntities(spec),
+                      std::move(*entities),
                       spec.channelMask,
                       spec.state,
                       spec.rateLimitSec);
 }
 
-inline std::expected<std::vector<dcgmGroupEntityPair_t>, dcgmReturn_t> GetActiveGpuEntities(DcgmCoreProxy &coreProxy)
+std::expected<std::vector<dcgmGroupEntityPair_t>, dcgmReturn_t> GetActiveGpuEntities(DcgmCoreProxy &coreProxy)
 {
     std::vector<unsigned int> gpuIds;
     auto ret = coreProxy.GetGpuIds(1, gpuIds);
@@ -139,14 +241,19 @@ std::expected<std::set<DcgmPolicyManager::PolicyWatch>, dcgmReturn_t> DcgmPolicy
             continue;
         }
 
-        std::vector<dcgmGroupEntityPair_t> entities = policy.GetEntities();
+        std::vector<dcgmGroupEntityPair_t> entities;
+        entities.reserve(policy.GetEntities().size());
+        for (auto const &entity : policy.GetEntities())
+        {
+            entities.push_back({ .entityGroupId = entity.entityGroupId, .entityId = entity.entityId });
+        }
         if (entities.empty())
         {
             entities = activeEntities;
         }
 
-        // Add each entity to the desired watch set.
-        for (auto entity : entities)
+        // Add each active entity to the desired watch set.
+        for (auto const &entity : entities)
         {
             if (entity.entityGroupId != DCGM_FE_GPU)
             {
@@ -155,10 +262,11 @@ std::expected<std::set<DcgmPolicyManager::PolicyWatch>, dcgmReturn_t> DcgmPolicy
                 continue;
             }
 
-            auto activeIt = std::ranges::find_if(activeEntities, [entity](dcgmGroupEntityPair_t const &activeEntity) {
-                return activeEntity.entityGroupId == entity.entityGroupId && activeEntity.entityId == entity.entityId;
-            });
-
+            auto const activeIt
+                = std::ranges::find_if(activeEntities, [entity](dcgmGroupEntityPair_t const &activeEntity) {
+                      return activeEntity.entityGroupId == entity.entityGroupId
+                             && activeEntity.entityId == entity.entityId;
+                  });
             if (activeIt == activeEntities.end())
             {
                 continue;
@@ -219,7 +327,12 @@ DcgmPolicyManager::~DcgmPolicyManager()
 dcgmReturn_t DcgmPolicyManager::CreatePolicy(dcgm_policy_msg_create_t *msg)
 {
     // Build and add the new policy before refreshing watches/persistence.
-    auto policy = detail::BuildPolicy(msg->policy);
+    auto policyResult = detail::BuildPolicy(msg->policy, mpCoreProxy);
+    if (!policyResult.has_value())
+    {
+        return policyResult.error();
+    }
+    auto policy = std::move(*policyResult);
     auto ret    = m_registry.AddPolicy(policy);
     if (ret != DCGM_ST_OK)
     {
@@ -258,13 +371,19 @@ dcgmReturn_t DcgmPolicyManager::ModifyPolicy(dcgm_policy_msg_modify_t *msg)
         return DCGM_ST_NO_DATA;
     }
 
+    auto entities = detail::CopyEntities(msg->policy, mpCoreProxy, currentPolicy->GetEntities());
+    if (!entities.has_value())
+    {
+        return entities.error();
+    }
+
     // Build the replacement while preserving module-owned runtime metadata.
     DcgmPolicy replacement(msg->policy.fieldId,
                            msg->policy.name,
                            currentPolicy->GetValue(),
                            msg->policy.threshold,
                            msg->policy.policyOperator,
-                           detail::CopyEntities(msg->policy),
+                           std::move(*entities),
                            msg->policy.channelMask,
                            msg->policy.state,
                            msg->policy.rateLimitSec,
@@ -461,27 +580,39 @@ dcgmReturn_t DcgmPolicyManager::GetAllPolicies(dcgm_policy_msg_get_all_t *msg)
     return hasMore ? DCGM_ST_INSUFFICIENT_SIZE : DCGM_ST_OK;
 }
 
-dcgmReturn_t DcgmPolicyManager::ImportPolicies(std::string const &path)
+dcgmReturn_t DcgmPolicyManager::ImportPolicies(std::string const &path, DcgmPolicyParseStats *parseStats)
 {
     // Import replaces the registry, so keep a full snapshot for rollback.
-    auto previousPolicies = SnapshotPolicies();
+    auto previousPolicies            = SnapshotPolicies();
+    auto const previousViolationFile = m_persistence.GetViolationFileYamlSettings();
     DcgmPolicyPersistence importPersistence(m_registry, path);
-    auto ret = importPersistence.LoadPolicies(true);
+    auto ret = importPersistence.LoadPolicies(true, parseStats, &mpCoreProxy);
     if (ret != DCGM_ST_OK)
     {
         log_warning("Field policy import from '{}' failed: {}", path, ret);
         RestorePoliciesAndWatches(std::move(previousPolicies));
         return ret;
     }
+
+    // LoadPolicies only filled the temporary persistence object; copy violation_file into
+    // m_persistence before Save so imported FILE settings survive and InitializeViolationFile sees them.
+    m_persistence.SetViolationFileYamlSettings(importPersistence.GetViolationFileYamlSettings());
+
     // Restore the previous registry if imported policies cannot be watched or saved.
     if ((ret = RefreshFieldPolicyWatchesAndSave()) != DCGM_ST_OK)
     {
         log_warning("Rolling back field policy import from '{}' after watch/persistence failure: {}", path, ret);
+        m_persistence.SetViolationFileYamlSettings(previousViolationFile);
         RestorePoliciesAndWatches(std::move(previousPolicies));
     }
     else
     {
         log_debug("Imported field policies from '{}'", path);
+        if (auto const fileRet = InitializeViolationFile(); fileRet != DCGM_ST_OK)
+        {
+            // Policies were imported successfully; a FILE-channel failure should not roll them back.
+            log_warning("Imported field policies from '{}' but failed to open the violation file: {}", path, fileRet);
+        }
     }
     return ret;
 }
@@ -650,6 +781,10 @@ dcgmReturn_t DcgmPolicyManager::OnPolicyFieldValuesUpdate(DcgmFvBuffer *fvBuffer
     for (auto const &[key, value] : latestValues)
     {
         auto const &[entityGroupId, entityId, fieldId] = key;
+        if (!m_activeWatches.contains(key))
+        {
+            continue;
+        }
         dcgmGroupEntityPair_t entity { .entityGroupId = entityGroupId, .entityId = entityId };
         auto evalRet = m_evaluator.EvaluatePolicyForEntity(fieldId, entity, value, violations);
         if (evalRet != DCGM_ST_OK && evalRet != DCGM_ST_NO_DATA && evalRet != DCGM_ST_NOT_CONFIGURED)
@@ -661,6 +796,67 @@ dcgmReturn_t DcgmPolicyManager::OnPolicyFieldValuesUpdate(DcgmFvBuffer *fvBuffer
     return RoutePolicyViolations(violations);
 }
 
+dcgmReturn_t DcgmPolicyManager::InitializeViolationFile()
+{
+    // Always tear down any prior FILE channel so early returns cannot leave a stale fd active.
+    m_router.DisableFileChannel();
+
+    auto const yaml = m_persistence.GetViolationFileYamlSettings();
+    DcgmPolicyViolationFileConfig const config
+        = DcgmPolicyResolveViolationFileConfig(yaml.path, yaml.maxBytes, yaml.maxBackups);
+
+    // The log lands in the same allowed directories as the policy config, so an operator cannot
+    // point the hostengine at an arbitrary path and have it write there as root.
+    if (auto const ret = m_persistence.ValidateViolationFilePath(config.path); ret != DCGM_ST_OK)
+    {
+        log_error("Violation file path rejected by validation: {}", config.path.native());
+        return ret;
+    }
+
+    // Most deployments never enable the FILE channel, so a missing default log directory is an
+    // ordinary condition rather than a misconfiguration. Stay quiet and leave the channel off
+    // instead of reporting an error on every hostengine start.
+    {
+        std::error_code ec;
+        auto const parentDir    = config.path.parent_path();
+        bool const parentExists = std::filesystem::exists(parentDir, ec);
+        if (!config.pathIsExplicit)
+        {
+            if (ec)
+            {
+                log_warning("Unable to check violation file directory {}: {}; FILE channel is disabled",
+                            parentDir.native(),
+                            ec.message());
+                return DCGM_ST_OK;
+            }
+            if (!parentExists)
+            {
+                log_debug("Violation file directory {} does not exist; FILE channel is disabled", parentDir.native());
+                return DCGM_ST_OK;
+            }
+        }
+    }
+
+    if (auto const ret = m_persistence.EnsureDirectoryExists(config.path); ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
+    if (auto const ret = m_router.EnableFileChannel(config.path, config.maxBytes, config.maxBackups); ret != DCGM_ST_OK)
+    {
+        log_error("Failed to open violation file: {}", config.path.native());
+        return ret;
+    }
+
+    log_info("Policy violation file opened at {} (rotating at {} bytes, keeping {} backups)",
+             config.path.native(),
+             config.maxBytes,
+             config.maxBackups);
+
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
 dcgmReturn_t DcgmPolicyManager::RoutePolicyViolations(std::vector<dcgm_policy_violation_t> const &violations)
 {
     dcgmReturn_t firstError = DCGM_ST_OK;
@@ -812,14 +1008,27 @@ dcgmReturn_t DcgmPolicyManager::ApplyPolicyWatchDelta()
         {
             log_error("Unable to restore field policy watches after watch update failure: {}", restoreRet);
         }
+        return ret;
     }
+
+    for (auto const &[entityGroupId, entityId, fieldId] : originalWatches)
+    {
+        if (!m_activeWatches.contains({ entityGroupId, entityId, fieldId }))
+        {
+            dcgmGroupEntityPair_t const entity { .entityGroupId = entityGroupId, .entityId = entityId };
+            m_evaluator.ClearEntityState(fieldId, entity);
+            m_registry.ClearEntityRuntimeState(fieldId, entity);
+        }
+    }
+
     return ret;
 }
 
 dcgmReturn_t DcgmPolicyManager::ApplyPolicyWatchDeltaNoRollback(std::set<PolicyWatch> const &desired)
 {
     DcgmWatcher watcher(DcgmWatcherTypePolicyManager, DCGM_CONNECTION_ID_NONE);
-    auto appliedWatches = m_activeWatches;
+    auto appliedWatches   = m_activeWatches;
+    bool wereWatchesAdded = false;
 
     for (auto const &[entityGroupId, entityId, fieldId] : desired)
     {
@@ -840,6 +1049,7 @@ dcgmReturn_t DcgmPolicyManager::ApplyPolicyWatchDeltaNoRollback(std::set<PolicyW
         }
 
         appliedWatches.emplace(entityGroupId, entityId, fieldId);
+        wereWatchesAdded = true;
     }
 
     for (auto it = appliedWatches.begin(); it != appliedWatches.end();)
@@ -863,6 +1073,17 @@ dcgmReturn_t DcgmPolicyManager::ApplyPolicyWatchDeltaNoRollback(std::set<PolicyW
     }
 
     m_activeWatches = std::move(appliedWatches);
+
+    if (wereWatchesAdded)
+    {
+        auto const ret = mpCoreProxy.UpdateAllFields(1);
+        if (ret != DCGM_ST_OK)
+        {
+            log_error("Unable to update fields after adding policy watches: {}", ret);
+            return ret;
+        }
+    }
+
     return DCGM_ST_OK;
 }
 
@@ -922,9 +1143,14 @@ dcgmReturn_t DcgmPolicyManager::Init(void)
         log_error("Got {} out of range GPU ids: {}", outOfRangeGpuIds.size(), fmt::join(outOfRangeGpuIds, ", "));
     }
 
-    if (auto ret = m_persistence.LoadPolicies(); ret != DCGM_ST_OK && ret != DCGM_ST_FILE_IO_ERROR)
+    if (auto ret = m_persistence.LoadPolicies(false, nullptr, &mpCoreProxy);
+        ret != DCGM_ST_OK && ret != DCGM_ST_FILE_IO_ERROR)
     {
         log_warning("Policy persistence load returned {}", ret);
+    }
+    if (auto ret = InitializeViolationFile(); ret != DCGM_ST_OK)
+    {
+        log_warning("Policy violation file initialization returned {}; FILE channel is disabled", ret);
     }
     if (auto ret = ApplyPolicyWatchDelta(); ret != DCGM_ST_OK)
     {
@@ -2020,6 +2246,46 @@ dcgmReturn_t DcgmPolicyManager::AttachGpus()
     }
     std::unordered_set<dcgmGroupEntityPair_t> const aliveGpuIds(entities.begin(), entities.end());
 
+    std::vector<std::tuple<unsigned short, uint64_t, std::vector<DcgmPolicyEntity>>> entityUpdates;
+    for (auto const &policy : SnapshotPolicies())
+    {
+        auto policyEntities   = policy.GetEntities();
+        bool hasChangedEntity = false;
+        for (auto &entity : policyEntities)
+        {
+            auto entityId
+                = DcgmPolicyUtils::GetEntityId(mpCoreProxy, entity.entityGroupId, entity.componentUuid.data());
+            if (!entityId.has_value())
+            {
+                log_warning("Preserving policy {} target '{}' entity ID after entity lookup failed: {}",
+                            policy.GetPolicyId(),
+                            entity.componentUuid.data(),
+                            entityId.error());
+                continue;
+            }
+
+            auto const resolvedEntityId = entityId->value_or(DCGM_ENTITY_ID_BAD);
+            if (entity.entityId != resolvedEntityId)
+            {
+                entity.entityId  = resolvedEntityId;
+                hasChangedEntity = true;
+            }
+        }
+
+        if (hasChangedEntity)
+        {
+            entityUpdates.emplace_back(policy.GetFieldId(), policy.GetPolicyId(), std::move(policyEntities));
+        }
+    }
+
+    for (auto const &[fieldId, policyId, policyEntities] : entityUpdates)
+    {
+        if (auto ret = m_registry.UpdatePolicyEntities(fieldId, policyId, policyEntities); ret != DCGM_ST_OK)
+        {
+            return ret;
+        }
+    }
+
     using WatchSet = std::set<std::pair<dcgm_connection_id_t, dcgm_request_id_t>>;
     WatchSet inactive;
     WatchSet active;
@@ -2094,6 +2360,32 @@ dcgmReturn_t DcgmPolicyManager::DetachGpus()
             gpu.alive = false;
         }
     }
+
+    for (auto const &policy : SnapshotPolicies())
+    {
+        auto entities    = policy.GetEntities();
+        bool hasEntityId = false;
+        for (auto &entity : entities)
+        {
+            if (entity.entityId == DCGM_ENTITY_ID_BAD)
+            {
+                continue;
+            }
+
+            entity.entityId = DCGM_ENTITY_ID_BAD;
+            hasEntityId     = true;
+        }
+
+        if (hasEntityId)
+        {
+            if (auto ret = m_registry.UpdatePolicyEntities(policy.GetFieldId(), policy.GetPolicyId(), entities);
+                ret != DCGM_ST_OK)
+            {
+                return ret;
+            }
+        }
+    }
+
     return ApplyPolicyWatchDelta();
 }
 

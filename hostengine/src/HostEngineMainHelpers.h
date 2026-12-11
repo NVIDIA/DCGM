@@ -17,8 +17,12 @@
 #pragma once
 
 #include "dcgm_agent.h"
+#include <dcgm_structs_internal.h>
 
 #include <csignal>
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <sys/types.h>
 
 /** Global stop flag set by hostengine signal handlers and read by the main loop. */
@@ -119,3 +123,20 @@ int InstallCtrlHandler();
  * @return The supplied status value.
  */
 int cleanup(dcgmHandle_t dcgmHandle, int status, int parentPid);
+
+/**
+ * Returns the address at which processes on this host reach a host engine that listens as described.
+ *
+ * @param[in] connectionType How the host engine listens.
+ * @param[in] port TCP port the host engine listens on.
+ * @param[in] bindInterface Address of the interface the host engine listens on, or "", "0.0.0.0" or "::" for all
+ *                          interfaces.
+ * @param[in] unixSocketPath Path of the Unix domain socket the host engine listens on.
+ * @return "unix://<path>" for a domain socket, "<bindInterface>:<port>" for TCP on an IPv4 interface,
+ *         "[<bindInterface>]:<port>" for TCP on an IPv6 interface, "127.0.0.1:<port>" for TCP on all interfaces
+ *         ("[::1]:<port>" for "::"), and std::nullopt for vsock, for which there is no such address.
+ */
+std::optional<std::string> GetLocalClientAddress(dcgmConnectionType_t connectionType,
+                                                 std::uint16_t port,
+                                                 std::string const &bindInterface,
+                                                 std::string const &unixSocketPath);

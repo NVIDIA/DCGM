@@ -131,14 +131,14 @@ public:
      * @return DCGM_ST_OK:            Field watches successfully set
      *         DCGM_ST_BADPARAM:      Bad input parameter. Check logs for details
      */
-    dcgmReturn_t WatchField(dcgm_field_entity_group_t entityGroupId,
-                            unsigned int entityId,
-                            unsigned int numFieldIds,
-                            const unsigned short *fieldIds,
-                            timelib64_t updateIntervalUsec,
-                            DcgmWatcherType_t watcherType,
-                            dcgm_connection_id_t connectionId,
-                            bool forceWatch);
+    virtual dcgmReturn_t WatchField(dcgm_field_entity_group_t entityGroupId,
+                                    unsigned int entityId,
+                                    unsigned int numFieldIds,
+                                    const unsigned short *fieldIds,
+                                    timelib64_t updateIntervalUsec,
+                                    DcgmWatcherType_t watcherType,
+                                    dcgm_connection_id_t connectionId,
+                                    bool forceWatch);
 
     /*************************************************************************/
     /**
@@ -150,7 +150,7 @@ public:
      * @return DCGM_ST_OK:            Field watches successfully unset
      *         DCGM_ST_*:             Indicating any other return
      */
-    dcgmReturn_t UnwatchField(DcgmWatcherType_t watcherType, dcgm_connection_id_t connectionId);
+    virtual dcgmReturn_t UnwatchField(DcgmWatcherType_t watcherType, dcgm_connection_id_t connectionId);
 
     /*************************************************************************/
     /**

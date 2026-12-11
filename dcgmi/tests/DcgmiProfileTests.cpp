@@ -63,7 +63,7 @@ class DcgmiProfileTestFixture
 {
 public:
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps { &mockDcgmOps };
+    DcgmNs::DcgmOpsAnyRef dcgmOps { mockDcgmOps };
 
     DcgmiProfileTestFixture()
     {

@@ -17,8 +17,11 @@
 #include <catch2/catch_all.hpp>
 
 #include <PermissionCheck.hpp>
+#include <SkipConditions.hpp>
+#include <TempExecutable.hpp>
 
 #include <fstream>
+#include <sys/stat.h>
 #include <utility>
 
 namespace
@@ -42,17 +45,39 @@ private:
 } // namespace
 
 
-TEST_CASE("PermissionCheck: Valid executable")
+class PermissionCheckTestFixture
+{
+protected:
+    static void EnsureNonRootOwnership(std::filesystem::path const &path)
+    {
+        struct stat fileStat = {};
+        REQUIRE(stat(path.c_str(), &fileStat) == 0);
+        if (fileStat.st_uid != 0 || fileStat.st_gid != 0)
+        {
+            return;
+        }
+
+        int const result = chown(path.c_str(), 1, 1);
+        if (result != 0 && (errno == EPERM || errno == EACCES || errno == EINVAL))
+        {
+            SKIP("Sandbox does not permit creating a non-root-owned executable");
+        }
+        REQUIRE(result == 0);
+    }
+};
+
+TEST_CASE_METHOD(PermissionCheckTestFixture, "PermissionCheck: Valid executable")
 {
     using namespace DcgmNs::Utils;
     boost::filesystem::path filePath = boost::filesystem::path("/usr/bin/ls");
+    SkipConditions::SkipIfRootOwnershipIsRemapped(filePath.string());
 
     auto result = CheckExecutableAndOwnership(std::move(filePath));
 
     REQUIRE(std::holds_alternative<OwnershipResultSuccess>(result));
 }
 
-TEST_CASE("PermissionCheck: File not exists")
+TEST_CASE_METHOD(PermissionCheckTestFixture, "PermissionCheck: File not exists")
 {
     using namespace DcgmNs::Utils;
     boost::filesystem::path filePath = boost::filesystem::path("/usr/bin/ls_not_exists");
@@ -63,10 +88,11 @@ TEST_CASE("PermissionCheck: File not exists")
     REQUIRE(std::get<OwnershipResultError>(result).errorCode == OwnershipErrorCode::FileNotFound);
 }
 
-TEST_CASE("PermissionCheck: Not Executable")
+TEST_CASE_METHOD(PermissionCheckTestFixture, "PermissionCheck: Not Executable")
 {
     using namespace DcgmNs::Utils;
     boost::filesystem::path filePath = boost::filesystem::path("/etc/passwd");
+    SkipConditions::SkipIfRootOwnershipIsRemapped(filePath.string());
 
     auto result = CheckExecutableAndOwnership(std::move(filePath));
 
@@ -74,10 +100,12 @@ TEST_CASE("PermissionCheck: Not Executable")
     REQUIRE(std::get<OwnershipResultError>(result).errorCode == OwnershipErrorCode::NotExecutable);
 }
 
-TEST_CASE("PermissionCheck: Not owned by root", "[.]")
+TEST_CASE_METHOD(PermissionCheckTestFixture, "PermissionCheck: Not owned by root", "[.]")
 {
     using namespace DcgmNs::Utils;
-    boost::filesystem::path filePath = boost::filesystem::path("/home/builder/.profile");
+    auto tempExecutable = TempExecutable::Random("", "dcgm-permission-check-");
+    EnsureNonRootOwnership(tempExecutable.Path());
+    boost::filesystem::path filePath = tempExecutable.Path().string();
 
     auto result = CheckExecutableAndOwnership(std::move(filePath));
 
@@ -85,7 +113,7 @@ TEST_CASE("PermissionCheck: Not owned by root", "[.]")
     REQUIRE(std::get<OwnershipResultError>(result).errorCode == OwnershipErrorCode::NotOwnedByRoot);
 }
 
-TEST_CASE("PermissionCheck: formatting")
+TEST_CASE_METHOD(PermissionCheckTestFixture, "PermissionCheck: formatting")
 {
     using DcgmNs::Utils::OwnershipErrorCode;
     REQUIRE("OwnershipErrorCode::FileNotFound" == fmt::format("{}", OwnershipErrorCode::FileNotFound));

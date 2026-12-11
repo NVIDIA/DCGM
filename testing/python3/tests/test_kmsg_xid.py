@@ -28,26 +28,15 @@ import nvml_injection
 from _test_helpers import skip_test_if_no_dcgm_nvml
 
 
-@test_utils.run_only_as_root()
-@test_utils.skip_test_on_vm()
-@skip_test_if_no_dcgm_nvml()
-@test_utils.run_only_with_nvml()
-@test_utils.run_with_logging_on()
-@test_utils.run_only_if_mig_is_disabled()
-@test_utils.run_with_additional_fatal_kmsg_xid("999")
-@test_utils.run_with_current_system_injection_nvml(
-    skuFileName="current_test_kmsg_fatal_xid_parsing.yaml")
-@test_utils.run_with_embedded_host_engine()
-@test_utils.run_only_with_live_gpus()
-def test_kmsg_fatal_xid_parsing(handle, gpuIds, xid):
+def _test_kmsg_fatal_xid_parsing(handle, gpuIds, xid):
     """
     This test verifies that DcgmCacheManager skips NVML driver calls on
     detecting a fatal XID in /dev/kmsg.
     By default, DcgmCacheManager assumes only XIDs 119 and 120 are fatal XIDs.
-    This test first sets an environment variable to add XID 999 to this list,
-    and writes XID 999 to /dev/kmsg. It then verifies that
+    This test first sets an environment variable to add the test XID to this
+    list, and writes the XID to /dev/kmsg. It then verifies that
         - no new NVML calls are made
-        - XID 999 event is recorded and can be read
+        - the XID event is recorded and can be read
         - field values read after this event return blank values
     """
     funcCallCounts = nvml_injection.c_injectNvmlFuncCallCounts_t()
@@ -63,9 +52,9 @@ def test_kmsg_fatal_xid_parsing(handle, gpuIds, xid):
     gpuAttrib = systemObj.discovery.GetGpuAttributes(gpuIds[0])
     gpuPciBusIdAttrib = gpuAttrib.identifiers.pciBusId
 
-    # If the GPU PCI bus ID is blank, it means that there was an XID 999 from a previous
+    # If the GPU PCI bus ID is blank, it means that there was a fatal XID from a previous
     # test run that the CacheManager has registered and is already using to update the
-    # field values to blank. This test is not designed to run when an XID 999 from a
+    # field values to blank. This test is not designed to run when a fatal XID from a
     # previous test run is already in /dev/kmsg.
     if dcgmvalue.DCGM_STR_IS_BLANK(gpuPciBusIdAttrib):
         test_utils.skip_test(
@@ -169,3 +158,36 @@ def test_kmsg_fatal_xid_parsing(handle, gpuIds, xid):
             assert fv.isBlank, (
                 f"base field {fieldId} is not blank, "
                 f"has value {fv.value}")
+
+
+@test_utils.run_only_as_root()
+@test_utils.skip_test_on_vm()
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_only_with_nvml()
+@test_utils.run_with_logging_on()
+@test_utils.run_only_if_mig_is_disabled()
+@test_utils.run_with_additional_fatal_kmsg_xid("999")
+@test_utils.run_with_current_system_injection_nvml(
+    skuFileName="current_test_kmsg_fatal_xid_parsing_v3.yaml")
+@test_utils.run_with_embedded_host_engine()
+@test_utils.run_only_with_live_gpus()
+def test_kmsg_fatal_xid_parsing(handle, gpuIds, xid):
+    """Verify fatal XID parsing with the GOE event thread."""
+    _test_kmsg_fatal_xid_parsing(handle, gpuIds, xid)
+
+
+@test_utils.run_only_as_root()
+@test_utils.skip_test_on_vm()
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_only_with_nvml()
+@test_utils.run_with_logging_on()
+@test_utils.run_only_if_mig_is_disabled()
+@test_utils.run_with_additional_fatal_kmsg_xid("998")
+@test_utils.run_with_current_system_injection_nvml(
+    skuFileName="current_test_kmsg_fatal_xid_parsing_v2.yaml")
+@test_utils.run_with_embedded_host_engine(
+    heEnv={"NVML_INJECTION_DISABLE_GOE_EVENTS": "1"})
+@test_utils.run_only_with_live_gpus()
+def test_kmsg_fatal_xid_parsing_v2(handle, gpuIds, xid):
+    """Verify fatal XID parsing with the legacy event thread."""
+    _test_kmsg_fatal_xid_parsing(handle, gpuIds, xid)

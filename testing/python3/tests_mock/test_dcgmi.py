@@ -35,15 +35,19 @@ import test_utils
 from test_utils import trampoline  # To make introspection work.
 
 
-def test_dcgm_embedded_reports_logging_init_failure_with_missing_cwd():
+def test_dcgm_diag_relative_hostengine_log_path_survives_cwd_change():
     trampoline()
 
 
-def test_dcgmi_logging_preserves_symlink_parent_path():
+def test_dcgm_diag_console_hostengine_log_destinations():
     trampoline()
 
 
-def test_dcgm_diag_rejects_unsupported_run_versions():
+def test_dcgm_diag_rejects_invalid_nvvs_log_directory():
+    trampoline()
+
+
+def test_dcgm_diag_stats_filename():
     trampoline()
 
 
@@ -242,4 +246,20 @@ def test_dcgmi_diag_removed_env_var_positive(handle, gpuIds):
 
 
 def test_dcgmi_diag_software_memory_health():
+    trampoline()
+
+
+def test_dcgmi_dmon():
+    trampoline()
+
+
+def test_dcgmi_dmon_cpu():
+    trampoline()
+
+
+def test_dcgmi_dmon_xid_summary():
+    trampoline()
+
+
+def test_dcgmi_dmon_gpu_link_entity_label_injection():
     trampoline()

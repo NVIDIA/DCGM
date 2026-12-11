@@ -604,6 +604,9 @@ dcgmReturn_t SetTestResultForV11AndV12(std::string_view pluginName,
 
     diagResponse.tests[targetTest].result = GetOverallResult(entityResults);
 
+    auto &testAuxData = diagResponse.tests[targetTest].auxData;
+    testAuxData       = {};
+
     if (pluginSpecificData)
     {
         try
@@ -611,10 +614,98 @@ dcgmReturn_t SetTestResultForV11AndV12(std::string_view pluginName,
             auto auxData = std::any_cast<Json::Value>(*pluginSpecificData);
             Json::StreamWriterBuilder builder;
             builder["indentation"] = "";
+            builder["emitUTF8"]    = true;
             std::string const aux  = Json::writeString(builder, auxData);
 
-            diagResponse.tests[targetTest].auxData.version = dcgmDiagTestAuxData_version1;
-            SafeCopyTo(diagResponse.tests[targetTest].auxData.data, aux.c_str());
+            std::optional<dcgmDiagResult_t> nicEudAuxResult;
+            if (testName == NIC_EUD_PLUGIN_NAME)
+            {
+                nicEudAuxResult = GetNicEudAuxResult(auxData);
+                if (nicEudAuxResult)
+                {
+                    diagResponse.tests[targetTest].result
+                        = CombineDiagResults(diagResponse.tests[targetTest].result, *nicEudAuxResult);
+
+                    auto &test = diagResponse.tests[targetTest];
+                    if (*nicEudAuxResult == DCGM_DIAG_RESULT_FAIL && test.numErrors == 0)
+                    {
+                        if (diagResponse.numErrors >= std::size(diagResponse.errors)
+                            || test.numErrors >= std::size(test.errorIndices))
+                        {
+                            log_error("Too many errors: cannot record the NIC EUD auxiliary failure for test [{}].",
+                                      testName);
+                        }
+                        else
+                        {
+                            constexpr char c_auxFailureMessage[]        = "NIC EUD failed.";
+                            diagResponse.errors[diagResponse.numErrors] = { { DCGM_FE_NONE, 0 },
+                                                                            DCGM_FR_EUD_TEST_FAILED,
+                                                                            DCGM_FR_EC_SOFTWARE_EUD,
+                                                                            DCGM_ERROR_ISOLATE,
+                                                                            "",
+                                                                            targetTest };
+                            SafeCopyTo(diagResponse.errors[diagResponse.numErrors].msg, c_auxFailureMessage);
+                            test.errorIndices[test.numErrors] = diagResponse.numErrors;
+                            diagResponse.numErrors += 1;
+                            test.numErrors += 1;
+                        }
+                    }
+                }
+                else
+                {
+                    log_error("Ignoring invalid or missing NIC EUD auxiliary result for test [{}].", testName);
+                }
+            }
+
+            constexpr auto auxCapacity = std::size(dcgmDiagTestAuxData_v1 {}.data);
+            auto const storeAuxData    = [&testAuxData, testName, auxCapacity](std::string const &serializedAux) {
+                if (serializedAux.size() >= auxCapacity)
+                {
+                    log_error("Aux data for test [{}] is too large: serialized size {} bytes must be less than "
+                              "destination capacity {} bytes to reserve the null terminator. Full aux data is omitted.",
+                              testName,
+                              serializedAux.size(),
+                              auxCapacity);
+                    return false;
+                }
+
+                memset(&testAuxData, 0, sizeof(testAuxData));
+                testAuxData.version = dcgmDiagTestAuxData_version1;
+                SafeCopyTo(testAuxData.data, serializedAux.c_str());
+                return true;
+            };
+
+            if (!storeAuxData(aux) && testName == NIC_EUD_PLUGIN_NAME && nicEudAuxResult)
+            {
+                constexpr char c_result[]                 = "result";
+                constexpr char c_deviceResultsTruncated[] = "deviceResultsTruncated";
+                constexpr char c_version[]                = "version";
+                constexpr char c_eudPackageVersion[]      = "eudPackageVersion";
+                Json::Value const &auxObject              = auxData;
+
+                log_debug("Storing marker-only aux data for test [{}].", testName);
+                Json::Value markerAux(Json::objectValue);
+                markerAux[c_result]                 = auxObject[c_result];
+                markerAux[c_deviceResultsTruncated] = true;
+                // Preserve NIC EUD version metadata so GetDiagTestVersion() can still read it
+                // from truncated runs, since these fields are small and bounded.
+                if (auxObject[c_version].isString())
+                {
+                    markerAux[c_version] = auxObject[c_version];
+                }
+                if (auxObject[c_eudPackageVersion].isString())
+                {
+                    markerAux[c_eudPackageVersion] = auxObject[c_eudPackageVersion];
+                }
+                auto const serializedMarker = Json::writeString(builder, markerAux);
+                if (!storeAuxData(serializedMarker))
+                {
+                    log_error("Marker-only aux data for test [{}] unexpectedly exceeds destination capacity "
+                              "{} bytes and is omitted.",
+                              testName,
+                              auxCapacity);
+                }
+            }
         }
         catch (std::bad_any_cast const &e)
         {

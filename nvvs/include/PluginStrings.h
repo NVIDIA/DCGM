@@ -320,6 +320,7 @@ is less than this percentage, the test will be skipped */
 #define DIAGNOSTIC_STR_TEMPERATURE_MAX     "temperature_max" /* Max temperature allowed during test */
 #define DIAGNOSTIC_STR_IS_ALLOWED          "is_allowed"      /* Is this plugin allowed to run? */
 #define DIAGNOSTIC_STR_MATRIX_DIM          "matrix_dim"      /* The starting dimension of the matrix used for S/Dgemm */
+#define DIAGNOSTIC_STR_MATRIX_SEED         "matrix_seed"     /* Seed for matrix data */
 #define DIAGNOSTIC_STR_PRECISION           "precision"       /* The precision to use: half, single, or double */
 #define DIAGNOSTIC_STR_GFLOPS_TOLERANCE_PCNT \
     "gflops_tolerance_pcnt" /* % of mean below which gflops are treated as errors */
@@ -331,6 +332,8 @@ is less than this percentage, the test will be skipped */
     "clocks_tolerance_pcnt" /* % of mean below which clock speed is treated as an error */
 #define DIAGNOSTIC_STR_POWER_TOLERANCE_PCNT \
     "power_tolerance_pcnt" /* % of mean below which power usage is treated as an error */
+#define DIAGNOSTIC_STR_USE_MEMORY_PCNT \
+    "use_memory_pcnt" /* Fraction of currently free GPU memory to occupy (0.01 to 0.99, default 0.9) */
 
 /****************************************************************************
  * CONTEXT CREATE PLUGIN
@@ -381,6 +384,11 @@ is less than this percentage, the test will be skipped */
 #define EUD_MLE_PARSE      "parse_mle"  /*!< Parse the MLE or not */
 #define EUD_STR_IS_ALLOWED "is_allowed" /* Is the EUD plugin allowed to run? */
 #define CPU_EUD_TEST_NAME  "cpu_eud"
+
+/****************************************************************************
+ * NIC EUD PLUGIN
+ ***************************************************************************/
+#define NIC_EUD_PLUGIN_NAME "nic_eud"
 
 /****************************************************************************
  * CPU SDC PLUGIN
@@ -490,10 +498,12 @@ is less than this percentage, the test will be skipped */
 #define RIST_STR_LOG_TELEMETRY "log_telemetry"
 
 #define DCGM_RIST_BIN_PATH_ENV                  "DCGM_RIST_BIN_PATH"
+#define DCGM_RIST_DEFAULT_BIN_PATH              "/opt/nvidia/rist/ristapp"
 #define DCGM_RIST_SKIP_BIN_PERMISSION_CHECK_ENV "DCGM_RIST_SKIP_BIN_PERMISSION_CHECK"
 #define DCGM_RIST_CFG_ENV                       "DCGM_RIST_CFG"
 #define DCGM_RIST_CFG_LIST_ENV                  "DCGM_RIST_CFG_LIST"
 #define DCGM_RIST_CFG_LIST_PATH_ENV             "DCGM_RIST_CFG_LIST_PATH"
+#define DCGM_RIST_DEFAULT_CFG_LIST_PATH         "/opt/nvidia/rist/cfg/"
 
 /******************************************************************************
  * COMMON TO ALL PLUGINS

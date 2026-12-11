@@ -310,11 +310,11 @@ The host engine owns shared inventory, telemetry watches, cached
 samples, module state, and workload statistics.")
 
 set(PYTHON3-DCGM_SUMMARY
-    "Python 3 bindings and monitoring integrations for DCGM")
+    "Python 3.6+ bindings and monitoring integrations for DCGM")
 
 set(PYTHON3-DCGM_DESCRIPTION
 "Provides:
-    - Python 3 bindings for DCGM
+    - Python 3.6+ bindings for DCGM
     - reader and helper modules
     - usage examples
     - support for collectd and other monitoring agents")
@@ -566,7 +566,7 @@ if (CPACK_GENERATOR MATCHES "DEB")
 
     set(CPACK_DEBIAN_PYTHON3-DCGM_DEBUGINFO_PACKAGE FALSE)
     set(CPACK_DEBIAN_PYTHON3-DCGM_PACKAGE_DEPENDS
-        "${CPACK_DEBIAN_LIBDCGM_PACKAGE_NAME} (= ${CPACK_DEBIAN_PACKAGE_EPOCH}:${CPACK_DEBIAN_PACKAGE_VERSION}-${CPACK_DEBIAN_PACKAGE_RELEASE})")
+        "${CPACK_DEBIAN_LIBDCGM_PACKAGE_NAME} (= ${CPACK_DEBIAN_PACKAGE_EPOCH}:${CPACK_DEBIAN_PACKAGE_VERSION}-${CPACK_DEBIAN_PACKAGE_RELEASE}), python3 (>= 3.6)")
 
     set(SUFFIX
         "_${CPACK_DEBIAN_PACKAGE_VERSION}-${CPACK_DEBIAN_PACKAGE_RELEASE}_${CPACK_DEBIAN_PACKAGE_ARCHITECTURE}.deb")
@@ -668,6 +668,7 @@ elseif(CPACK_GENERATOR MATCHES "RPM")
     set(CPACK_RPM_PACKAGE_LICENSE "NVIDIA Proprietary")
     set(CPACK_RPM_PACKAGE_RELEASE 1) # this is the package spec version, not the software version
     set(CPACK_RPM_SPEC_MORE_DEFINE "
+%define _rpmformat 4
 %define __strip ${CPACK_STRIP}
 %define __objdump ${CPACK_OBJDUMP}
 %define __brp_elfperms /bin/true")
@@ -892,7 +893,7 @@ elseif(CPACK_GENERATOR MATCHES "RPM")
         "${CPACK_RPM_LIBDCGM_PACKAGE_NAME} = ${CPACK_RPM_PACKAGE_EPOCH}:${CPACK_RPM_PACKAGE_VERSION}-${CPACK_RPM_PACKAGE_RELEASE}")
     set(CPACK_RPM_PYTHON3-DCGM_DEBUGINFO_PACKAGE FALSE)
     set(CPACK_RPM_PYTHON3-DCGM_PACKAGE_REQUIRES
-        "${CPACK_RPM_LIBDCGM_PACKAGE_NAME} = ${CPACK_RPM_PACKAGE_EPOCH}:${CPACK_RPM_PACKAGE_VERSION}-${CPACK_RPM_PACKAGE_RELEASE}")
+        "${CPACK_RPM_LIBDCGM_PACKAGE_NAME} = ${CPACK_RPM_PACKAGE_EPOCH}:${CPACK_RPM_PACKAGE_VERSION}-${CPACK_RPM_PACKAGE_RELEASE}, python3 >= 3.6")
 
     foreach(component IN LISTS CPACK_COMPONENTS_ALL)
         string(TOUPPER "${component}" component)

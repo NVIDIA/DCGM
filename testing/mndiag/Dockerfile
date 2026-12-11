@@ -30,6 +30,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         python3-distro \
         python3-pip \
         python3-setuptools \
+        python3-yaml \
         file \
         procps \
         iproute2

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -47,6 +47,7 @@
 #define NVVS_ENTITY_GRP       "entity_group"
 #define NVVS_ENTITY_GRP_ID    "entity_group_id"
 #define NVVS_ENTITY_ID        "entity_id"
+#define NVVS_PCI_BUS_IDS      "pci_bus_ids"
 #define NVVS_ENTITY_SERIAL    "serial_num"
 #define NVVS_ENTITY_DEVICE_ID "device_id"
 #define NVVS_TEST_SUMMARY     "test_summary"

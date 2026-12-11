@@ -1,0 +1,8 @@
+spec: dcgm-error-thresholds-v1
+version: "1.0"
+common_thresholds:
+  volatile_dbe:
+    GT: 0
+    metadata:
+      system: memory
+      severity: isolate

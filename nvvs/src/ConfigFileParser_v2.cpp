@@ -15,14 +15,17 @@
  */
 #include "ConfigFileParser_v2.h"
 
+#include "ConnectXSet.h"
 #include "CpuSet.h"
 #include "FallbackDiagConfig.h"
 #include "NvvsCommon.h"
 #include "ParsingUtility.h"
+#include "PluginStrings.h"
 
-#include <CpuHelpers.h>
 #include <DcgmOps.h>
+#include <DcgmStringHelpers.h>
 #include <EntityListHelpers.h>
+#include <dcgm_agent.h>
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
 
@@ -198,7 +201,7 @@ bool FrameworkConfig::SetFrameworkConfigValue(nvvs_fwcfg_enum field, const std::
 /* ctor saves off the input parameters to local copies/references and opens
  * the config file
  */
-ConfigFileParser_v2::ConfigFileParser_v2(NvvsCommon *nvvsCommon,
+ConfigFileParser_v2::ConfigFileParser_v2(NvvsCommon &nvvsCommon,
                                          const std::string &configFile,
                                          const FrameworkConfig &fwcfg)
     : m_nvvsCommon(nvvsCommon)
@@ -272,18 +275,56 @@ bool ConfigFileParser_v2::Init()
 }
 
 /*****************************************************************************/
-static void parseSubTests(YAML::Node &dstTest, const YAML::Node srcTest)
+static std::string_view nodeTypeName(YAML::Node const &node)
+{
+    switch (node.Type())
+    {
+        case YAML::NodeType::Undefined:
+            return "undefined";
+        case YAML::NodeType::Null:
+            return "null";
+        case YAML::NodeType::Scalar:
+            return "scalar";
+        case YAML::NodeType::Sequence:
+            return "sequence";
+        case YAML::NodeType::Map:
+            return "map";
+    }
+
+    return "unknown";
+}
+
+/*****************************************************************************/
+static std::string scalarKey(YAML::Node const &key, std::string_view context)
+{
+    if (!key.IsScalar())
+    {
+        throw CFPv2Exception(key.Mark(), fmt::format("{} key must be a scalar; found {}", context, nodeTypeName(key)));
+    }
+
+    return key.Scalar();
+}
+
+/*****************************************************************************/
+static void parseSubTests(YAML::Node &dstTest,
+                          YAML::Node const &srcTest,
+                          std::string_view testKey,
+                          std::string_view subtestKey)
 {
     for (auto srcIt = srcTest.begin(); srcIt != srcTest.end(); ++srcIt)
     {
         auto const kv       = *srcIt;
-        std::string key     = kv.first.Scalar();
+        std::string key     = scalarKey(kv.first, "Subtest child");
         YAML::Node srcChild = kv.second;
         auto dstChild       = dstTest[key];
-        // TODO Check we have a valid key and valid value type
         if (!srcChild.IsScalar())
         {
-            throw std::runtime_error("Subtest child must be a scalar. Key: " + key);
+            throw CFPv2Exception(srcChild.Mark(),
+                                 fmt::format("Test '{}' subtest '{}' child '{}' must be a scalar; found {}",
+                                             testKey,
+                                             subtestKey,
+                                             key,
+                                             nodeTypeName(srcChild)));
         }
         dstChild = srcChild;
     }
@@ -295,7 +336,7 @@ static void parseTests(YAML::Node &dstSku, const YAML::Node srcSku)
     for (auto srcTestIt = srcSku.begin(); srcTestIt != srcSku.end(); ++srcTestIt)
     {
         auto const testKv   = *srcTestIt;
-        std::string testKey = testKv.first.Scalar();
+        std::string testKey = scalarKey(testKv.first, "SKU child");
         YAML::Node srcTest  = testKv.second;
         auto dstTest        = dstSku[testKey];
 
@@ -305,24 +346,26 @@ static void parseTests(YAML::Node &dstSku, const YAML::Node srcSku)
         {
             if (!srcTest.IsScalar())
             {
-                throw std::runtime_error("Key must be scalar: " + testKey);
+                throw CFPv2Exception(
+                    srcTest.Mark(), fmt::format("SKU '{}' must be a scalar; found {}", testKey, nodeTypeName(srcTest)));
             }
         }
         // TODO Check that we have a valid test name here
         else if (!srcTest.IsMap())
         {
-            throw std::runtime_error("A SKU's child that is not in {name, id} must be a map. Key: " + testKey);
+            throw CFPv2Exception(srcTest.Mark(),
+                                 fmt::format("SKU child '{}' must be a map; found {}", testKey, nodeTypeName(srcTest)));
         }
 
         // Valid types. Descend into level 2 and start copying to dst
         for (auto const &kv : srcTest)
         {
-            std::string const &paramKey   = kv.first.Scalar();
+            std::string const paramKey    = scalarKey(kv.first, fmt::format("Test '{}' child", testKey));
             auto const &srcSubtestOrParam = kv.second;
             auto dstSubtestOrParam        = dstTest[paramKey];
             if (srcSubtestOrParam.IsMap())
             {
-                parseSubTests(dstSubtestOrParam, srcSubtestOrParam);
+                parseSubTests(dstSubtestOrParam, srcSubtestOrParam, testKey, paramKey);
             }
             else if (srcSubtestOrParam.IsScalar())
             {
@@ -331,8 +374,12 @@ static void parseTests(YAML::Node &dstSku, const YAML::Node srcSku)
             }
             else
             {
-                throw std::runtime_error("A test's child node must be a param (scalar) or a subtest(map). Key"
-                                         + paramKey);
+                throw CFPv2Exception(
+                    srcSubtestOrParam.Mark(),
+                    fmt::format("Test '{}' child '{}' must be a scalar parameter or map subtest; found {}",
+                                testKey,
+                                paramKey,
+                                nodeTypeName(srcSubtestOrParam)));
             }
         }
     }
@@ -439,11 +486,11 @@ std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareGpuSet(std::vector<dcgmGr
     gpuSet->GetProperties().name  = fwcfg.name;
     gpuSet->GetProperties().busid = fwcfg.busid;
     gpuSet->GetProperties().uuid  = fwcfg.uuid;
-    if (!m_nvvsCommon->fakegpusString.empty())
+    if (!m_nvvsCommon.fakegpusString.empty())
     {
         std::vector<unsigned int> indexVector;
         // potentially a csv
-        std::stringstream ss(m_nvvsCommon->fakegpusString);
+        std::stringstream ss(m_nvvsCommon.fakegpusString);
         int i;
 
         while (ss >> i)
@@ -457,11 +504,11 @@ std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareGpuSet(std::vector<dcgmGr
         gpuSet->GetProperties().index   = std::move(indexVector);
         gpuSet->GetProperties().present = true; // so that things are parsed further down
     }
-    else if (!m_nvvsCommon->indexString.empty())
+    else if (!m_nvvsCommon.indexString.empty())
     {
         std::vector<unsigned int> indexVector;
         // potentially a csv
-        std::stringstream ss(m_nvvsCommon->indexString);
+        std::stringstream ss(m_nvvsCommon.indexString);
         int i;
 
         while (ss >> i)
@@ -496,9 +543,9 @@ std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareGpuSet(std::vector<dcgmGr
         return nullptr;
     }
 
-    if (m_nvvsCommon->desiredTest.empty())
+    if (m_nvvsCommon.desiredTest.empty())
     {
-        m_nvvsCommon->desiredTest.insert(fwcfg.testname);
+        m_nvvsCommon.desiredTest.insert(fwcfg.testname);
     }
 
     for (auto const &idx : gpuSet->GetProperties().index)
@@ -509,7 +556,9 @@ std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareGpuSet(std::vector<dcgmGr
     return gpuSet;
 }
 
-std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareCpuSet(std::vector<dcgmGroupEntityPair_t> const &entityGroups)
+std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareCpuSet(std::vector<dcgmGroupEntityPair_t> const &entityGroups,
+                                                              dcgmHandle_t dcgmHandle,
+                                                              DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     std::vector<dcgm_field_eid_t> cpuEntityIds;
 
@@ -534,13 +583,19 @@ std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareCpuSet(std::vector<dcgmGr
                                  "Please remove duplicate entries and verify that the list is correct.");
     }
 
-    CpuHelpers cpuHelpers;
-
-    if (cpuHelpers.GetVendor() != CpuHelpers::GetNvidiaVendorName() && !CpuHelpers::SupportNonNvidiaCpu())
+    auto systemCpuIdsResult = DcgmNs::GetCpuEntityIds(dcgmHandle, dcgmOps);
+    if (!systemCpuIdsResult.has_value())
     {
+        log_error("Unable to get CPU entities from the hostengine: {}", errorString(systemCpuIdsResult.error()));
         throw std::runtime_error("Error: Only support Nvidia CPUs.");
     }
-    auto systemCpuIds = cpuHelpers.GetCpuIds();
+    if (systemCpuIdsResult->empty())
+    {
+        log_error("The hostengine reports no supported CPUs, requested CPU IDs [{}].",
+                  fmt::to_string(fmt::join(cpuEntityIds, ",")));
+        throw std::runtime_error("Error: Only support Nvidia CPUs.");
+    }
+    auto systemCpuIds = std::move(*systemCpuIdsResult);
 
     sort(systemCpuIds.begin(), systemCpuIds.end());
     sort(cpuEntityIds.begin(), cpuEntityIds.end());
@@ -562,22 +617,58 @@ std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareCpuSet(std::vector<dcgmGr
     return cpuSet;
 }
 
+std::unique_ptr<EntitySet> ConfigFileParser_v2::PrepareConnectXSet(
+    std::vector<dcgmGroupEntityPair_t> const &entityGroups)
+{
+    return MakeConnectXSet(entityGroups);
+}
+
 void ConfigFileParser_v2::PrepareEntitySets(dcgmHandle_t dcgmHandle)
 {
-    std::vector<dcgmGroupEntityPair_t> entityGroups;
     DcgmNs::DcgmOps dcgmOps;
-    auto err = DcgmNs::EntityListWithMigAndUuidParser(dcgmHandle, m_nvvsCommon->entityIds, entityGroups, &dcgmOps);
+    PrepareEntitySets(dcgmHandle, dcgmOps);
+}
+
+void ConfigFileParser_v2::PrepareEntitySets(dcgmHandle_t dcgmHandle, DcgmNs::DcgmOpsAnyRef dcgmOps)
+{
+    std::vector<dcgmGroupEntityPair_t> entityGroups;
+    auto err = DcgmNs::EntityListWithMigAndUuidParser(dcgmHandle, m_nvvsCommon.entityIds, entityGroups, dcgmOps);
     if (!err.empty())
     {
-        std::string errMsg = fmt::format("failed to parse entity ids: {} with err: {}", m_nvvsCommon->entityIds, err);
+        std::string errMsg = fmt::format("failed to parse entity ids: {} with err: {}", m_nvvsCommon.entityIds, err);
         log_error(errMsg);
         throw std::runtime_error(errMsg);
     }
 
-    for (auto const &creator : { &ConfigFileParser_v2::PrepareGpuSet, &ConfigFileParser_v2::PrepareCpuSet })
+    // ConnectX tests run on all devices unless the user explicitly narrowed -i/-g.
+    // dcgmi always copies the default `*,cpu:*` into entityIds even when -i was not passed.
+    std::vector<dcgmGroupEntityPair_t> connectXEntityGroups;
+    if (!DcgmNs::IsDefaultDiagEntitySelection(m_nvvsCommon.entityIds))
     {
-        auto set = std::invoke(creator, this, entityGroups);
-        if (set)
+        connectXEntityGroups = entityGroups;
+    }
+
+    // The dispatch loop in NvidiaValidationSuite::FillTestVectors filters
+    // tests by `GetTargetEntityGroup() == set->GetEntityGroup()`. Every entity
+    // group with a plugin advertising it must therefore have a corresponding
+    // creator here, otherwise those tests are silently dropped.
+    if (auto set = PrepareGpuSet(entityGroups))
+    {
+        m_entitySets.emplace_back(std::move(set));
+    }
+    if (auto set = PrepareCpuSet(entityGroups, dcgmHandle, dcgmOps))
+    {
+        m_entitySets.emplace_back(std::move(set));
+    }
+
+    if (std::ranges::any_of(m_nvvsCommon.desiredTest, [](std::string const &desiredTest) {
+            return DcgmNs::EqualsAsciiCaseInsensitive(desiredTest, NIC_EUD_PLUGIN_NAME)
+                   || DcgmNs::EqualsAsciiCaseInsensitive(desiredTest, "long")
+                   || DcgmNs::EqualsAsciiCaseInsensitive(desiredTest, "production_testing")
+                   || DcgmNs::EqualsAsciiCaseInsensitive(desiredTest, "xlong");
+        }))
+    {
+        if (auto set = PrepareConnectXSet(connectXEntityGroups))
         {
             m_entitySets.emplace_back(std::move(set));
         }
@@ -590,14 +681,14 @@ void ConfigFileParser_v2::PrepareEntitySets(dcgmHandle_t dcgmHandle)
 void ConfigFileParser_v2::legacyGlobalStructHelper()
 {
     NvvsFrameworkConfig fwcfg = m_fwcfg.GetFWCFG();
-    m_nvvsCommon->logFile     = fwcfg.dataFile;
-    m_nvvsCommon->logFileType = fwcfg.dataFileType;
-    m_nvvsCommon->serialize   = fwcfg.overrideSerial;
-    if (m_nvvsCommon->parse == false) // if it was turned on in the command line, don't overwrite it
+    m_nvvsCommon.logFile      = m_nvvsCommon.statsPrefix.value_or(fwcfg.dataFile);
+    m_nvvsCommon.logFileType  = fwcfg.dataFileType;
+    m_nvvsCommon.serialize    = fwcfg.overrideSerial;
+    if (m_nvvsCommon.parse == false) // if it was turned on in the command line, don't overwrite it
     {
-        m_nvvsCommon->parse = fwcfg.scriptable;
+        m_nvvsCommon.parse = fwcfg.scriptable;
     }
-    m_nvvsCommon->requirePersistenceMode = fwcfg.requirePersistence;
+    m_nvvsCommon.requirePersistenceMode = fwcfg.requirePersistence;
 }
 
 /*****************************************************************************/

@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
-#include <catch2/catch_all.hpp>
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <DcgmDiagRuntimeInfo.hpp>
 #include <DcgmStringHelpers.h>
@@ -24,6 +26,15 @@
 #include <dcgm_errors.h>
 
 #include <DcgmDiagResponseWrapper.h>
+
+#include <cstring>
+#include <iterator>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
 
 namespace
 {
@@ -1098,6 +1109,181 @@ TEST_CASE("DcgmDiagResponseWrapper::GetSystemErr")
     }
 }
 
+TEMPLATE_TEST_CASE("DcgmDiagResponseWrapper: selects only system errors produced through this wrapper",
+                   "",
+                   dcgmDiagResponse_v12,
+                   dcgmDiagResponse_v11,
+                   dcgmDiagResponse_v10,
+                   dcgmDiagResponse_v9,
+                   dcgmDiagResponse_v8,
+                   dcgmDiagResponse_v7)
+{
+    auto response = MakeUniqueZero<TestType>();
+    DcgmDiagResponseWrapper previous;
+    REQUIRE(previous.SetVersion(response.get()) == DCGM_ST_OK);
+    previous.RecordSystemError("seeded error");
+
+    TestDcgmDiagResponseWrapper current;
+    REQUIRE(current.SetVersion(response.get()) == DCGM_ST_OK);
+    CHECK(current.GetSystemErrors().empty());
+    CHECK_FALSE(current.ReplaceSystemError("seeded error", "changed error"));
+
+    SECTION("a new error is recorded without replacing the full response")
+    {
+        current.RecordSystemError("current error");
+        CHECK(current.GetSystemErrors() == std::vector<std::string> { "current error" });
+        if constexpr (std::is_same_v<TestType, dcgmDiagResponse_v12> || std::is_same_v<TestType, dcgmDiagResponse_v11>)
+        {
+            CHECK_FALSE(current.ReplaceSystemError("seeded error", "changed error"));
+            CHECK(current.GetSystemErr() == "seeded error\ncurrent error");
+        }
+    }
+    SECTION("a duplicate seeded error does not prevent replacing the current error")
+    {
+        current.RecordSystemError("seeded error");
+        REQUIRE(current.ReplaceSystemError("seeded error", "current error"));
+        CHECK(current.GetSystemErrors() == std::vector<std::string> { "current error" });
+        if constexpr (std::is_same_v<TestType, dcgmDiagResponse_v12> || std::is_same_v<TestType, dcgmDiagResponse_v11>)
+        {
+            CHECK(current.GetSystemErr() == "seeded error\ncurrent error");
+        }
+    }
+    SECTION("a full response is received")
+    {
+        auto incoming = MakeUniqueZero<TestType>();
+        DcgmDiagResponseWrapper producer;
+        REQUIRE(producer.SetVersion(incoming.get()) == DCGM_ST_OK);
+        producer.RecordSystemError("current error");
+        auto bytes = std::as_writable_bytes(std::span(incoming.get(), 1));
+        REQUIRE(current.SetResult(bytes) == DCGM_ST_OK);
+        CHECK(current.GetSystemErrors() == std::vector<std::string> { "current error" });
+    }
+    if constexpr (!std::is_same_v<TestType, dcgmDiagResponse_v7>)
+    {
+        SECTION("an EUD response is adopted")
+        {
+            auto incoming = MakeUniqueZero<TestType>();
+            DcgmDiagResponseWrapper producer;
+            REQUIRE(producer.SetVersion(incoming.get()) == DCGM_ST_OK);
+            producer.RecordSystemError("current error");
+            REQUIRE(current.AdoptEudResponse(producer) == DCGM_ST_OK);
+            CHECK(current.GetSystemErrors() == std::vector<std::string> { "current error" });
+        }
+    }
+    if constexpr (std::is_same_v<TestType, dcgmDiagResponse_v12> || std::is_same_v<TestType, dcgmDiagResponse_v11>)
+    {
+        SECTION("an EUD system error is merged")
+        {
+            auto incoming = MakeUniqueZero<TestType>();
+            DcgmDiagResponseWrapper producer;
+            REQUIRE(producer.SetVersion(incoming.get()) == DCGM_ST_OK);
+            producer.RecordSystemError("current error");
+            REQUIRE(current.MergeEudResponse(producer) == DCGM_ST_OK);
+            CHECK(current.GetSystemErrors() == std::vector<std::string> { "current error" });
+            CHECK(current.GetSystemErr() == "seeded error\ncurrent error");
+        }
+    }
+    if constexpr (std::is_same_v<TestType, dcgmDiagResponse_v12> || std::is_same_v<TestType, dcgmDiagResponse_v11>
+                  || std::is_same_v<TestType, dcgmDiagResponse_v10>)
+    {
+        SECTION("deprecated version binding starts another response")
+        {
+            current.RecordSystemError("current error");
+            if constexpr (std::is_same_v<TestType, dcgmDiagResponse_v12>)
+            {
+                REQUIRE(current.SetVersion12(response.get()) == DCGM_ST_OK);
+            }
+            else if constexpr (std::is_same_v<TestType, dcgmDiagResponse_v11>)
+            {
+                REQUIRE(current.SetVersion11(response.get()) == DCGM_ST_OK);
+            }
+            else
+            {
+                REQUIRE(current.SetVersion10(response.get()) == DCGM_ST_OK);
+            }
+            CHECK(current.GetSystemErrors().empty());
+            CHECK_FALSE(current.ReplaceSystemError("current error", "changed error"));
+        }
+    }
+    SECTION("a truncated response is rejected")
+    {
+        auto bytes = std::as_writable_bytes(std::span(response.get(), 1));
+        REQUIRE(current.SetResult(bytes.first(bytes.size() - 1)) == DCGM_ST_GENERIC_ERROR);
+        CHECK(current.GetSystemErrors().empty());
+    }
+}
+
+TEMPLATE_TEST_CASE("DcgmDiagResponseWrapper replaces only the matching system error",
+                   "",
+                   dcgmDiagResponse_v12,
+                   dcgmDiagResponse_v11,
+                   dcgmDiagResponse_v10,
+                   dcgmDiagResponse_v9,
+                   dcgmDiagResponse_v8,
+                   dcgmDiagResponse_v7)
+{
+    using ResponseType = TestType;
+    auto response      = MakeUniqueZero<ResponseType>();
+    DcgmDiagResponseWrapper wrapper;
+    REQUIRE(wrapper.SetVersion(response.get()) == DCGM_ST_OK);
+
+    std::string const original = "GPU 0's MIG configuration is incompatible with the diagnostic because it prevents "
+                                 "access to the entire GPU.";
+    std::string const updated  = original + " Available GPU instance profiles: MIG 7g.80gb.";
+    wrapper.RecordSystemError(original);
+
+    if constexpr (std::is_same_v<ResponseType, dcgmDiagResponse_v12>
+                  || std::is_same_v<ResponseType, dcgmDiagResponse_v11>)
+    {
+        wrapper.RecordSystemError("another error");
+        CHECK(response->numErrors == 2);
+    }
+
+    CHECK_FALSE(wrapper.ReplaceSystemError("a different error", updated));
+    CHECK_FALSE(wrapper.ReplaceSystemError(original, std::string(DCGM_ERR_MSG_LENGTH, 'x')));
+    CHECK(wrapper.ReplaceSystemError(original, updated));
+
+    if constexpr (std::is_same_v<ResponseType, dcgmDiagResponse_v12>
+                  || std::is_same_v<ResponseType, dcgmDiagResponse_v11>)
+    {
+        CHECK(wrapper.GetSystemErr() == updated + "\nanother error");
+        CHECK(response->numErrors == 2);
+        CHECK(response->errors[0].code == DCGM_FR_INTERNAL);
+        CHECK(std::string_view(response->errors[1].msg) == "another error");
+        response->numErrors = std::size(response->errors) + 1;
+        CHECK_FALSE(wrapper.ReplaceSystemError(updated, original));
+    }
+    else
+    {
+        CHECK(wrapper.GetSystemErr() == updated);
+        CHECK(response->systemError.code == DCGM_FR_INTERNAL);
+    }
+}
+
+TEMPLATE_TEST_CASE("DcgmDiagResponseWrapper ignores unterminated system errors",
+                   "",
+                   dcgmDiagResponse_v12,
+                   dcgmDiagResponse_v11,
+                   dcgmDiagResponse_v10,
+                   dcgmDiagResponse_v9,
+                   dcgmDiagResponse_v8,
+                   dcgmDiagResponse_v7)
+{
+    auto response = MakeUniqueZero<TestType>();
+    DcgmDiagResponseWrapper wrapper;
+    REQUIRE(wrapper.SetVersion(response.get()) == DCGM_ST_OK);
+    wrapper.RecordSystemError("original");
+    if constexpr (std::is_same_v<TestType, dcgmDiagResponse_v12> || std::is_same_v<TestType, dcgmDiagResponse_v11>)
+    {
+        std::memset(response->errors[0].msg, 'x', sizeof(response->errors[0].msg));
+    }
+    else
+    {
+        std::memset(response->systemError.msg, 'x', sizeof(response->systemError.msg));
+    }
+    CHECK(wrapper.GetSystemErrors().empty());
+}
+
 TEMPLATE_TEST_CASE("DcgmDiagResponseWrapper::SetResult",
                    "",
                    dcgmDiagResponse_v12,
@@ -1467,4 +1653,151 @@ TEST_CASE("DcgmDiagResponseWrapper::AddGpuStatusToAllTests")
         REQUIRE(response->numErrors == 0);
         REQUIRE(response->tests[0].numErrors == DCGM_DIAG_TEST_RUN_ERROR_INDICES_MAX);
     }
+}
+
+class DcgmDiagResponseWrapperTestFixture
+{
+protected:
+    DcgmDiagResponseWrapper wrapper;
+};
+
+SCENARIO_METHOD(DcgmDiagResponseWrapperTestFixture,
+                "DcgmDiagResponseWrapper: public state and message capacity paths are explicit",
+                "[diag]")
+{
+    GIVEN("a freshly constructed wrapper")
+    {
+        WHEN("its public state is queried")
+        {
+            auto const version       = wrapper.GetVersion();
+            auto const containsTests = wrapper.HasTest("memory");
+
+            THEN("the wrapper reports its documented empty state")
+            {
+                CHECK(version == 0);
+                CHECK_FALSE(containsTests);
+            }
+        }
+    }
+
+    GIVEN("a wrapper initialized with a v12 response")
+    {
+        auto response      = MakeUniqueZero<dcgmDiagResponse_v12>();
+        response->numTests = 1;
+        SafeCopyTo(response->tests[0].name, "memory");
+        REQUIRE(wrapper.SetVersion(response.get()) == DCGM_ST_OK);
+
+        WHEN("a second public SetVersion request is made")
+        {
+            auto other     = MakeUniqueZero<dcgmDiagResponse_v12>();
+            auto const ret = wrapper.SetVersion(other.get());
+
+            THEN("the original response remains the active response")
+            {
+                CHECK(ret == DCGM_ST_NOT_SUPPORTED);
+                CHECK(wrapper.GetVersion() == dcgmDiagResponse_version12);
+                CHECK(wrapper.HasTest("memory"));
+                CHECK_FALSE(wrapper.HasTest("pcie"));
+            }
+        }
+    }
+
+    GIVEN("a v12 response whose system-error storage is full")
+    {
+        auto response       = MakeUniqueZero<dcgmDiagResponse_v12>();
+        response->numErrors = DCGM_DIAG_RESPONSE_ERRORS_MAX;
+        SafeCopyTo(response->errors[0].msg, "first error is preserved");
+        response->errors[0].testId = DCGM_DIAG_RESPONSE_SYSTEM_ERROR;
+        REQUIRE(wrapper.SetVersion(response.get()) == DCGM_ST_OK);
+
+        WHEN("another system error is recorded")
+        {
+            wrapper.RecordSystemError("overflow error is skipped");
+
+            THEN("the response does not write past capacity or change the existing error")
+            {
+                CHECK(response->numErrors == DCGM_DIAG_RESPONSE_ERRORS_MAX);
+                CHECK(std::string_view(response->errors[0].msg) == "first error is preserved");
+                CHECK_FALSE(wrapper.GetSystemErr().contains("overflow error is skipped"));
+            }
+        }
+    }
+
+    GIVEN("a v11 response with named tests")
+    {
+        auto response      = MakeUniqueZero<dcgmDiagResponse_v11>();
+        response->numTests = 2;
+        SafeCopyTo(response->tests[0].name, "diagnostic");
+        SafeCopyTo(response->tests[1].name, "eud");
+        REQUIRE(wrapper.SetVersion(response.get()) == DCGM_ST_OK);
+
+        WHEN("the response version and named tests are queried")
+        {
+            auto const version       = wrapper.GetVersion();
+            auto const hasDiagnostic = wrapper.HasTest("diagnostic");
+            auto const hasEud        = wrapper.HasTest("eud");
+            auto const hasMemory     = wrapper.HasTest("memory");
+
+            THEN("HasTest uses the v11 test layout")
+            {
+                CHECK(version == dcgmDiagResponse_version11);
+                CHECK(hasDiagnostic);
+                CHECK(hasEud);
+                CHECK_FALSE(hasMemory);
+            }
+        }
+    }
+}
+
+TEMPLATE_TEST_CASE("DcgmDiagResponseWrapper: CPU and NIC EUD reruns preserve the thermal failure and GPU EUD skip",
+                   "[diag]",
+                   dcgmDiagResponse_v12,
+                   dcgmDiagResponse_v11)
+{
+    auto const eudTest     = GENERATE(CPU_EUD_TEST_NAME, NIC_EUD_PLUGIN_NAME);
+    auto const entityGroup = std::string_view(eudTest) == CPU_EUD_TEST_NAME ? DCGM_FE_CPU : DCGM_FE_CONNECTX;
+    auto dest              = MakeUniqueZero<TestType>();
+    dest->numTests         = 3;
+    SafeCopyTo(dest->tests[0].name, "diagnostic");
+    dest->tests[0].result          = DCGM_DIAG_RESULT_FAIL;
+    dest->tests[0].numErrors       = 1;
+    dest->tests[0].errorIndices[0] = 0;
+    dest->errors[0].code           = DCGM_FR_TEMP_VIOLATION;
+    dest->errors[0].testId         = 0;
+    dest->errors[0].entity         = { DCGM_FE_GPU, 7 };
+    SafeCopyTo(dest->tests[1].name, EUD_PLUGIN_NAME);
+    dest->tests[1].result = DCGM_DIAG_RESULT_SKIP;
+    SafeCopyTo(dest->tests[2].name, eudTest);
+    dest->tests[2].result          = DCGM_DIAG_RESULT_FAIL;
+    dest->tests[2].numErrors       = 1;
+    dest->tests[2].errorIndices[0] = 1;
+    dest->errors[1].code           = DCGM_FR_EUD_NON_ROOT_USER;
+    dest->errors[1].testId         = 2;
+    dest->numErrors                = 2;
+    auto source                    = MakeUniqueZero<TestType>();
+    source->numTests               = 1;
+    SafeCopyTo(source->tests[0].name, eudTest);
+    source->tests[0].result           = DCGM_DIAG_RESULT_PASS;
+    source->tests[0].numResults       = 1;
+    source->tests[0].resultIndices[0] = 0;
+    source->numResults                = 1;
+    source->results[0].entity         = { entityGroup, 4 };
+    source->results[0].result         = DCGM_DIAG_RESULT_PASS;
+    source->results[0].testId         = 0;
+    DcgmDiagResponseWrapper response;
+    DcgmDiagResponseWrapper eudResponse;
+    REQUIRE(response.SetVersion(dest.get()) == DCGM_ST_OK);
+    REQUIRE(eudResponse.SetVersion(source.get()) == DCGM_ST_OK);
+    REQUIRE(response.MergeEudResponse(eudResponse) == DCGM_ST_OK);
+    CHECK(dest->tests[0].result == DCGM_DIAG_RESULT_FAIL);
+    CHECK(dest->tests[1].result == DCGM_DIAG_RESULT_SKIP);
+    CHECK(dest->tests[2].result == DCGM_DIAG_RESULT_PASS);
+    CHECK(dest->numErrors == 1);
+    CHECK(dest->errors[0].code == DCGM_FR_TEMP_VIOLATION);
+    CHECK(dest->errors[0].entity.entityId == 7);
+    REQUIRE(dest->tests[2].numResults == 1);
+    auto const &eudResult = dest->results[dest->tests[2].resultIndices[0]];
+    CHECK(eudResult.entity.entityGroupId == entityGroup);
+    CHECK(eudResult.entity.entityId == 4);
+    CHECK(eudResult.result == DCGM_DIAG_RESULT_PASS);
 }

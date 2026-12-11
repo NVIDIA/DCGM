@@ -229,8 +229,19 @@ typedef struct dcgm_policy_msg_import_v1
 } dcgm_policy_msg_import_v1;
 
 #define dcgm_policy_msg_import_version1 MAKE_DCGM_VERSION(dcgm_policy_msg_import_v1, 1)
-#define dcgm_policy_msg_import_version  dcgm_policy_msg_import_version1
-typedef dcgm_policy_msg_import_v1 dcgm_policy_msg_import_t;
+
+typedef struct dcgm_policy_msg_import_v2
+{
+    dcgm_module_command_header_t header;
+    unsigned int pathLength;         //!< IN: Number of valid bytes in path, excluding any terminator.
+    char path[DCGM_POLICY_MAX_PATH]; //!< IN: Import path bytes; not required to be NUL-terminated.
+    unsigned int parsedCount;        //!< OUT: Valid policy entries parsed before load/import completed/failed.
+    unsigned int skippedCount;       //!< OUT: Invalid policy entries skipped during parse.
+} dcgm_policy_msg_import_v2;
+
+#define dcgm_policy_msg_import_version2 MAKE_DCGM_VERSION(dcgm_policy_msg_import_v2, 2)
+#define dcgm_policy_msg_import_version  dcgm_policy_msg_import_version2
+typedef dcgm_policy_msg_import_v2 dcgm_policy_msg_import_t;
 
 typedef struct dcgm_policy_msg_get_violations_v1
 {

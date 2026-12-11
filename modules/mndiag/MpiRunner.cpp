@@ -50,6 +50,17 @@ MpiRunner::~MpiRunner()
 
 dcgmReturn_t MpiRunner::LaunchMpiProcess()
 {
+    bool isCancellationRequestedBeforeLaunch = false;
+    {
+        std::lock_guard lock(m_processMutex);
+        isCancellationRequestedBeforeLaunch = m_stopRequested;
+    }
+    if (isCancellationRequestedBeforeLaunch)
+    {
+        log_info("Skipping MPI process launch because cancellation was requested");
+        return DCGM_ST_CHILD_SIGNAL_RECEIVED;
+    }
+
     if (m_lastCommand.empty())
     {
         log_error("Cannot launch MPI process: No command has been constructed");
@@ -91,23 +102,79 @@ dcgmReturn_t MpiRunner::LaunchMpiProcess()
         params.userName = m_userInfo->first.c_str();
     }
 
-    result = m_coreProxy.ChildProcessSpawn(params, m_childProcessHandle, m_pid);
+    ChildProcessHandle_t childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
+    int pid                                 = -1;
+    result                                  = m_coreProxy.ChildProcessSpawn(params, childProcessHandle, pid);
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to create MPI process instance");
         return result;
     }
 
-    log_debug("Successfully launched MPI process with PID: {}", m_pid);
+    bool isCancellationRequested = false;
+    {
+        std::lock_guard lock(m_processMutex);
+        // Publish the child handle under the same lock used by RequestStopMpiProcess().
+        // A racing request therefore either signals this handle or leaves the sticky
+        // stop flag for this thread to observe immediately after publication.
+        m_childProcessHandle    = childProcessHandle;
+        m_pid                   = pid;
+        isCancellationRequested = m_stopRequested;
+    }
+
+    dcgmReturn_t stopResult = DCGM_ST_OK;
+    if (isCancellationRequested)
+    {
+        stopResult = RequestStopMpiProcess();
+    }
+    if (stopResult != DCGM_ST_OK)
+    {
+        log_error("Failed to stop MPI process after concurrent cancellation: {}", errorString(stopResult));
+        return stopResult;
+    }
+
+    if (isCancellationRequested)
+    {
+        log_info("MPI process {} was launched while cancellation was pending; stop requested", pid);
+        return DCGM_ST_CHILD_SIGNAL_RECEIVED;
+    }
 
     result = RedirectMpiOutput();
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to redirect MPI output, stopping MPI process");
-        StopMpiProcess();
+        dcgmReturn_t const cleanupResult = StopMpiProcess();
+        if (cleanupResult != DCGM_ST_OK)
+        {
+            log_error("Failed to destroy MPI process after output redirection failure: {}", errorString(cleanupResult));
+            return cleanupResult;
+        }
         return result;
     }
 
+    bool isCancellationRequestedBeforeSuccessCommit = false;
+    {
+        std::unique_lock lock(m_processMutex);
+        isCancellationRequestedBeforeSuccessCommit = m_stopRequested;
+        if (isCancellationRequestedBeforeSuccessCommit)
+        {
+            m_processStopCv.wait(lock, [this] { return !m_stopRequestInFlight; });
+            stopResult = m_stopRequestResult;
+        }
+    }
+    if (isCancellationRequestedBeforeSuccessCommit)
+    {
+        if (stopResult != DCGM_ST_OK)
+        {
+            log_error("Failed to stop MPI process after concurrent cancellation: {}", errorString(stopResult));
+            return stopResult;
+        }
+
+        log_info("MPI process {} was cancelled during launch", pid);
+        return DCGM_ST_CHILD_SIGNAL_RECEIVED;
+    }
+
+    log_debug("Successfully launched MPI process with PID: {}", pid);
     return DCGM_ST_OK;
 }
 
@@ -147,15 +214,20 @@ dcgmReturn_t MpiRunner::DefaultOutputCallback(int fd, void * /* responseStruct *
  */
 [[nodiscard]] std::optional<int> MpiRunner::GetMpiProcessExitCode()
 {
-    if (m_childProcessHandle == INVALID_CHILD_PROCESS_HANDLE || m_pid == -1)
+    ChildProcessHandle_t childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
     {
-        // No process running
-        return std::nullopt;
+        std::lock_guard lock(m_processMutex);
+        if (m_childProcessHandle == INVALID_CHILD_PROCESS_HANDLE || m_pid == -1)
+        {
+            // No process running
+            return std::nullopt;
+        }
+        childProcessHandle = m_childProcessHandle;
     }
 
     dcgmChildProcessStatus_v1 status {};
     status.version      = dcgmChildProcessStatus_version1;
-    dcgmReturn_t result = m_coreProxy.ChildProcessGetStatus(m_childProcessHandle, status);
+    dcgmReturn_t result = m_coreProxy.ChildProcessGetStatus(childProcessHandle, status);
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to get MPI process status: {}", result);
@@ -178,6 +250,7 @@ dcgmReturn_t MpiRunner::DefaultOutputCallback(int fd, void * /* responseStruct *
  */
 [[nodiscard]] std::optional<pid_t> MpiRunner::GetMpiProcessPid() const
 {
+    std::lock_guard lock(m_processMutex);
     if (m_childProcessHandle == INVALID_CHILD_PROCESS_HANDLE || m_pid == -1)
     {
         // No process has been launched or the most recent process has already been cleaned up.
@@ -188,44 +261,96 @@ dcgmReturn_t MpiRunner::DefaultOutputCallback(int fd, void * /* responseStruct *
 
 dcgmReturn_t MpiRunner::StopMpiProcess()
 {
-    // If there's no process or it's not running, nothing to stop
-    if (m_childProcessHandle == INVALID_CHILD_PROCESS_HANDLE || m_pid == -1)
+    ChildProcessHandle_t childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
     {
-        // No process to stop
-        return DCGM_ST_OK;
+        std::unique_lock lock(m_processMutex);
+        m_processStopCv.wait(lock, [this] { return !m_stopRequestInFlight; });
+
+        // If there's no process or it's not running, nothing to stop
+        if (m_childProcessHandle == INVALID_CHILD_PROCESS_HANDLE || m_pid == -1)
+        {
+            // No process to stop
+            return DCGM_ST_OK;
+        }
+
+        childProcessHandle   = m_childProcessHandle;
+        m_pid                = -1;
+        m_childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
     }
 
-    // Try to stop the process gracefully first (force=false)
-    dcgmReturn_t result = m_coreProxy.ChildProcessDestroy(m_childProcessHandle);
+    dcgmReturn_t const result = m_coreProxy.ChildProcessDestroy(childProcessHandle);
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to stop MPI process: {}", result);
     }
+    return result;
+}
 
-    // Process was stopped, clean up our state, process handle is invalidated by destroy
-    m_pid                = -1;
-    m_childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
+dcgmReturn_t MpiRunner::RequestStopMpiProcess()
+{
+    ChildProcessHandle_t childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
+    {
+        std::unique_lock lock(m_processMutex);
+        m_stopRequested = true;
+        if (m_childProcessHandle == INVALID_CHILD_PROCESS_HANDLE || m_pid == -1)
+        {
+            return DCGM_ST_OK;
+        }
 
+        if (m_stopRequestInFlight)
+        {
+            m_processStopCv.wait(lock, [this] { return !m_stopRequestInFlight; });
+            return m_stopRequestResult;
+        }
+
+        childProcessHandle    = m_childProcessHandle;
+        m_stopRequestInFlight = true;
+        m_stopRequestResult   = DCGM_ST_OK;
+    }
+
+    dcgmReturn_t const result = m_coreProxy.ChildProcessStop(childProcessHandle, false);
+    {
+        std::lock_guard lock(m_processMutex);
+        m_stopRequestResult   = result;
+        m_stopRequestInFlight = false;
+    }
+    m_processStopCv.notify_all();
+
+    if (result != DCGM_ST_OK)
+    {
+        log_error("Failed to request MPI process stop: {}", errorString(result));
+    }
     return result;
 }
 
 dcgmReturn_t MpiRunner::Wait(int timeoutSec)
 {
-    // If there's no process nothing to wait for
-    if (m_childProcessHandle == INVALID_CHILD_PROCESS_HANDLE || m_pid == -1)
+    ChildProcessHandle_t childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
+    pid_t pid                               = -1;
+    bool hasProcess                         = false;
+    {
+        std::lock_guard lock(m_processMutex);
+        if (m_childProcessHandle != INVALID_CHILD_PROCESS_HANDLE && m_pid != -1)
+        {
+            childProcessHandle = m_childProcessHandle;
+            pid                = m_pid;
+            hasProcess         = true;
+        }
+    }
+    if (!hasProcess)
     {
         log_debug("No MPI process to wait for");
         return DCGM_ST_UNINITIALIZED;
     }
 
-    log_debug("Waiting for MPI process {} to complete (timeout: {}s)", m_pid, timeoutSec);
+    log_debug("Waiting for MPI process {} to complete (timeout: {}s)", pid, timeoutSec);
 
     // Call through to the core proxy
-    dcgmReturn_t result = m_coreProxy.ChildProcessWait(m_childProcessHandle, timeoutSec);
+    dcgmReturn_t result = m_coreProxy.ChildProcessWait(childProcessHandle, timeoutSec);
 
     if (result != DCGM_ST_OK)
     {
-        log_error("Error waiting for MPI process {}: {}", m_pid, errorString(result));
+        log_error("Error waiting for MPI process {}: {}", pid, errorString(result));
         return result;
     }
 
@@ -233,26 +358,26 @@ dcgmReturn_t MpiRunner::Wait(int timeoutSec)
     dcgmChildProcessStatus_v1 status = {};
     status.version                   = dcgmChildProcessStatus_version1;
 
-    result = m_coreProxy.ChildProcessGetStatus(m_childProcessHandle, status);
+    result = m_coreProxy.ChildProcessGetStatus(childProcessHandle, status);
     if (result != DCGM_ST_OK)
     {
-        log_error("Error getting status for MPI process {}: {}", m_pid, errorString(result));
+        log_error("Error getting status for MPI process {}: {}", pid, errorString(result));
         return result;
     }
 
     if (status.receivedSignal)
     {
-        log_warning("MPI process {} received signal {}", m_pid, status.receivedSignalNumber);
+        log_warning("MPI process {} received signal {}", pid, status.receivedSignalNumber);
         return DCGM_ST_CHILD_SIGNAL_RECEIVED;
     }
 
     if (status.running)
     {
-        log_warning("Timeout waiting for MPI process {} to complete after {}s", m_pid, timeoutSec);
+        log_warning("Timeout waiting for MPI process {} to complete after {}s", pid, timeoutSec);
         return DCGM_ST_CHILD_NOT_KILLED; // Process still running after timeout
     }
 
-    log_info("MPI process {} completed with exit code {}", m_pid, status.exitCode);
+    log_info("MPI process {} completed with exit code {}", pid, status.exitCode);
     return DCGM_ST_OK;
 }
 
@@ -265,15 +390,21 @@ dcgmReturn_t MpiRunner::SetMpiOutputPipeFd(bool isStderr)
     }
 
     log_debug("Getting file handle for {} stream", isStderr ? "stderr" : "stdout");
+    ChildProcessHandle_t childProcessHandle = INVALID_CHILD_PROCESS_HANDLE;
+    {
+        std::lock_guard lock(m_processMutex);
+        childProcessHandle = m_childProcessHandle;
+    }
+
     int fd = -1;
     dcgmReturn_t result { DCGM_ST_OK };
     if (isStderr)
     {
-        result = m_coreProxy.ChildProcessGetStdErrHandle(m_childProcessHandle, fd);
+        result = m_coreProxy.ChildProcessGetStdErrHandle(childProcessHandle, fd);
     }
     else
     {
-        result = m_coreProxy.ChildProcessGetStdOutHandle(m_childProcessHandle, fd);
+        result = m_coreProxy.ChildProcessGetStdOutHandle(childProcessHandle, fd);
     }
     if (result != DCGM_ST_OK || fd < 0)
     {

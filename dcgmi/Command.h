@@ -21,14 +21,14 @@
 #define COMMAND_H
 
 #include "dcgm_structs.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <string>
 
 class Command
 {
 public:
-    explicit Command(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Command(DcgmNs::DcgmOpsAnyRef dcgmOps);
 
     virtual ~Command();
 
@@ -59,7 +59,7 @@ protected:
 
     virtual dcgmReturn_t DoExecuteConnectionFailure(dcgmReturn_t connectionStatus);
 
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; /*!< DCGM API interface. */
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; /*!< DCGM API interface. */
     std::string m_hostName;
     dcgmHandle_t m_dcgmHandle {};
     unsigned int m_timeout {};

@@ -39,12 +39,13 @@ import json
 import tempfile
 import shutil
 import subprocess
+from unittest import mock
 
 from ctypes import *
 from apps.app_runner import AppRunner
 from apps.dcgmi_app import DcgmiApp
 from dcgm_field_injection_helpers import inject_value, inject_nvml_value
-from _test_helpers import skip_test_if_no_dcgm_nvml
+from _test_helpers import skip_test_if_no_dcgm_nvml, with_diag_log_hostengine_args
 import dcgm_field_injection_helpers
 
 # Most injection tests use memtest plugin, which also sleeps for 3 seconds
@@ -60,7 +61,7 @@ TEST_MEMORY = "memory"
 TEST_MEMTEST = "memtest"
 
 g_latestDiagResponseVer = dcgm_structs.dcgmDiagResponse_version12
-g_latestDiagRunVer = dcgm_structs.dcgmRunDiag_version10
+g_latestDiagRunVer = dcgm_structs.dcgmRunDiag_version12
 
 
 def diag_result_assert_fail(response, gpuIndex, testName, msg, errorCode):
@@ -105,6 +106,7 @@ def diag_result_assert_pass_v1(response, gpuIndex, testIndex, msg):
 
 # NO HARDWARE
 
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus(2)
 def test_helper_standalone_check_diag_empty_group(handle, gpuIds):
@@ -125,6 +127,9 @@ def test_helper_standalone_check_diag_empty_group(handle, gpuIds):
     assert response, "Should have received a response now that we have a non-empty group"
 
 
+# NO HARDWARE
+
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus(2)
 def test_helper_standalone_diag_rejects_oversized_entity_id_range(handle, gpuIds):
@@ -222,8 +227,6 @@ def diag_assert_error_not_found_v1(response, gpuId, testIndex, errorStr):
             errorStr) == -1, "Expected not to find '%s' as a warning, but found it: '%s'" % (errorStr, warningFound)
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus(2)
 def test_multiple_xid_errors(handle, gpuIds):
@@ -285,66 +288,338 @@ def helper_check_diag_high_temp_fail(handle, gpuIds):
 @test_utils.run_with_injection_nvml_using_specific_sku('A100x4-and-DGX.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_nvml_injected_gpus()
-def test_dcgm_run_diag_current_format_standalone(handle, gpuIds):
-    run_diag = dcgm_structs.c_dcgmRunDiag_v10()
-    run_diag.version = dcgm_structs.dcgmRunDiag_version10
-    run_diag.entityIds = str(gpuIds[0])
-    run_diag.groupId = dcgm_structs.DCGM_GROUP_NULL
-    run_diag.validate = 1
-    response = dcgm_structs.c_dcgmDiagResponse_v12()
-    response.version = dcgm_structs.dcgmDiagResponse_version12
+def test_dcgm_run_diag_backwards_compatibility_standalone(handle, gpuIds):
+    """
+    Verifies that the dcgmActionValidate_v2 API supports older versions of the dcgmRunDiag struct
+    by using the old structs to run a short validation test.
+    """
 
-    fn = dcgm_structs._dcgmGetFunctionPointer("dcgmActionValidate_v2")
-    ret = fn(handle, byref(run_diag), byref(response))
+    def localDcgmActionValidate_v2(dcgm_handle, runDiagInfo, response):
+        fn = dcgm_structs._dcgmGetFunctionPointer("dcgmActionValidate_v2")
+        ret = fn(dcgm_handle, byref(runDiagInfo), byref(response))
+        return ret
 
+    def _test_run_diag_v9_and_v10():
+        runDiagVersions = {
+            dcgm_structs.dcgmRunDiag_version9: dcgm_structs.c_dcgmRunDiag_v9(),
+            dcgm_structs.dcgmRunDiag_version10: dcgm_structs.c_dcgmRunDiag_v10(),
+        }
+        diagResponseVersions = {
+            dcgm_structs.dcgmRunDiag_version9: [
+                dcgm_structs.c_dcgmDiagResponse_v11(),
+                dcgm_structs.dcgmDiagResponse_version11],
+            dcgm_structs.dcgmRunDiag_version10: [
+                dcgm_structs.c_dcgmDiagResponse_v12(),
+                dcgm_structs.dcgmDiagResponse_version12],
+        }
+
+        for runDiagVer, runDiag in runDiagVersions.items():
+            drd = runDiag
+            drd.version = runDiagVer
+            drd.entityIds = str(gpuIds[0])
+            drd.groupId = dcgm_structs.DCGM_GROUP_NULL
+            drd.validate = 1
+            response, responseVer = diagResponseVersions[runDiagVer]
+            response.version = responseVer
+            response.numTests = 0
+            ret = localDcgmActionValidate_v2(handle, drd, response)
+            assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}] for RunDiag version {runDiagVer}"
+            assert response.version == responseVer, (
+                f"expected {responseVer:x} actual "
+                f"{response.version:x}")
+            assert response.numTests == 1, (
+                f"response.numTests: [{response.numTests}] for "
+                f"RunDiag version {runDiagVer}")
+            assert response.tests[0].name == "software", (
+                f"response.tests[0].name: [{response.tests[0].name}] "
+                f"for RunDiag version {runDiagVer}")
+            test = response.tests[0]
+            responseInfoCount = min(response.numInfo, len(response.info))
+            testInfo = [
+                response.info[infoIdx]
+                for infoIdx in test.infoIndices[:min(
+                    test.numInfo,
+                    len(test.infoIndices))]
+                if infoIdx < responseInfoCount]
+            runtimeInfo = [
+                info for info in testInfo
+                if re.fullmatch(r"Test runtime: \d+\.\d{3} seconds", info.msg)]
+            assert len(runtimeInfo) == 1, (
+                f"expected one runtime info for response version {responseVer:x}, "
+                f"found {[info.msg for info in testInfo]}")
+            assert runtimeInfo[0].testId == 0
+            assert runtimeInfo[0].entity.entityGroupId == dcgm_fields.DCGM_FE_NONE
+            assert runtimeInfo[0].entity.entityId == 0
+
+    # Test runDiag_v9 and runDiag_v10 (may be redundant with some tests below)
+    _test_run_diag_v9_and_v10()
+
+    # Test dcgmRunDiag_v8 with dcgmDiagResponse_v10
+    drd = dcgm_structs.c_dcgmRunDiag_v8()
+    drd.version = dcgm_structs.dcgmRunDiag_version8
+    drd.gpuList = str(gpuIds[0])
+    drd.validate = 1
+    response = dcgm_structs.c_dcgmDiagResponse_v10()
+    response.version = dcgm_structs.dcgmDiagResponse_version10
+    response.levelOneTestCount = 0
+    ret = localDcgmActionValidate_v2(handle, drd, response)
     assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}]"
-    assert response.version == dcgm_structs.dcgmDiagResponse_version12
-    assert response.numTests == 1, f"response.numTests: [{response.numTests}]"
-    assert response.tests[0].name == "software", (
-        f"response.tests[0].name: [{response.tests[0].name}]")
-    test = response.tests[0]
-    responseInfoCount = min(response.numInfo, len(response.info))
-    testInfo = [
-        response.info[infoIdx]
-        for infoIdx in test.infoIndices[:min(
-            test.numInfo,
-            len(test.infoIndices))]
-        if infoIdx < responseInfoCount]
-    runtimeInfo = [
-        info for info in testInfo
-        if re.fullmatch(r"Test runtime: \d+\.\d{3} seconds", info.msg)]
-    assert len(runtimeInfo) == 1, (
-        f"expected one runtime info for response version {response.version:x}, "
-        f"found {[info.msg for info in testInfo]}")
-    assert runtimeInfo[0].testId == 0
-    assert runtimeInfo[0].entity.entityGroupId == dcgm_fields.DCGM_FE_NONE
-    assert runtimeInfo[0].entity.entityId == 0
+    assert response.version == dcgm_structs.dcgmDiagResponse_version10
+    assert response.levelOneTestCount != 0, (
+        f"response.levelOneTestCount: "
+        f"[{response.levelOneTestCount}]")
+
+    # Test dcgmRunDiag_v7 with dcgmDiagResponse_v10
+    drd = dcgm_structs.c_dcgmRunDiag_v7()
+    drd.version = dcgm_structs.dcgmRunDiag_version7
+    drd.gpuList = str(gpuIds[0])
+    drd.validate = 1
+    response = dcgm_structs.c_dcgmDiagResponse_v10()
+    response.version = dcgm_structs.dcgmDiagResponse_version10
+    response.levelOneTestCount = 0
+    ret = localDcgmActionValidate_v2(handle, drd, response)
+    assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}]"
+    assert response.version == dcgm_structs.dcgmDiagResponse_version10
+    assert response.levelOneTestCount != 0, (
+        f"response.levelOneTestCount: "
+        f"[{response.levelOneTestCount}]")
+
+    # Test dcgmRunDiag_v7 with dcgmDiagResponse_v9
+    drd = dcgm_structs.c_dcgmRunDiag_v7()
+    drd.version = dcgm_structs.dcgmRunDiag_version7
+    drd.gpuList = str(gpuIds[0])
+    drd.validate = 1
+    response = dcgm_structs.c_dcgmDiagResponse_v9()
+    response.version = dcgm_structs.dcgmDiagResponse_version9
+    response.levelOneTestCount = 0
+    ret = localDcgmActionValidate_v2(handle, drd, response)
+    assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}]"
+    assert response.version == dcgm_structs.dcgmDiagResponse_version9
+    assert response.levelOneTestCount != 0, (
+        f"response.levelOneTestCount: "
+        f"[{response.levelOneTestCount}]")
+
+
+def test_dcgm_diag_log_filename_request_versions():
+    with mock.patch.object(logger, "nvvs_trace_log_filename", "/trace/diag.log"):
+        current = DcgmDiag.DcgmDiag()
+        assert current.version == dcgm_structs.dcgmRunDiag_version12
+        assert current.runDiagInfo.debugLogFile == "diag.log"
+        assert helper_verify_diag_passing(None, []).version == current.version
+
+        for version in (dcgm_structs.dcgmRunDiag_version7,
+                        dcgm_structs.dcgmRunDiag_version8,
+                        dcgm_structs.dcgmRunDiag_version9,
+                        dcgm_structs.dcgmRunDiag_version10):
+            legacy = DcgmDiag.DcgmDiag(version=version)
+            assert legacy.version == version
+            assert legacy.runDiagInfo.debugLogFile == ""
+            assert legacy.runDiagInfo.debugLevel == 5
+
+            legacy.SetDebugLogFile("explicit.log")
+            assert legacy.version == version
+            assert legacy.runDiagInfo.debugLogFile == "explicit.log"
+
+        for version, response_version in (
+                (dcgm_structs.dcgmRunDiag_version7,
+                 dcgm_structs.dcgmDiagResponse_version10),
+                (dcgm_structs.dcgmRunDiag_version8,
+                 dcgm_structs.dcgmDiagResponse_version10),
+                (dcgm_structs.dcgmRunDiag_version9,
+                 dcgm_structs.dcgmDiagResponse_version12),
+                (dcgm_structs.dcgmRunDiag_version10,
+                 dcgm_structs.dcgmDiagResponse_version12),
+                (dcgm_structs.dcgmRunDiag_version11,
+                 dcgm_structs.dcgmDiagResponse_version12),
+                (dcgm_structs.dcgmRunDiag_version12, dcgm_structs.dcgmDiagResponse_version12)):
+            with mock.patch.object(dcgm_agent, "dcgmFP") as get_function:
+                get_function.return_value.return_value = dcgm_structs.DCGM_ST_OK
+                response = DcgmDiag.DcgmDiag(version=version).Execute(None)
+                get_function.assert_called_once_with("dcgmActionValidate_v2")
+                assert response.version == response_version
+                assert get_function.return_value.call_args[0][1]._obj.version == version
+
+
+def helper_diag_log_filename_versions():
+    return (
+        (dcgm_structs.c_dcgmRunDiag_v7, dcgm_structs.dcgmRunDiag_version7,
+         dcgm_structs.c_dcgmDiagResponse_v10, dcgm_structs.dcgmDiagResponse_version10),
+        (dcgm_structs.c_dcgmRunDiag_v8, dcgm_structs.dcgmRunDiag_version8,
+         dcgm_structs.c_dcgmDiagResponse_v10, dcgm_structs.dcgmDiagResponse_version10),
+        (dcgm_structs.c_dcgmRunDiag_v9, dcgm_structs.dcgmRunDiag_version9,
+         dcgm_structs.c_dcgmDiagResponse_v11, dcgm_structs.dcgmDiagResponse_version11),
+        (dcgm_structs.c_dcgmRunDiag_v10, dcgm_structs.dcgmRunDiag_version10,
+         dcgm_structs.c_dcgmDiagResponse_v12, dcgm_structs.dcgmDiagResponse_version12),
+        (dcgm_structs.c_dcgmRunDiag_v10,
+         dcgm_structs.make_dcgm_version(dcgm_structs.c_dcgmRunDiag_v10, 11),
+         dcgm_structs.c_dcgmDiagResponse_v12, dcgm_structs.dcgmDiagResponse_version12),
+    )
+
+
+def helper_execute_diag_log_filename(handle, gpuId, versions, filename):
+    request_type, request_version, response_type, response_version = versions
+    request = request_type()
+    request.version = request_version
+    request.groupId = dcgm_structs.DCGM_GROUP_NULL
+    request.validate = dcgm_structs.DCGM_POLICY_VALID_SV_SHORT
+    request.debugLevel = 5
+    request.debugLogFile = filename
+    if hasattr(request, "entityIds"):
+        request.entityIds = str(gpuId)
+    else:
+        request.gpuList = str(gpuId)
+    response = response_type()
+    response.version = response_version
+    fn = dcgm_structs._dcgmGetFunctionPointer("dcgmActionValidate_v2")
+    result = fn(handle, byref(request), byref(response))
+    assert response.version == response_version, (
+        "Response version changed for request version %x" % request_version)
+    return result
+
+
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_with_injection_nvml_using_specific_sku('A100x4-and-DGX.yaml')
+@with_diag_log_hostengine_args()
+@test_utils.run_with_standalone_host_engine(120)
+@test_utils.run_with_nvml_injected_gpus()
+def test_dcgm_run_diag_log_filename_placement_all_versions(handle, gpuIds, diagHomeDir):
+    log_dir = os.path.abspath(logger.log_dir)
+    for versions in helper_diag_log_filename_versions():
+        default_path = os.path.join(log_dir, "nvvs", "nvvs.log")
+        if os.path.exists(default_path):
+            os.unlink(default_path)
+
+        result = helper_execute_diag_log_filename(
+            handle, gpuIds[0], versions, "")
+
+        assert result == dcgm_structs.DCGM_ST_OK, (
+            "Empty logfile request version %x returned %d" % (versions[1], result))
+        assert os.path.isfile(default_path), default_path
+        assert os.path.getsize(default_path) > 0, default_path
+        assert not os.path.exists(os.path.join(diagHomeDir, "nvvs.log"))
+
+        fd, local_path = tempfile.mkstemp(
+            prefix="diag_filename_v%d_" % (versions[1] >> 24),
+            suffix=".log", dir=log_dir)
+        os.close(fd)
+        os.unlink(local_path)
+        filename = os.path.basename(local_path)
+        expected_path = os.path.join(log_dir, "nvvs", filename)
+
+        result = helper_execute_diag_log_filename(
+            handle, gpuIds[0], versions, filename)
+
+        if versions[1] != dcgm_structs.dcgmRunDiag_version11:
+            assert result == dcgm_structs.DCGM_ST_BADPARAM, (
+                "Legacy logfile request version %x returned %d" % (versions[1], result))
+            assert not os.path.exists(expected_path), expected_path
+            result = helper_execute_diag_log_filename(
+                handle, gpuIds[0], versions, "-")
+            assert result == dcgm_structs.DCGM_ST_BADPARAM, (
+                "Legacy console request version %x returned %d" % (versions[1], result))
+        else:
+            assert result == dcgm_structs.DCGM_ST_OK, (
+                "Request version %x returned %d" % (versions[1], result))
+            assert os.path.isfile(expected_path), expected_path
+            assert os.path.getsize(expected_path) > 0, expected_path
+        assert not os.path.exists(local_path), local_path
+        old_target = os.path.join(diagHomeDir, filename)
+        assert not os.path.exists(old_target), old_target
+
+
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_with_injection_nvml_using_specific_sku('A100x4-and-DGX.yaml')
+@with_diag_log_hostengine_args()
+@test_utils.run_with_standalone_host_engine(120)
+@test_utils.run_with_nvml_injected_gpus()
+def test_dcgm_run_diag_log_filename_rejects_paths_all_versions(handle, gpuIds, diagHomeDir):
+    with tempfile.TemporaryDirectory(prefix="diag_paths_") as temp_dir:
+        dirname = os.path.relpath(temp_dir, diagHomeDir)
+        for versions in helper_diag_log_filename_versions():
+            suffix = "v%d.log" % (versions[1] >> 24)
+            paths = (
+                (os.path.join(temp_dir, "absolute_" + suffix),
+                 os.path.join(temp_dir, "absolute_" + suffix)),
+                ("./" + dirname + "/relative_" + suffix,
+                 os.path.join(temp_dir, "relative_" + suffix)),
+                (dirname + "/../" + os.path.basename(temp_dir) + "/traversal_" + suffix,
+                 os.path.join(temp_dir, "traversal_" + suffix)),
+                (dirname + "/nested_" + suffix,
+                 os.path.join(temp_dir, "nested_" + suffix)),
+            )
+            for path, requested_target in paths:
+                assert not os.path.exists(
+                    requested_target), requested_target
+
+                result = helper_execute_diag_log_filename(
+                    handle, gpuIds[0], versions, path)
+
+                assert result == dcgm_structs.DCGM_ST_BADPARAM, (
+                    "Request version %x accepted path %r: %d" % (versions[1], path, result))
+                assert not os.path.exists(
+                    requested_target), requested_target
+
 
 # NO HARDWARE
-
 
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_injection_nvml_using_specific_sku('A100x4-and-DGX.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_nvml_injected_gpus()
-def test_dcgm_run_diagnostic_current_format(handle, gpuIds):
+def test_dcgm_run_diagnostic_backwards_compatibility(handle, gpuIds):
+    def localDcgmRunDiagnostic(dcgm_handle, group_id, response):
+        fn = dcgm_structs._dcgmGetFunctionPointer("dcgmRunDiagnostic")
+        ret = fn(dcgm_handle, group_id,
+                 dcgm_structs.DCGM_DIAG_LVL_SHORT, byref(response))
+        return ret
+
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
     createdGroup = dcgmSystem.GetGroupWithGpuIds(
         "capoo_as_group_name", [gpuIds[0]])
     createdGroupId = createdGroup.GetId().value
 
+    # Test "latest" (may be redundant with some tests below)
     response = dcgm_structs.c_dcgmDiagResponse_v12()
     response.version = dcgm_structs.dcgmDiagResponse_version12
-    fn = dcgm_structs._dcgmGetFunctionPointer("dcgmRunDiagnostic")
-    ret = fn(handle, createdGroupId,
-             dcgm_structs.DCGM_DIAG_LVL_SHORT, byref(response))
-
+    response.numTests = 0
+    ret = localDcgmRunDiagnostic(handle, createdGroupId, response)
     assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}]"
     assert response.version == dcgm_structs.dcgmDiagResponse_version12
     assert response.numTests == 1, f"response.numTests: [{response.numTests}]"
     assert response.tests[0].name == "software", (
         f"response.tests[0].name: [{response.tests[0].name}]")
+
+    # Test dcgmDiagResponse_v11
+    response = dcgm_structs.c_dcgmDiagResponse_v11()
+    response.version = dcgm_structs.dcgmDiagResponse_version11
+    response.numTests = 0
+    ret = localDcgmRunDiagnostic(handle, createdGroupId, response)
+    assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}]"
+    assert response.version == dcgm_structs.dcgmDiagResponse_version11
+    assert response.numTests == 1, f"response.numTests: [{response.numTests}]"
+    assert response.tests[0].name == "software", (
+        f"response.tests[0].name: [{response.tests[0].name}]")
+
+    # Test dcgmDiagResponse_v10
+    response = dcgm_structs.c_dcgmDiagResponse_v10()
+    response.version = dcgm_structs.dcgmDiagResponse_version10
+    response.levelOneTestCount = 0
+    ret = localDcgmRunDiagnostic(handle, createdGroupId, response)
+    assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}]"
+    assert response.version == dcgm_structs.dcgmDiagResponse_version10
+    assert response.levelOneTestCount != 0, (
+        f"response.levelOneTestCount: [{response.levelOneTestCount}]")
+
+    # Test dcgmDiagResponse_v9
+    response = dcgm_structs.c_dcgmDiagResponse_v9()
+    response.version = dcgm_structs.dcgmDiagResponse_version9
+    response.levelOneTestCount = 0
+    ret = localDcgmRunDiagnostic(handle, createdGroupId, response)
+    assert ret == dcgm_structs.DCGM_ST_OK, f"ret: [{ret}]"
+    assert response.version == dcgm_structs.dcgmDiagResponse_version9
+    assert response.levelOneTestCount != 0, (
+        f"response.levelOneTestCount: [{response.levelOneTestCount}]")
 
 
 checked_gpus = {}  # Used to track that a GPU has been verified as passing
@@ -481,8 +756,6 @@ def test_thermal_violations_standalone(handle, gpuIds):
     assert response.results[1].result == dcgm_structs.DCGM_DIAG_RESULT_FAIL
 
 
-# NO HARDWARE
-
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_only_with_nvml()
 @test_utils.run_with_standalone_host_engine(120)
@@ -585,8 +858,6 @@ def helper_clocks_event_mask_fail_hw_slowdown(handle, gpuId):
         failureMsg="Expected test to fail because of clocks event")
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
@@ -594,15 +865,11 @@ def test_dcgm_diag_clocks_event_mask_fail_hw_slowdown(handle, gpuIds):
     helper_clocks_event_mask_fail_hw_slowdown(handle, gpuIds[0])
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus(2)
 def test_run_injection(handle, gpuIds):
     helper_clocks_event_mask_fail_hw_slowdown(handle, gpuIds[0])
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -619,8 +886,6 @@ def test_dcgm_diag_clocks_event_mask_ignore_hw_slowdown(handle, gpuIds):
     )
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
@@ -635,8 +900,6 @@ def test_dcgm_diag_clocks_event_mask_ignore_hw_slowdown_string(handle, gpuIds):
         failureMsg="Expected test to pass because clocks event mask (named reason) ignores the clocks event reason"
     )
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -676,7 +939,7 @@ def test_dcgm_diag_pcie_failure(handle, gpuIds):
         gpuIds=[
             gpuIds[0]],
         testNamesStr=testName,
-        paramsStr="pcie.test_duration=60;pcie.test_with_gemm=true;pcie.is_allowed=true",
+        paramsStr="pcie.test_duration=2;pcie.test_with_gemm=true;pcie.is_allowed=true;pcie.aer_threshold=1",
         version=g_latestDiagRunVer)
     response = test_utils.diag_execute_wrapper(dd, handle)
     entityPair = dcgm_structs.c_dcgmGroupEntityPair_t(
@@ -715,8 +978,6 @@ def test_dcgm_diag_pcie_failure_symbol_errors(handle, gpuIds):
     assert foundError, "DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL was injected but no errors were found"
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
@@ -735,8 +996,6 @@ def test_dcgm_diag_clocks_event_mask_fail_double_inject_ignore_one_string(
     )
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
@@ -754,8 +1013,6 @@ def test_dcgm_diag_clocks_event_mask_fail_ignore_different_clocks_event(
     )
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
@@ -772,8 +1029,6 @@ def test_dcgm_diag_clocks_event_mask_fail_ignore_different_clocks_event_string(
         failureMsg="Expected test to fail because clocks event mask (named reason) ignores different clocks event reason"
     )
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -845,7 +1100,7 @@ def test_dcgm_diag_stop_on_signal_standalone(handle, gpuIds):
         wait_host_engine_ready(handle, gpuIds[0])
 
         args = ["diag", "-r", "memtest", "-i", "%s" %
-                gpuIds[0], "-d", "INFO", "--log-filename", "nvvs.log"]
+                gpuIds[0], "-d", "INFO", "--log-filename", test_utils.worker_unique_path("nvvs.log")]
         if enableHeartbeat:
             args.append("--enable-heartbeat")
 
@@ -935,7 +1190,7 @@ def test_dcgm_diag_stop_on_interrupt_signals_dcgmi_embedded_itself():
             "-d",
             "INFO",
             "--log-filename",
-            "nvvs.log"],
+            test_utils.worker_unique_path("nvvs.log")],
         env=test_utils.smallFbModeEnv)
     start_time = time.time()
     diagApp.start(timeout=None)
@@ -949,7 +1204,8 @@ def test_dcgm_diag_stop_on_interrupt_signals_dcgmi_embedded_itself():
 
     def verify_exit_code_on_signal(signum, enableHeartbeat=False):
         args = ["diag", "-r", "memtest", "-i", "0", "-d",
-                "INFO", "--log-filename", "nvvs.log"]
+                "INFO", "--log-filename", test_utils.worker_unique_path("nvvs.log")]
+
         if enableHeartbeat:
             args.append("--enable-heartbeat")
         diagApp = AppRunner(dcgmi_path, args=args,
@@ -1020,13 +1276,8 @@ def test_dcgm_diag_stop_on_interrupt_signals_dcgmi_embedded_itself():
 # and multi-maintenance opportunity
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
-                                            heEnv=lambda: {
-                                                **test_utils.smallFbModeEnv,
-                                                "__DCGM_DBG_FILE": os.path.join(
-                                                    test_utils.logger.log_dir, "hostengine.log")})
+                                            heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
 def test_dcgm_diag_verify_log_file_creation_standalone(handle, gpuIds):
     testName = TEST_MEMTEST
@@ -1110,8 +1361,6 @@ def test_dcgm_diag_verify_log_file_creation_standalone(handle, gpuIds):
             "The diagnostic had a problem when executing, so we cannot run this test.")
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
@@ -1176,8 +1425,6 @@ def test_dcgm_diag_clocks_event_masking_failures_standalone(handle, gpuIds):
         response, gpuIds[0], testName)
     assert clocks_event, "Expected to find clocks event error, but did not: (%s)" % errMsg
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -1246,7 +1493,7 @@ def test_dcgm_diag_handle_concurrency_standalone(handle, gpuIds):
         numShouldHaveCompleted, numConcurrentCompleted)
 
 
-def helper_per_gpu_responses_api(handle, gpuIds, testDir):
+def helper_per_gpu_responses_api(handle, gpuIds, statsPrefix):
     """
     Verify that pass/fail status for diagnostic tests are reported on a per GPU basis via dcgmActionValidate API call
     """
@@ -1263,7 +1510,7 @@ def helper_per_gpu_responses_api(handle, gpuIds, testDir):
     dd.SetClocksEventMask(0)
     # for verification
     dd.UseFakeGpus()
-    dd.SetStatsPath(testDir)
+    dd.SetStatsFilename(statsPrefix)
     dd.SetStatsOnFail(1)
 
     # Setup injection app
@@ -1436,8 +1683,6 @@ def helper_per_gpu_responses_dcgmi(handle, gpuIds, testName, testParams):
         raise AssertionError("dcgmi JSON output did not pass verification")
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(2)
@@ -1453,24 +1698,19 @@ def test_dcgm_diag_per_gpu_responses_standalone_api(handle, gpuIds):
             "Skipping because this SKU ignores the clocks event we inject for this test")
 
     logger.info("Starting test for per gpu responses (API call)")
-    outputFile = "stats_memtest.json"
+    statsPrefix = test_utils.worker_unique_path("per_gpu_stats")
+    outputFile = os.path.join(logger.log_dir, "nvvs",
+                              statsPrefix + "_memtest.json")
+    if os.path.lexists(outputFile):
+        os.remove(outputFile)
     try:
-        testDirectory = tempfile.mkdtemp()
-    except OSError:
-        test_utils.skip_test("Unable to create the test directory")
-    else:
-        try:
-            helper_per_gpu_responses_api(handle, gpuIds, testDirectory)
-            assert os.path.isfile(
-                os.path.join(
-                    testDirectory, outputFile)), "Expected stats file {} was not created".format(
-                os.path.join(
-                    testDirectory, outputFile))
-        finally:
-            shutil.rmtree(testDirectory, ignore_errors=True)
+        helper_per_gpu_responses_api(handle, gpuIds, statsPrefix)
+        assert os.path.isfile(
+            outputFile), "Expected stats file {} was not created".format(outputFile)
+    finally:
+        if os.path.exists(outputFile):
+            os.remove(outputFile)
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -1493,8 +1733,6 @@ def test_dcgm_diag_per_gpu_responses_standalone_dcgmi(handle, gpuIds):
         TEST_MEMTEST,
         "memtest.test_duration=5,pcie.max_pcie_replays=1")
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -1550,8 +1788,6 @@ def helper_dcgm_short_diagnostic_run(handle, gpuIds):
         assert check_diag_result_non_failing(response, gpuEntity, testName), \
             "Should have passed the 15 second diagnostic for all GPUs"
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -1650,6 +1886,7 @@ def test_dcgm_short_diagnostic_run(handle, gpuIds):
 
 # NO HARDWARE
 
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus(1)
 @test_utils.run_only_with_nvml()
@@ -1779,8 +2016,6 @@ def helper_hbm_temperature_check(handle, gpuIds, flag):
                         response, gpuIds[0], key, "Expected a pass in test {}".format(key))
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
 @test_utils.run_with_injection_gpus(1)
@@ -1789,8 +2024,6 @@ def test_dcgm_diag_hbm_temperature_fail(handle, gpuIds):
     logger.info("Starting test")
     helper_hbm_temperature_check(handle, gpuIds, "fail")
 
-
-# NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(120,
                                             heEnv=test_utils.smallFbModeEnv)
@@ -1801,7 +2034,7 @@ def test_dcgm_diag_hbm_temperature_pass(handle, gpuIds):
     helper_hbm_temperature_check(handle, gpuIds, "pass")
 
 
-def helper_dcgm_diag_timing_out(handle, gpuIds):
+def helper_dcgm_diag_timing_out(handle, gpuIds, version):
     # First check if there's already a diagnostic running - skip if so
     try:
         # Try to stop any running diagnostic first (this is a safe no-op if
@@ -1817,7 +2050,7 @@ def helper_dcgm_diag_timing_out(handle, gpuIds):
 
     # Run the actual timeout test
     dd = DcgmDiag.DcgmDiag(
-        gpuIds=gpuIds, testNamesStr="pcie", timeout=1)
+        gpuIds=gpuIds, testNamesStr="pcie", timeout=1, version=version)
     try:
         test_utils.diag_execute_wrapper(dd, handle)
     except Exception as e:
@@ -1857,7 +2090,17 @@ def helper_dcgm_diag_timing_out(handle, gpuIds):
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()
 def test_dcgm_diag_timing_out(handle, gpuIds):
-    helper_dcgm_diag_timing_out(handle, gpuIds)
+    helper_dcgm_diag_timing_out(
+        handle, gpuIds, dcgm_structs.dcgmRunDiag_version9)
+
+
+@test_utils.run_with_standalone_host_engine(120)
+@test_utils.run_only_with_live_gpus()
+@test_utils.for_all_same_sku_gpus()
+@test_utils.run_only_if_mig_is_disabled()
+def test_dcgm_diag_timing_out_v7(handle, gpuIds):
+    helper_dcgm_diag_timing_out(
+        handle, gpuIds, dcgm_structs.dcgmRunDiag_version7)
 
 
 # NO HARDWARE
@@ -2052,7 +2295,7 @@ def test_dcgm_nvbandwidth_log_file_creation(handle, gpuIds):
             assert False, f"Could not find JSON content starting with '{{' in {source_name}. Lines found: {lines}"
 
     # Determine the log directory
-    log_dir = os.environ.get("DCGM_HOME_DIR", "/var/log/nvidia-dcgm")
+    log_dir = test_utils.standalone_hostengine_home_dir()
 
     # Ensure the log directory exists
     if not os.path.exists(log_dir):
@@ -2172,7 +2415,7 @@ def test_dcgm_diag_stop_when_dcgmi_gets_killed(handle, gpuIds):
             "-d",
             "INFO",
             "--log-filename",
-            "nvvs.log",
+            test_utils.worker_unique_path("nvvs.log"),
             "--enable-heartbeat"])
     # Start the diag
     diagApp.start(timeout=60)
@@ -2249,7 +2492,8 @@ def test_dcgm_diag_when_already_running(handle, gpuIds):
             "-d",
             "INFO",
             "--log-filename",
-            "nvvs.log"])
+            test_utils.worker_unique_path("nvvs.log")])
+
     # Start the diag
     diagApp.start(timeout=60)
     logger.info("Launched dcgmi process with pid: %s" % diagApp.getpid())
@@ -2361,7 +2605,18 @@ def helper_pcie_correctable_errors_threshold_test(
         repeatCount=5)
 
     # Build parameter string
-    paramsStr = f"{testName}.test_duration=4;{testName}.is_allowed=true;{testName}.test_with_gemm=false;{testName}.test_broken_p2p=false"
+    # test_duration is intentionally not set here: it is only consumed by the
+    # PCIe plugin's GEMM/SM-stress path (gated by test_with_gemm, which is
+    # disabled below), so it has no effect on this test's runtime. The
+    # dominant cost is the fixed-iteration-count host<->device latency
+    # subtests (5000 iterations each by default), which this test doesn't
+    # need since it only asserts on pcie_count_correctable_errors, not on
+    # actual latency/bandwidth numbers.
+    paramsStr = (
+        f"{testName}.is_allowed=true;{testName}.test_with_gemm=false;{testName}.test_broken_p2p=false;"
+        f"{testName}.h2d_d2h_latency_pinned.iterations=50;"
+        f"{testName}.h2d_d2h_latency_unpinned.iterations=50"
+    )
     if threshold_value is not None:
         paramsStr += f";{testName}.max_pcie_correctable_errors={threshold_value}"
 

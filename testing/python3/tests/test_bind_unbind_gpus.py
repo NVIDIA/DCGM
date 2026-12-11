@@ -24,6 +24,7 @@ import apps
 import logger
 import time
 import re
+import yaml
 import DcgmGroup
 import dcgm_fields
 import dcgm_agent_internal
@@ -45,6 +46,7 @@ from datetime import datetime
 from ctypes import CFUNCTYPE, POINTER, c_uint64, memmove, addressof
 from _test_helpers import skip_test_if_no_dcgm_nvml
 from ctypes import byref
+from pathlib import Path
 
 
 def in_nvml_injection_mode():
@@ -63,11 +65,7 @@ def trigger_bind_gpu_event(uuids=None, pcibusIds=None):
             test_utils.skip_test(
                 "UUIDs for to be attached GPUs are required in NVML injection mode")
 
-        path = os.path.join(test_utils.NVML_INJECTION_FOLDER, "sys-event.yaml")
-        with open(path, "w") as f:
-            f.write("bind:\n")
-            for uuid in uuids:
-                f.write(f"  - {uuid}\n")
+        test_utils.write_nvml_bind_event(uuids)
     else:
         if pcibusIds is None:
             test_utils.skip_test(
@@ -87,11 +85,7 @@ def trigger_unbind_gpu_event(uuids=None, pcibusIds=None):
             test_utils.skip_test(
                 "UUIDs for to be detached GPUs are required in NVML injection mode")
 
-        path = os.path.join(test_utils.NVML_INJECTION_FOLDER, "sys-event.yaml")
-        with open(path, "w") as f:
-            f.write("unbind:\n")
-            for uuid in uuids:
-                f.write(f"  - {uuid}\n")
+        test_utils.write_nvml_unbind_event(uuids)
     else:
         if pcibusIds is None:
             test_utils.skip_test(
@@ -227,6 +221,42 @@ def unbind_gpu_and_wait_for_status_updated(dcgmSystem, gpuIds, pcibusIds=None):
     helper_check_bind_unbind_event(
         dcgmSystem._dcgmHandle.handle, now, {
             dcgm_structs.DCGM_BU_EVENT_STATE_SYSTEM_REINITIALIZATION_COMPLETED: 1})
+
+
+def get_never_bound_gpu_ids(detachedGpuId, SKU, pcibusIds=None):
+    '''
+    Get never bound GPU detachedGpuId's ID.
+    '''
+    unbindGpuUuid = None
+    unbindGpuPciBusId = None
+
+    if in_nvml_injection_mode():
+        path = Path(SKU)
+        with path.open("r") as f:
+            data = yaml.safe_load(f)
+
+        devices = None
+
+        if isinstance(data, dict):
+            global_data = data.get("Global")
+
+            if isinstance(global_data, dict):
+                devices = global_data.get("DeviceOrder")
+
+        deviceCount = len(devices) if isinstance(devices, list) else 0
+
+        if not 0 <= detachedGpuId < deviceCount:
+            test_utils.skip_test(
+                f"SKU file [{SKU}] has no device {detachedGpuId} under "
+                f"'Global/DeviceOrder', which defines {deviceCount}")
+        unbindGpuUuid = [devices[detachedGpuId]]
+    else:
+        if pcibusIds is None or len(pcibusIds) == 0:
+            test_utils.skip_test(
+                "PCI bus IDs are required in regular mode")
+        unbindGpuPciBusId = [pcibusIds[0]]
+
+    return unbindGpuUuid, unbindGpuPciBusId
 
 
 def get_gpu_section(output, gpuId):
@@ -571,23 +601,15 @@ def test_dcgm_field_watch_inactive_to_active_live(handle, gpuIds, pcibusIds):
 
 
 def helper_test_dcgm_field_watch_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None):
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None):
     '''
     Watch fields on a meta group, and make sure the field values are correctly updated when new GPUs are attached.
     '''
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
 
-    unbind_gpu_uuid = None
-    unbind_gpu_pci_bus_id = None
-    if in_nvml_injection_mode():
-        # GPU 3 is GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778 in H200.yaml
-        unbind_gpu_uuid = ["GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778"]
-    else:
-        if pcibusIds is None or len(pcibusIds) == 0:
-            test_utils.skip_test(
-                "PCI bus IDs are required in regular mode")
-        unbind_gpu_pci_bus_id = [pcibusIds[0]]
+    unbind_gpu_uuid, unbind_gpu_pci_bus_id = get_never_bound_gpu_ids(
+        detachedGpuId, SKU, pcibusIds)
 
     group = DcgmGroup.DcgmGroup(
         dcgmHandle, groupId=dcgm_structs.DCGM_GROUP_ALL_GPUS)
@@ -610,17 +632,27 @@ def helper_test_dcgm_field_watch_on_meta_group_will_affect_on_new_attached_gpus(
 # NO HARDWARE
 
 
+# Every test below with this decorator sequence shares one hostengine under
+# --fast-run, and each binds a GPU that none of the others may have bound
+# already. run_with_iterator() gives each one a GPU of its own, counting up
+# from 3, so three things have to agree: the number of tests in the sequence,
+# the GPUs detached beforehand by the heEnv below, and the number of devices
+# H200.yaml lists under 'Global/DeviceOrder' (8, so 3 through 7). Adding a
+# test here means detaching another GPU as well.
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_nvml_injection_folder()
-@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml', track=True)
 @test_utils.run_with_standalone_host_engine(
-    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3"})
+    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3,4,5,6,7"})
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_iterator("detachedGpuId", 3, 1)
 def test_dcgm_field_watch_on_meta_group_will_affect_on_new_attached_gpus(
         handle,
-        gpuIds):
+        gpuIds,
+        detachedGpuId,
+        SKU):
     helper_test_dcgm_field_watch_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None)
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None)
 
 
 @test_utils.run_with_developer_mode()
@@ -632,7 +664,7 @@ def test_dcgm_field_watch_on_meta_group_will_affect_on_new_attached_gpus(
 def test_dcgm_field_watch_on_meta_group_will_affect_on_new_attached_gpus_live(
         handle, gpuIds, pcibusIds):
     helper_test_dcgm_field_watch_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds)
+        handle, gpuIds, -1, None, pcibusIds=pcibusIds)
 
 
 @test_utils.run_with_standalone_host_engine(120)
@@ -847,7 +879,8 @@ def helper_diag_should_be_stopped_when_gpu_is_attached(
     thread.start()
 
     testName = "memtest"
-    dd = DcgmDiag.DcgmDiag(gpuIds=[gpuIds[1]], testNamesStr=testName)
+    dd = DcgmDiag.DcgmDiag(gpuIds=[gpuIds[1]], testNamesStr=testName,
+                           paramsStr="memtest.test10=false")
     with test_utils.assert_raises(dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_DIAG_STOPPED)):
         _ = test_utils.diag_execute_wrapper(dd, handle)
 
@@ -982,8 +1015,6 @@ def helper_test_diag_should_be_stopped_when_gpu_is_detached(
     wait_gpu_status(dcgmSystem, gpuId,
                     dcgm_structs_internal.DcgmEntityStatusDetached)
 
-# NO HARDWARE
-
 
 @test_utils.run_with_nvml_injection_folder()
 @test_utils.run_with_current_system_injection_nvml(
@@ -1016,24 +1047,15 @@ def test_diag_should_be_stopped_when_gpu_is_detached_live(
 
 
 def helper_test_dcgm_health_watch_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None):
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None):
     '''
     Health watch on a meta group, and make sure the field values are correctly updated when new GPUs are attached.
     '''
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
 
-    unbindGpuUuid = None
-    unbindGpuPciBusId = None
-    if in_nvml_injection_mode():
-        # GPU 3 is GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778 in H200.yaml
-        unbindGpuUuid = ["GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778"]
-    else:
-        if pcibusIds is None or len(pcibusIds) == 0:
-            test_utils.skip_test(
-                "PCI bus IDs are required in regular mode")
-        # We detached NVML index 0 before host engine starts.
-        unbindGpuPciBusId = [pcibusIds[0]]
+    unbindGpuUuid, unbindGpuPciBusId = get_never_bound_gpu_ids(
+        detachedGpuId, SKU, pcibusIds)
 
     group = DcgmGroup.DcgmGroup(
         dcgmHandle, groupId=dcgm_structs.DCGM_GROUP_ALL_GPUS)
@@ -1065,15 +1087,18 @@ def helper_test_dcgm_health_watch_on_meta_group_will_affect_on_new_attached_gpus
 
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_nvml_injection_folder()
-@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml', track=True)
 @test_utils.run_with_standalone_host_engine(
-    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3"})
+    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3,4,5,6,7"})
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_iterator("detachedGpuId", 3, 1)
 def test_dcgm_health_watch_on_meta_group_will_affect_on_new_attached_gpus(
         handle,
-        gpuIds):
+        gpuIds,
+        detachedGpuId,
+        SKU):
     helper_test_dcgm_health_watch_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None)
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None)
 
 
 @test_utils.run_with_developer_mode()
@@ -1085,7 +1110,7 @@ def test_dcgm_health_watch_on_meta_group_will_affect_on_new_attached_gpus(
 def test_dcgm_health_watch_on_meta_group_will_affect_on_new_attached_gpus_live(
         handle, gpuIds, pcibusIds):
     helper_test_dcgm_health_watch_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds)
+        handle, gpuIds, -1, None, pcibusIds=pcibusIds)
 
 
 def helper_test_dcgm_health_will_not_report_incident_for_inactive_gpus(
@@ -1222,13 +1247,13 @@ def assert_nvml_func_not_called(handle, funcName):
         assert funcCallCounts.funcCallInfo[i].funcName.decode(
             'utf-8') != funcName
 
-# NO HARDWARE
 
+# NO HARDWARE
 
 @test_utils.run_with_nvml_injection_folder()
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
-@test_utils.run_only_with_live_gpus()
+@test_utils.run_with_nvml_injected_gpus()
 def test_dcgm_config_will_re_apply_only_on_attached_gpus(handle, gpuIds):
     '''
     Make sure the config will be re-applied only on the attached GPUs.
@@ -1269,14 +1294,19 @@ def test_dcgm_config_will_re_apply_only_on_attached_gpus(handle, gpuIds):
     assert_nvml_func_call_count(handle, "nvmlDeviceSetPowerManagementLimit", 1)
 
 
+# NO HARDWARE
+
 @test_utils.run_with_nvml_injection_folder()
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
-@test_utils.run_only_with_live_gpus()
+@test_utils.run_with_nvml_injected_gpus()
 def test_dcgm_config_cannot_set_on_detached_gpu(handle, gpuIds):
     '''
     Make sure the config cannot be set on a detached GPU.
     '''
+    if len(gpuIds) < 3:
+        test_utils.skip_test("This test requires at least 3 GPUs")
+
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
 
@@ -1297,6 +1327,9 @@ def test_dcgm_config_cannot_set_on_detached_gpu(handle, gpuIds):
         wait_gpu_status(
             dcgmSystem, gpuIds[i], dcgm_structs_internal.DcgmEntityStatusOk)
 
+    ret = dcgm_agent_internal.dcgmResetNvmlInjectFuncCallCount(handle)
+    assert (ret == dcgm_structs.DCGM_ST_OK)
+
     set_power_limit(group, 256)
     # Since the GPU 1 is detached, nvmlDeviceSetPowerManagementLimit should
     # have been called 1 time for GPU 2
@@ -1311,10 +1344,12 @@ def test_dcgm_config_cannot_set_on_detached_gpu(handle, gpuIds):
     assert_nvml_func_call_count(handle, "nvmlDeviceSetPowerManagementLimit", 1)
 
 
+# NO HARDWARE
+
 @test_utils.run_with_nvml_injection_folder()
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
-@test_utils.run_only_with_live_gpus()
+@test_utils.run_with_nvml_injected_gpus()
 def test_dcgm_config_cannot_acquire_on_detached_gpu(handle, gpuIds):
     '''
     Make sure the config cannot be acquired on a detached GPU.
@@ -1365,24 +1400,15 @@ def create_c_callback(queue=None):
 
 
 def helper_test_dcgm_policy_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None):
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None):
     '''
     Register and set policy on a meta group, and make sure the callback is correctly triggered when error occurs on new attached GPUs.
     '''
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
 
-    unbindGpuUuid = None
-    unbindGpuPciBusId = None
-    if in_nvml_injection_mode():
-        # GPU 3 is GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778 in H200.yaml
-        unbindGpuUuid = ["GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778"]
-    else:
-        if pcibusIds is None or len(pcibusIds) == 0:
-            test_utils.skip_test(
-                "PCI bus IDs are required in regular mode")
-        # we detached NVML index 0 before host engine starts.
-        unbindGpuPciBusId = [pcibusIds[0]]
+    unbindGpuUuid, unbindGpuPciBusId = get_never_bound_gpu_ids(
+        detachedGpuId, SKU, pcibusIds)
 
     newPolicy = dcgm_structs.c_dcgmPolicy_v1()
     newPolicy.version = dcgm_structs.dcgmPolicy_version1
@@ -1442,15 +1468,18 @@ def helper_test_dcgm_policy_on_meta_group_will_affect_on_new_attached_gpus(
 
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_nvml_injection_folder()
-@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml', track=True)
 @test_utils.run_with_standalone_host_engine(
-    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3"})
+    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3,4,5,6,7"})
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_iterator("detachedGpuId", 3, 1)
 def test_dcgm_policy_on_meta_group_will_affect_on_new_attached_gpus(
         handle,
-        gpuIds):
+        gpuIds,
+        detachedGpuId,
+        SKU):
     helper_test_dcgm_policy_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None)
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None)
 
 
 @test_utils.run_with_developer_mode()
@@ -1462,7 +1491,7 @@ def test_dcgm_policy_on_meta_group_will_affect_on_new_attached_gpus(
 def test_dcgm_policy_on_meta_group_will_affect_on_new_attached_gpus_live(
         handle, gpuIds, pcibusIds):
     helper_test_dcgm_policy_on_meta_group_will_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds)
+        handle, gpuIds, -1, None, pcibusIds=pcibusIds)
 
 
 def helper_test_dcgm_policy_will_affect_on_alive_gpus(
@@ -1563,24 +1592,15 @@ def test_dcgm_policy_will_affect_on_alive_gpus_live(handle, gpuIds, pcibusIds):
 
 
 def helper_test_dcgm_policy_on_meta_group_will_not_affect_on_new_attached_gpus_after_unregister(
-        handle, gpuIds, pcibusIds=None):
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None):
     '''
     Register and set policy on a meta group, and make sure the callback is not triggered when error occurs on new attached GPUs after unregister.
     '''
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
 
-    unbindGpuUuid = None
-    unbindGpuPciBusId = None
-    if in_nvml_injection_mode():
-        # GPU 3 is GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778 in H200.yaml
-        unbindGpuUuid = ["GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778"]
-    else:
-        if pcibusIds is None or len(pcibusIds) == 0:
-            test_utils.skip_test(
-                "PCI bus IDs are required in regular mode")
-        # we detached NVML index 0 before host engine starts.
-        unbindGpuPciBusId = [pcibusIds[0]]
+    unbindGpuUuid, unbindGpuPciBusId = get_never_bound_gpu_ids(
+        detachedGpuId, SKU, pcibusIds)
 
     newPolicy = dcgm_structs.c_dcgmPolicy_v1()
     newPolicy.version = dcgm_structs.dcgmPolicy_version1
@@ -1627,15 +1647,18 @@ def helper_test_dcgm_policy_on_meta_group_will_not_affect_on_new_attached_gpus_a
 
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_nvml_injection_folder()
-@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml', track=True)
 @test_utils.run_with_standalone_host_engine(
-    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3"})
+    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3,4,5,6,7"})
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_iterator("detachedGpuId", 3, 1)
 def test_dcgm_policy_on_meta_group_will_not_affect_on_new_attached_gpus_after_unregister(
         handle,
-        gpuIds):
+        gpuIds,
+        detachedGpuId,
+        SKU):
     helper_test_dcgm_policy_on_meta_group_will_not_affect_on_new_attached_gpus_after_unregister(
-        handle, gpuIds, pcibusIds=None)
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None)
 
 
 @test_utils.run_with_developer_mode()
@@ -1647,28 +1670,19 @@ def test_dcgm_policy_on_meta_group_will_not_affect_on_new_attached_gpus_after_un
 def test_dcgm_policy_on_meta_group_will_not_affect_on_new_attached_gpus_after_unregister_live(
         handle, gpuIds, pcibusIds):
     helper_test_dcgm_policy_on_meta_group_will_not_affect_on_new_attached_gpus_after_unregister(
-        handle, gpuIds, pcibusIds)
+        handle, gpuIds, -1, None, pcibusIds=pcibusIds)
 
 
 def helper_test_dcgm_policy_on_normal_group_will_not_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None):
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None):
     '''
     Register and set policy on a normal group, and make sure the callback is not triggered when error occurs on new attached GPUs.
     '''
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
 
-    unbindGpuUuid = None
-    unbindGpuPciBusId = None
-    if in_nvml_injection_mode():
-        # GPU 3 is GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778 in H200.yaml
-        unbindGpuUuid = ["GPU-3e635e09-4cdc-f86d-7ef5-14a5db271778"]
-    else:
-        if pcibusIds is None or len(pcibusIds) == 0:
-            test_utils.skip_test(
-                "PCI bus IDs are required in regular mode")
-        # we detached NVML index 0 before host engine starts.
-        unbindGpuPciBusId = [pcibusIds[0]]
+    unbindGpuUuid, unbindGpuPciBusId = get_never_bound_gpu_ids(
+        detachedGpuId, SKU, pcibusIds)
 
     newPolicy = dcgm_structs.c_dcgmPolicy_v1()
     newPolicy.version = dcgm_structs.dcgmPolicy_version1
@@ -1715,15 +1729,18 @@ def helper_test_dcgm_policy_on_normal_group_will_not_affect_on_new_attached_gpus
 
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_nvml_injection_folder()
-@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml', track=True)
 @test_utils.run_with_standalone_host_engine(
-    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3"})
+    120, heEnv={"DCGM_NVML_INJECTION_GPU_DETACHED_BEFORE_HAND": "3,4,5,6,7"})
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_iterator("detachedGpuId", 3, 1)
 def test_dcgm_policy_on_normal_group_will_not_affect_on_new_attached_gpus(
         handle,
-        gpuIds):
+        gpuIds,
+        detachedGpuId,
+        SKU):
     helper_test_dcgm_policy_on_normal_group_will_not_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds=None)
+        handle, gpuIds, detachedGpuId, SKU, pcibusIds=None)
 
 
 @test_utils.run_with_developer_mode()
@@ -1735,7 +1752,7 @@ def test_dcgm_policy_on_normal_group_will_not_affect_on_new_attached_gpus(
 def test_dcgm_policy_on_normal_group_will_not_affect_on_new_attached_gpus_live(
         handle, gpuIds, pcibusIds):
     helper_test_dcgm_policy_on_normal_group_will_not_affect_on_new_attached_gpus(
-        handle, gpuIds, pcibusIds)
+        handle, gpuIds, -1, None, pcibusIds=pcibusIds)
 
 # NO HARDWARE
 
@@ -1904,6 +1921,15 @@ def helper_check_bind_unbind_event(handle, startTs, expectedValues):
     endTs = 0
     readTs = 0
     readValues = {}
+    # Some callers (e.g. bind_gpu_and_wait_for_status_updated /
+    # unbind_gpu_and_wait_for_status_updated) rely on this helper without
+    # ever watching the field themselves. Ensure it is watched here so
+    # dcgmGetMultipleValuesForField doesn't fail with DCGMError_NotWatched.
+    updateFreq = 1000000
+    maxKeepAge = 600.0  # 10 minutes
+    maxKeepEntries = 0  # no limit
+    dcgm_agent_internal.dcgmWatchFieldValue(
+        handle, 0, fieldId, updateFreq, maxKeepAge, maxKeepEntries)
     # Retry getting the bind/unbind event values for a while since the field update
     # timing is indeterminate with respect to the GPUs coming back online.
     retryTimes = 16
@@ -2481,7 +2507,7 @@ def helper_dcgm_prof_gpu_watch_should_not_be_resumed_when_gpu_is_detached(
     group.AddGpu(gpuId)
 
     fieldGroup = pydcgm.DcgmFieldGroup(dcgmHandle, "my_field_group", [
-                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES])
+                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND])
     watch_profiling_field(group, fieldGroup, [gpuId])
 
     unbind_gpu_and_wait_for_status_updated(
@@ -2493,10 +2519,10 @@ def helper_dcgm_prof_gpu_watch_should_not_be_resumed_when_gpu_is_detached(
         dcgmSystem, [gpuId], gpuUuid, unbindGpuPciBusId)
 
     cmfi = dcgm_agent_internal.dcgmGetCacheManagerFieldInfo(
-        handle, gpuId, dcgm_fields.DCGM_FE_GPU, dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES)
+        handle, gpuId, dcgm_fields.DCGM_FE_GPU, dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND)
     assert (cmfi.flags & dcgm_structs_internal.DCGM_CMI_F_WATCHED) == 0, (
         f"gpuId {gpuId}, fieldId "
-        f"{dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES} still watched. "
+        f"{dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND} still watched. "
         f"flags x{cmfi.flags}")
     assert cmfi.numWatchers == 0, f"numWatchers {cmfi.numWatchers}"
 
@@ -2551,7 +2577,7 @@ def test_dcgm_prof_gpu_watch_should_be_resumed_when_gpu_is_still_attached(
     group.AddGpu(gpuId)
 
     fieldGroup = pydcgm.DcgmFieldGroup(dcgmHandle, "my_field_group", [
-                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES])
+                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND])
     watch_profiling_field(group, fieldGroup, [gpuId])
 
     dcgm_agent.dcgmDetachDriver(handle)
@@ -2559,15 +2585,17 @@ def test_dcgm_prof_gpu_watch_should_be_resumed_when_gpu_is_still_attached(
 
     dcgmSystem.UpdateAllFields(1)
     values = group.samples.GetLatest_v2(fieldGroup)
-    assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].isBlank
-    txBytes = values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].value
+    assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
+        dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].isBlank
+    txBytes = values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].value
 
     waitSeconds = 32
     for _ in range(waitSeconds):
         values = group.samples.GetLatest_v2(fieldGroup)
-        assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].isBlank
+        assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
+            dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].isBlank
         currentTxBytes = values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
-            dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].value
+            dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].value
         if currentTxBytes != txBytes:
             break
         time.sleep(1)
@@ -2593,15 +2621,16 @@ def test_dcgm_prof_field_should_be_blank_when_gpu_is_detached(handle, gpuIds):
     group.AddGpu(gpuId)
 
     fieldGroup = pydcgm.DcgmFieldGroup(dcgmHandle, "my_field_group", [
-                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES])
+                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND])
     watch_profiling_field(group, fieldGroup, [gpuId])
 
     values = group.samples.GetLatest_v2(fieldGroup)
-    assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].isBlank
+    assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
+        dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].isBlank
 
     dcgm_agent.dcgmDetachDriver(handle)
     values = group.samples.GetLatest_v2(fieldGroup)
-    assert values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].isBlank
+    assert values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].isBlank
     dcgm_agent.dcgmAttachDriver(handle)
 
 
@@ -2636,7 +2665,7 @@ def helper_test_dcgm_prof_on_all_gpus_should_be_resumed(
         dcgmHandle, groupId=dcgm_structs.DCGM_GROUP_ALL_GPUS)
 
     fieldGroup = pydcgm.DcgmFieldGroup(dcgmHandle, "my_field_group", [
-                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES])
+                                       dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND])
     watch_profiling_field(group, fieldGroup, gpuIds)
 
     unbind_gpu_and_wait_for_status_updated(
@@ -2654,8 +2683,10 @@ def helper_test_dcgm_prof_on_all_gpus_should_be_resumed(
     for _ in range(retryTimes):
         dcgmSystem.UpdateAllFields(1)
         values = group.samples.GetLatest_v2(fieldGroup)
-        if not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].isBlank:
-            txBytes = values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].value
+        if not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
+                dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].isBlank:
+            txBytes = values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
+                dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].value
             break
         time.sleep(1)
     else:
@@ -2664,9 +2695,10 @@ def helper_test_dcgm_prof_on_all_gpus_should_be_resumed(
     waitSeconds = 32
     for _ in range(waitSeconds):
         values = group.samples.GetLatest_v2(fieldGroup)
-        assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].isBlank
+        assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
+            dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].isBlank
         currentTxBytes = values.values[dcgm_fields.DCGM_FE_GPU][gpuId][
-            dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES][0].value
+            dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND][0].value
         if currentTxBytes != txBytes:
             break
         time.sleep(1)

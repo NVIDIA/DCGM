@@ -20,7 +20,7 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <optional>
 #include <string>
@@ -47,7 +47,7 @@ enum class dcgmEnvVarStatus_t
 class EnvironmentInfo : public Command
 {
 public:
-    EnvironmentInfo(std::string hostname, std::string envVarName, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    EnvironmentInfo(std::string hostname, std::string envVarName, DcgmNs::DcgmOpsAnyRef dcgmOps);
     std::string GetEnvVarValue() const;
     void SetEnvVarName(std::string const &envVarName);
     std::optional<std::string> GetCurrentProcessEnvVarValue() const;

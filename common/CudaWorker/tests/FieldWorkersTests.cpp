@@ -24,13 +24,14 @@
 
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace
 {
 class TestFieldWorker : public FieldWorkerBase
 {
 public:
-    TestFieldWorker(CudaWorkerDevice_t cudaDevice, CudaOpsAnyPtr cudaOps, unsigned int fieldId)
+    TestFieldWorker(CudaWorkerDevice_t cudaDevice, CudaOpsAnyRef cudaOps, unsigned int fieldId)
         : FieldWorkerBase(cudaDevice, cudaOps, fieldId)
     {}
 
@@ -49,6 +50,14 @@ CudaWorkerDevice_t MakeCudaDevice()
 class FieldWorkersTestsFixture
 {
 public:
+    void CheckCublasFactoryRoute(unsigned int fieldId, bool preferCublas)
+    {
+        cublasOps.result = CUBLAS_STATUS_INTERNAL_ERROR;
+        FieldWorkerFactory factory(cudaOps, cublasOps);
+
+        CHECK_THROWS_AS(factory.Create(cudaDevice, {}, fieldId, preferCublas), std::runtime_error);
+    }
+
     MockCublasOps cublasOps;
     MockCudaOps cudaOps;
     CudaWorkerDevice_t cudaDevice { MakeCudaDevice() };
@@ -59,12 +68,9 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorkerFactory allocates field wo
 {
     GIVEN("a field-worker factory with mocked CUDA and CUBLAS ops")
     {
-        FieldWorkerFactory factory(&cudaOps, &cublasOps);
+        FieldWorkerFactory factory(cudaOps, cublasOps);
         auto const &device = cudaDevice;
 
-        // Avoid FieldWorkerTensorActivity / PCIe / DRAM / NvLink Create paths:
-        // their ctors allocate ~100MB+ and fill large host matrices, which
-        // exceeds the ASan CTest timeout.
         WHEN("a lightweight profiling field is allocated")
         {
             auto const fieldId = GENERATE(as<unsigned int> {},
@@ -136,15 +142,72 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorkerFactory allocates field wo
                 CHECK(cudaOps.cudaSetDeviceCallCount == 0);
             }
         }
+
+        WHEN("a bandwidth field is requested")
+        {
+            cudaOps.cudaStubAllocateMemory = true;
+            auto const fieldId             = GENERATE(as<unsigned int> {},
+                                                      DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND,
+                                                      DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND,
+                                                      DCGM_FI_PROF_DRAM_UTIL_RATIO,
+                                                      DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND,
+                                                      DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND);
+            CAPTURE(fieldId);
+            auto fieldWorker = factory.Create(device, "0000:65:00.0", fieldId, false);
+
+            THEN("the corresponding bandwidth worker is created")
+            {
+                REQUIRE(fieldWorker != nullptr);
+                CHECK(fieldWorker->GetFieldId() == fieldId);
+                switch (fieldId)
+                {
+                    case DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
+                    case DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
+                        CHECK(dynamic_cast<FieldWorkerPciRxTxBytes *>(fieldWorker.get()) != nullptr);
+                        break;
+                    case DCGM_FI_PROF_DRAM_UTIL_RATIO:
+                        CHECK(dynamic_cast<FieldWorkerDramUtil *>(fieldWorker.get()) != nullptr);
+                        break;
+                    case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
+                    case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
+                        CHECK(dynamic_cast<FieldWorkerNvLinkRwBytes *>(fieldWorker.get()) != nullptr);
+                        break;
+                    default:
+                        FAIL("unexpected bandwidth field id");
+                }
+            }
+        }
     }
 }
 
+
+TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerFactory routes FP16 CUBLAS workloads")
+{
+    CheckCublasFactoryRoute(DCGM_FI_PROF_FP16_UTIL_RATIO, true);
+}
+
+TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerFactory routes FP32 CUBLAS workloads")
+{
+    CheckCublasFactoryRoute(DCGM_FI_PROF_FP32_UTIL_RATIO, true);
+}
+
+TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerFactory routes FP64 CUBLAS workloads")
+{
+    CheckCublasFactoryRoute(DCGM_FI_PROF_FP64_UTIL_RATIO, true);
+}
+
+TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerFactory routes tensor-utilization workloads")
+{
+    auto const preferCublas = GENERATE(false, true);
+    CAPTURE(preferCublas);
+    CheckCublasFactoryRoute(DCGM_FI_PROF_TENSOR_UTIL_RATIO, preferCublas);
+}
 
 TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase computes CUDA dimensions")
 {
     GIVEN("a test worker with a large per-SM thread capacity")
     {
-        TestFieldWorker worker(cudaDevice, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+        TestFieldWorker worker(cudaDevice, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
         SECTION("thread counts within one CUDA block are unchanged")
         {
@@ -169,14 +232,14 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase validates kernel lau
 {
     SECTION("sleep kernel rejects zero SMs")
     {
-        TestFieldWorker worker(cudaDevice, &cudaOps, DCGM_FI_PROF_SM_UTIL_RATIO);
+        TestFieldWorker worker(cudaDevice, cudaOps, DCGM_FI_PROF_SM_UTIL_RATIO);
 
         CHECK(worker.RunSleepKernel(0, 1, 10) == DCGM_ST_BADPARAM);
     }
 
     SECTION("work kernel rejects zero SMs")
     {
-        TestFieldWorker worker(cudaDevice, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+        TestFieldWorker worker(cudaDevice, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
         CHECK(worker.RunDoWorkKernel(0, 1, 10) == DCGM_ST_BADPARAM);
     }
@@ -184,14 +247,14 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase validates kernel lau
     SECTION("work kernel rejects SM counts above the device limit")
     {
         auto const &device = cudaDevice;
-        TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+        TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
         CHECK(worker.RunDoWorkKernel(device.m_multiProcessorCount + 1, 1, 10) == DCGM_ST_BADPARAM);
     }
 
     SECTION("work kernel rejects unsupported field ids")
     {
-        TestFieldWorker worker(cudaDevice, &cudaOps, DCGM_FI_PROF_SM_UTIL_RATIO);
+        TestFieldWorker worker(cudaDevice, cudaOps, DCGM_FI_PROF_SM_UTIL_RATIO);
 
         CHECK(worker.RunDoWorkKernel(1, 1, 10) == DCGM_ST_BADPARAM);
     }
@@ -206,7 +269,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase launches supported w
                               static_cast<unsigned int>(DCGM_FI_PROF_FP64_UTIL_RATIO) })
         {
             CAPTURE(fieldId);
-            TestFieldWorker worker(cudaDevice, &cudaOps, fieldId);
+            TestFieldWorker worker(cudaDevice, cudaOps, fieldId);
 
             WHEN("a valid work kernel is launched")
             {
@@ -229,7 +292,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorker duty cycles update achie
 
         SECTION("graphics activity handles idle and active loads")
         {
-            FieldWorkerGrActivity worker(device, &cudaOps);
+            FieldWorkerGrActivity worker(device, cudaOps);
 
             WHEN("the target load is zero")
             {
@@ -255,7 +318,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorker duty cycles update achie
 
         SECTION("SM activity sleeps for tiny loads and clamps oversized loads")
         {
-            FieldWorkerSmActivity worker(device, &cudaOps);
+            FieldWorkerSmActivity worker(device, cudaOps);
 
             WHEN("the target load rounds to zero SMs")
             {
@@ -281,7 +344,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorker duty cycles update achie
 
         SECTION("SM occupancy sleeps for tiny loads and records active loads")
         {
-            FieldWorkerSmOccupancy worker(device, &cudaOps);
+            FieldWorkerSmOccupancy worker(device, cudaOps);
 
             WHEN("the target load rounds to zero threads")
             {
@@ -315,7 +378,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase covers boundary dime
         {
             auto device                          = MakeCudaDevice();
             device.m_maxThreadsPerMultiProcessor = 1024;
-            TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+            TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
             auto const dims = worker.ComputeProperCudaDimensions(5, 1024);
 
@@ -330,7 +393,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase covers boundary dime
         {
             auto device                          = MakeCudaDevice();
             device.m_maxThreadsPerMultiProcessor = 2048;
-            TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+            TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
             auto const dims = worker.ComputeProperCudaDimensions(2, 1025);
 
@@ -343,7 +406,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase covers boundary dime
 
         WHEN("the sleep kernel duration overflows the 32-bit nanosecond parameter")
         {
-            TestFieldWorker worker(MakeCudaDevice(), &cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
+            TestFieldWorker worker(MakeCudaDevice(), cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
 
             auto const result = worker.RunSleepKernel(1, 1, std::numeric_limits<unsigned int>::max());
 
@@ -369,7 +432,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerDataTypeActivity duty cyc
 
             WHEN("the target load rounds to zero threads")
             {
-                FieldWorkerDataTypeActivity worker(device, &cudaOps, fieldId);
+                FieldWorkerDataTypeActivity worker(device, cudaOps, fieldId);
 
                 worker.DoOneDutyCycle(0.0, std::chrono::milliseconds(0));
 
@@ -382,7 +445,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerDataTypeActivity duty cyc
 
             WHEN("the target load is active")
             {
-                FieldWorkerDataTypeActivity worker(device, &cudaOps, fieldId);
+                FieldWorkerDataTypeActivity worker(device, cudaOps, fieldId);
 
                 worker.DoOneDutyCycle(0.5, std::chrono::milliseconds(1));
 
@@ -395,7 +458,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorkerDataTypeActivity duty cyc
 
             WHEN("the target load exceeds the device thread capacity")
             {
-                FieldWorkerDataTypeActivity worker(device, &cudaOps, fieldId);
+                FieldWorkerDataTypeActivity worker(device, cudaOps, fieldId);
 
                 worker.DoOneDutyCycle(2.0, std::chrono::milliseconds(1));
 
@@ -415,7 +478,7 @@ TEST_CASE_METHOD(FieldWorkersTestsFixture, "FieldWorker base getters expose immu
         auto device                     = MakeCudaDevice();
         device.m_computeCapabilityMajor = 8;
         device.m_computeCapabilityMinor = 9;
-        TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_FP64_UTIL_RATIO);
+        TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_FP64_UTIL_RATIO);
 
         WHEN("the worker is queried before any duty cycle")
         {
@@ -439,7 +502,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase covers launch boundar
                               static_cast<unsigned int>(DCGM_FI_PROF_FP64_UTIL_RATIO) })
         {
             CAPTURE(fieldId);
-            TestFieldWorker worker(device, &cudaOps, fieldId);
+            TestFieldWorker worker(device, cudaOps, fieldId);
 
             WHEN("the launch uses every SM at the device thread limit")
             {
@@ -468,7 +531,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase covers launch boundar
     GIVEN("a sleep worker with legal and illegal SM counts")
     {
         auto device = MakeCudaDevice();
-        TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
+        TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
 
         WHEN("the sleep kernel spans the full device")
         {
@@ -501,7 +564,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty-cycle edge loads are
 
         WHEN("occupancy asks for a value above full occupancy")
         {
-            FieldWorkerSmOccupancy worker(twoBlockDevice, &cudaOps);
+            FieldWorkerSmOccupancy worker(twoBlockDevice, cudaOps);
 
             worker.DoOneDutyCycle(1.5, std::chrono::milliseconds(1));
 
@@ -516,7 +579,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty-cycle edge loads are
         {
             auto singleBlockDevice                          = MakeCudaDevice();
             singleBlockDevice.m_maxThreadsPerMultiProcessor = 1024;
-            FieldWorkerSmOccupancy worker(singleBlockDevice, &cudaOps);
+            FieldWorkerSmOccupancy worker(singleBlockDevice, cudaOps);
 
             worker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
 
@@ -533,7 +596,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty-cycle edge loads are
 
         WHEN("a fractional FP32 load truncates to an integer thread count")
         {
-            FieldWorkerDataTypeActivity worker(device, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+            FieldWorkerDataTypeActivity worker(device, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
             worker.DoOneDutyCycle(0.333, std::chrono::milliseconds(1));
 
@@ -546,7 +609,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty-cycle edge loads are
 
         WHEN("a tiny non-zero FP64 load rounds below one thread")
         {
-            FieldWorkerDataTypeActivity worker(device, &cudaOps, DCGM_FI_PROF_FP64_UTIL_RATIO);
+            FieldWorkerDataTypeActivity worker(device, cudaOps, DCGM_FI_PROF_FP64_UTIL_RATIO);
 
             worker.DoOneDutyCycle(0.0001, std::chrono::milliseconds(0));
 
@@ -582,7 +645,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorkerBase dimension generation 
 
         auto device                          = MakeCudaDevice();
         device.m_maxThreadsPerMultiProcessor = testCase.maxThreadsPerSm;
-        TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+        TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
         WHEN("CUDA dimensions are computed for the workload")
         {
@@ -607,7 +670,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("graphics activity is asked to run a full duty cycle")
         {
-            FieldWorkerGrActivity worker(device, &cudaOps);
+            FieldWorkerGrActivity worker(device, cudaOps);
 
             worker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
 
@@ -620,7 +683,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("SM activity receives a load just below one whole SM")
         {
-            FieldWorkerSmActivity worker(device, &cudaOps);
+            FieldWorkerSmActivity worker(device, cudaOps);
 
             worker.DoOneDutyCycle(0.1249, std::chrono::milliseconds(0));
 
@@ -633,7 +696,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("SM occupancy requires splitting work across two blocks per SM")
         {
-            FieldWorkerSmOccupancy worker(device, &cudaOps);
+            FieldWorkerSmOccupancy worker(device, cudaOps);
             double const loadTarget = 1025.0 / static_cast<double>(device.m_maxThreadsPerMultiProcessor);
 
             worker.DoOneDutyCycle(loadTarget, std::chrono::milliseconds(1));
@@ -655,7 +718,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorkerDataTypeActivity covers un
 
         WHEN("an unsupported field id receives a positive datatype load")
         {
-            FieldWorkerDataTypeActivity worker(device, &cudaOps, DCGM_FI_DEV_GPU_NAME);
+            FieldWorkerDataTypeActivity worker(device, cudaOps, DCGM_FI_DEV_GPU_NAME);
 
             worker.DoOneDutyCycle(0.5, std::chrono::milliseconds(1));
 
@@ -668,7 +731,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorkerDataTypeActivity covers un
 
         WHEN("the smallest non-zero FP16 target still rounds below one thread")
         {
-            FieldWorkerDataTypeActivity worker(device, &cudaOps, DCGM_FI_PROF_FP16_UTIL_RATIO);
+            FieldWorkerDataTypeActivity worker(device, cudaOps, DCGM_FI_PROF_FP16_UTIL_RATIO);
 
             worker.DoOneDutyCycle(1.0 / 20000.0, std::chrono::milliseconds(0));
 
@@ -707,7 +770,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         auto device                          = MakeCudaDevice();
         device.m_maxThreadsPerMultiProcessor = testCase.maxThreadsPerSm;
-        TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+        TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
         WHEN("CUDA dimensions are computed")
         {
@@ -732,7 +795,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("sleep launches use zero threads but at least one block")
         {
-            TestFieldWorker worker(device, &cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
+            TestFieldWorker worker(device, cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
             auto const result = worker.RunSleepKernel(1, 0, 1);
 
             THEN("the request reaches the CUDA stub and succeeds")
@@ -751,7 +814,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
                                       static_cast<unsigned int>(DCGM_FI_PROF_FP64_UTIL_RATIO) })
                 {
                     CAPTURE(fieldId);
-                    TestFieldWorker worker(device, &cudaOps, fieldId);
+                    TestFieldWorker worker(device, cudaOps, fieldId);
                     CHECK(worker.RunDoWorkKernel(1, 1, 0) == DCGM_ST_OK);
                     CHECK(worker.GetFieldId() == fieldId);
                 }
@@ -760,7 +823,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("an unsupported field id is launched with an otherwise valid work request")
         {
-            TestFieldWorker worker(device, &cudaOps, DCGM_FI_DEV_BOARD_POWER_WATTS);
+            TestFieldWorker worker(device, cudaOps, DCGM_FI_DEV_BOARD_POWER_WATTS);
             auto const result = worker.RunDoWorkKernel(1, 1, 1);
 
             THEN("the field dispatch rejects the request before reporting success")
@@ -780,7 +843,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty cycles cover exact i
 
         WHEN("SM activity maps exactly one SM")
         {
-            FieldWorkerSmActivity worker(device, &cudaOps);
+            FieldWorkerSmActivity worker(device, cudaOps);
             worker.DoOneDutyCycle(0.125, std::chrono::milliseconds(1));
 
             THEN("the achieved load reflects one scheduled SM")
@@ -792,7 +855,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty cycles cover exact i
 
         WHEN("SM activity maps exactly all SMs")
         {
-            FieldWorkerSmActivity worker(device, &cudaOps);
+            FieldWorkerSmActivity worker(device, cudaOps);
             worker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
 
             THEN("the achieved load reaches full device utilization")
@@ -803,7 +866,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty cycles cover exact i
 
         WHEN("SM occupancy maps exactly one thread per SM")
         {
-            FieldWorkerSmOccupancy worker(device, &cudaOps);
+            FieldWorkerSmOccupancy worker(device, cudaOps);
             auto const loadTarget = 1.0 / static_cast<double>(device.m_maxThreadsPerMultiProcessor);
             worker.DoOneDutyCycle(loadTarget, std::chrono::milliseconds(1));
 
@@ -816,7 +879,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker duty cycles cover exact i
 
         WHEN("datatype activity maps exactly one thread per SM")
         {
-            FieldWorkerDataTypeActivity worker(device, &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+            FieldWorkerDataTypeActivity worker(device, cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
             auto const loadTarget = 1.0 / static_cast<double>(device.m_maxThreadsPerMultiProcessor);
             worker.DoOneDutyCycle(loadTarget, std::chrono::milliseconds(1));
 
@@ -837,7 +900,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker launch helpers propagate 
 
         WHEN("a sleep workload is launched")
         {
-            TestFieldWorker worker(MakeCudaDevice(), &cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
+            TestFieldWorker worker(MakeCudaDevice(), cudaOps, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO);
 
             THEN("the CUDA failure is surfaced as a generic DCGM error")
             {
@@ -848,7 +911,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker launch helpers propagate 
 
         WHEN("a datatype workload is launched")
         {
-            TestFieldWorker worker(MakeCudaDevice(), &cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
+            TestFieldWorker worker(MakeCudaDevice(), cudaOps, DCGM_FI_PROF_FP32_UTIL_RATIO);
 
             THEN("the CUDA failure is surfaced as a generic DCGM error")
             {
@@ -868,7 +931,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker concrete duty cycles keep
 
         WHEN("graphics activity attempts an active duty cycle")
         {
-            FieldWorkerGrActivity worker(device, &cudaOps);
+            FieldWorkerGrActivity worker(device, cudaOps);
             worker.DoOneDutyCycle(0.5, std::chrono::milliseconds(1));
 
             THEN("the worker keeps the requested public load even though the launch failed")
@@ -880,7 +943,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker concrete duty cycles keep
 
         WHEN("SM activity attempts an active duty cycle")
         {
-            FieldWorkerSmActivity worker(device, &cudaOps);
+            FieldWorkerSmActivity worker(device, cudaOps);
             worker.DoOneDutyCycle(0.5, std::chrono::milliseconds(1));
 
             THEN("the failed launch does not corrupt the computed load bookkeeping")
@@ -892,7 +955,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker concrete duty cycles keep
 
         WHEN("datatype activity attempts an active duty cycle")
         {
-            FieldWorkerDataTypeActivity worker(device, &cudaOps, DCGM_FI_PROF_FP16_UTIL_RATIO);
+            FieldWorkerDataTypeActivity worker(device, cudaOps, DCGM_FI_PROF_FP16_UTIL_RATIO);
             worker.DoOneDutyCycle(0.25, std::chrono::milliseconds(1));
 
             THEN("the selected field and requested load remain observable")
@@ -915,16 +978,16 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("PCIe RX and TX workers run short duty cycles")
         {
-            FieldWorkerPciRxTxBytes rxWorker(device, &cudaOps, DCGM_FI_PROF_PCIE_RX_BYTES);
-            FieldWorkerPciRxTxBytes txWorker(device, &cudaOps, DCGM_FI_PROF_PCIE_TX_BYTES);
+            FieldWorkerPciRxTxBytes rxWorker(device, cudaOps, DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND);
+            FieldWorkerPciRxTxBytes txWorker(device, cudaOps, DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND);
 
             rxWorker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
             txWorker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
 
             THEN("the workers remain valid and publish finite zero-transfer loads")
             {
-                CHECK(rxWorker.GetFieldId() == DCGM_FI_PROF_PCIE_RX_BYTES);
-                CHECK(txWorker.GetFieldId() == DCGM_FI_PROF_PCIE_TX_BYTES);
+                CHECK(rxWorker.GetFieldId() == DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND);
+                CHECK(txWorker.GetFieldId() == DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND);
                 CHECK(std::isfinite(rxWorker.GetAchievedLoad()));
                 CHECK(std::isfinite(txWorker.GetAchievedLoad()));
             }
@@ -932,7 +995,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("DRAM utilization runs a short duty cycle")
         {
-            FieldWorkerDramUtil worker(device, &cudaOps);
+            FieldWorkerDramUtil worker(device, cudaOps);
 
             worker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
 
@@ -945,16 +1008,16 @@ SCENARIO_METHOD(FieldWorkersTestsFixture,
 
         WHEN("NVLink RX and TX workers run short duty cycles")
         {
-            FieldWorkerNvLinkRwBytes rxWorker(device, &cudaOps, DCGM_FI_PROF_NVLINK_RX_BYTES, "0000:02:00.0");
-            FieldWorkerNvLinkRwBytes txWorker(device, &cudaOps, DCGM_FI_PROF_NVLINK_TX_BYTES, "0000:03:00.0");
+            FieldWorkerNvLinkRwBytes rxWorker(device, cudaOps, DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, "0000:02:00.0");
+            FieldWorkerNvLinkRwBytes txWorker(device, cudaOps, DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, "0000:03:00.0");
 
             rxWorker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
             txWorker.DoOneDutyCycle(1.0, std::chrono::milliseconds(1));
 
             THEN("the peer-copy workers stay observable through their field ids")
             {
-                CHECK(rxWorker.GetFieldId() == DCGM_FI_PROF_NVLINK_RX_BYTES);
-                CHECK(txWorker.GetFieldId() == DCGM_FI_PROF_NVLINK_TX_BYTES);
+                CHECK(rxWorker.GetFieldId() == DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND);
+                CHECK(txWorker.GetFieldId() == DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND);
                 CHECK(std::isfinite(rxWorker.GetAchievedLoad()));
                 CHECK(std::isfinite(txWorker.GetAchievedLoad()));
             }
@@ -975,7 +1038,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker memory-copy constructors 
 
             THEN("construction reports the CUDA setup failure")
             {
-                CHECK_THROWS_AS(FieldWorkerPciRxTxBytes(device, &cudaOps, DCGM_FI_PROF_PCIE_RX_BYTES),
+                CHECK_THROWS_AS(FieldWorkerPciRxTxBytes(device, cudaOps, DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND),
                                 std::runtime_error);
             }
         }
@@ -986,7 +1049,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker memory-copy constructors 
 
             THEN("construction reports the CUDA setup failure")
             {
-                CHECK_THROWS_AS(FieldWorkerDramUtil(device, &cudaOps), std::runtime_error);
+                CHECK_THROWS_AS(FieldWorkerDramUtil(device, cudaOps), std::runtime_error);
             }
         }
 
@@ -996,8 +1059,9 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker memory-copy constructors 
 
             THEN("construction reports the peer lookup failure")
             {
-                CHECK_THROWS_AS(FieldWorkerNvLinkRwBytes(device, &cudaOps, DCGM_FI_PROF_NVLINK_RX_BYTES, "bad-bus"),
-                                std::runtime_error);
+                CHECK_THROWS_AS(
+                    FieldWorkerNvLinkRwBytes(device, cudaOps, DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, "bad-bus"),
+                    std::runtime_error);
             }
         }
 
@@ -1008,7 +1072,7 @@ SCENARIO_METHOD(FieldWorkersTestsFixture, "FieldWorker memory-copy constructors 
             THEN("construction reports the context setup failure")
             {
                 CHECK_THROWS_AS(
-                    FieldWorkerNvLinkRwBytes(device, &cudaOps, DCGM_FI_PROF_NVLINK_RX_BYTES, "0000:02:00.0"),
+                    FieldWorkerNvLinkRwBytes(device, cudaOps, DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, "0000:02:00.0"),
                     std::runtime_error);
             }
         }

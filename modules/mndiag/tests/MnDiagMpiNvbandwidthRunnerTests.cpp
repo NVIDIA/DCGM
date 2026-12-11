@@ -157,7 +157,7 @@ public:
                 stderrFile << "stderr pair " << launches;
             }
         }
-        return launches == 1 && failFirstLaunch ? DCGM_ST_GENERIC_ERROR : DCGM_ST_OK;
+        return launches == 1 && failFirstLaunch ? DCGM_ST_GENERIC_ERROR : launchResult;
     }
 
     dcgmReturn_t Wait(int timeoutSec = -1) override
@@ -220,6 +220,7 @@ public:
     unsigned int cleanupFailurePair { 0 };
     unsigned int waitFailurePair { 0 };
     unsigned int missingPidPair { 0 };
+    dcgmReturn_t launchResult { DCGM_ST_OK };
     bool failFirstLaunch { false };
     bool failThirdPairParsing { false };
     bool nonzeroFourthPair { false };
@@ -472,6 +473,53 @@ TEST_CASE("MnDiagMpiNvbandwidthRunner batch all-pairs execution [mndiag]")
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error() == DCGM_ST_FILE_IO_ERROR);
         CHECK(runner.launches == 0);
+    }
+
+    SECTION("A pending stop prevents the first pair launch")
+    {
+        PairExecutionNvbandwidthRunner runner(coreProxy);
+        nodeInfoMap_t nodeInfo {
+            { "host1", { .gpus = { { 0, "GPU-0" }, { 1, "GPU-1" }, { 2, "GPU-2" } } } },
+        };
+        auto const logDir = TempDir::Random("mndiag-pair-pending-stop-logs-");
+        ScopedEnvVars const logDirEnv(DCGM_HOME_DIR_VAR_NAME, logDir.Path().string());
+        response.numTests  = 1;
+        response.numErrors = 1;
+
+        REQUIRE(runner.RequestStopMpiProcess() == DCGM_ST_OK);
+        auto const result = runner.RunBatch(params, nodeInfo, response, batchTimeout);
+
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_CHILD_SIGNAL_RECEIVED);
+        CHECK(runner.launches == 0);
+        CHECK(response.version == dcgmMnDiagResponse_version2);
+        CHECK(response.numTests == 0);
+        CHECK(response.numErrors == 0);
+    }
+
+    SECTION("A cancellation result from launch prevents later pair launches")
+    {
+        PairExecutionNvbandwidthRunner runner(coreProxy);
+        runner.launchResult = DCGM_ST_CHILD_SIGNAL_RECEIVED;
+        nodeInfoMap_t nodeInfo {
+            { "host1", { .gpus = { { 0, "GPU-0" }, { 1, "GPU-1" }, { 2, "GPU-2" } } } },
+        };
+        auto const logDir = TempDir::Random("mndiag-pair-launch-cancelled-logs-");
+        ScopedEnvVars const logDirEnv(DCGM_HOME_DIR_VAR_NAME, logDir.Path().string());
+        response.numTests  = 1;
+        response.numErrors = 1;
+
+        auto const result = runner.RunBatch(params, nodeInfo, response, batchTimeout);
+
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_CHILD_SIGNAL_RECEIVED);
+        CHECK(runner.launches == 1);
+        CHECK(runner.waits == 0);
+        CHECK(runner.stops == 0);
+        CHECK(runner.populatedResponses == 0);
+        CHECK(response.version == dcgmMnDiagResponse_version2);
+        CHECK(response.numTests == 0);
+        CHECK(response.numErrors == 0);
     }
 
     SECTION("Executes every pair and aggregates each process failure mode")
@@ -1022,9 +1070,14 @@ TEST_CASE("MnDiagMpiNvbandwidthRunner command construction")
                                      std::string("mnnvbandwidth.testcase=0 --json"),
                                      std::string("mnnvbandwidth.testcasePrefixes=host,multinode"),
                                      std::string("mnnvbandwidth.testcasePrefixes=host -h"),
+                                     std::string("mnnvbandwidth.skipVerification="),
                                      std::string("mnnvbandwidth.skipVerification=true"),
+                                     std::string("mnnvbandwidth.disableAffinity=true"),
+                                     std::string("mnnvbandwidth.disableAffinity=false"),
                                      std::string("mnnvbandwidth.useHugePages=true"),
+                                     std::string("mnnvbandwidth.useHugePages=0"),
                                      std::string("mnnvbandwidth.useMean=true"),
+                                     std::string("mnnvbandwidth.useMean=1"),
                                      std::string("mnnvbandwidth.unknown=1"),
                                      std::string("mnnvbandwidth.time_to_run"),
                                      std::string("mnnvbandwidth.time_to_run=0"),
@@ -1036,8 +1089,10 @@ TEST_CASE("MnDiagMpiNvbandwidthRunner command construction")
         TestableNvbandwidthRunner runner(coreProxy);
 
         auto diagStruct = CreateNvbandwidthDiagStruct({ invalidParam });
-        runner.ConstructMpiCommand(&diagStruct);
+        auto result     = runner.ConstructMpiCommand(&diagStruct);
 
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error() == DCGM_ST_BADPARAM);
         CHECK(runner.GetLastCommandArgs().empty());
     }
 
@@ -1632,6 +1687,50 @@ trailing text
         CHECK(response->numResults == DCGM_MN_DIAG_RESPONSE_ENTITIES_MAX);
         CHECK(response->tests[0].numResults == DCGM_MN_DIAG_RESPONSE_ENTITIES_MAX);
         CHECK(response->numErrors == 0);
+    }
+
+    SECTION("Host versions resolve when hostList uses IPs and JSON output uses hostnames")
+    {
+        std::string output = R"json(
+{
+  "nvbandwidth": {
+    "CUDA Runtime Version": 13000,
+    "Driver Version": "580.00",
+    "git_version": "abc123",
+    "GPU Device list": [
+      "0: NVIDIA GB200 (00000008:06:00): (test-host-0)",
+      "1: NVIDIA GB200 (00000009:06:00): (test-host-0)"
+    ],
+    "testcases": [
+      {
+        "name": "device_to_device_memcpy_read_ce",
+        "status": "Passed",
+        "bandwidth_matrix": [["N/A", "10.0"], ["11.0", "N/A"]]
+      }
+    ]
+    }
+}
+)json";
+        auto response      = MakeUniqueZero<dcgmMnDiagResponse_v2>();
+        nodeInfoMap_t nodeInfo {
+            { "10.0.0.1",
+              { .dcgmVersion      = "4.6.0",
+                .driverVersion    = "580.00",
+                .gpus             = { { 0, "uuid-0" }, { 1, "uuid-1" } },
+                .reportedHostname = "test-host-0" } },
+        };
+        DcgmNs::Mndiag::Nvbandwidth::PopulateResponseFromOutput(output, {}, *response, nodeInfo);
+
+        REQUIRE(response->numTests == 1);
+        CHECK(std::string(response->tests[0].name) == "MNNVBANDWIDTH");
+        REQUIRE(response->numHosts == 1);
+        INFO("resolved hostname: " << response->hosts[0].hostname);
+        CHECK(std::string(response->hosts[0].hostname) == "test-host-0");
+        CHECK(std::string(response->hosts[0].dcgmVersion) == "4.6.0");
+        CHECK(std::string(response->hosts[0].driverVersion) == "580.00");
+        CHECK(response->hosts[0].numEntities == 2);
+        CHECK(response->numErrors == 0);
+        CHECK(response->tests[0].result == DCGM_DIAG_RESULT_PASS);
     }
 }
 
@@ -2494,8 +2593,10 @@ TEST_CASE("MnDiagMpiRunnerFactory creates runners for supported mndiag tests")
 
     SECTION("Creates mnubergemm runner")
     {
-        auto runner
-            = factory.CreateMpiRunner(coreProxy, dcgmMultinodeTestType_t::mnubergemm, MNNVBANDWIDTH_EFFECTIVE_UID);
+        auto runner = factory.CreateMpiRunner(coreProxy,
+                                              dcgmMultinodeTestType_t::mnubergemm,
+                                              MNNVBANDWIDTH_EFFECTIVE_UID,
+                                              DcgmNs::MnDiag::MnDiagUbergemmBin::Mnubergemm);
 
         REQUIRE(runner != nullptr);
         CHECK(runner->GetTestPrefix() == "mnubergemm.");
@@ -2503,8 +2604,10 @@ TEST_CASE("MnDiagMpiRunnerFactory creates runners for supported mndiag tests")
 
     SECTION("Creates mnnvbandwidth runner")
     {
-        auto runner
-            = factory.CreateMpiRunner(coreProxy, dcgmMultinodeTestType_t::mnnvbandwidth, MNNVBANDWIDTH_EFFECTIVE_UID);
+        auto runner = factory.CreateMpiRunner(coreProxy,
+                                              dcgmMultinodeTestType_t::mnnvbandwidth,
+                                              MNNVBANDWIDTH_EFFECTIVE_UID,
+                                              DcgmNs::MnDiag::MnDiagUbergemmBin::Mnubergemm);
 
         REQUIRE(runner != nullptr);
         CHECK(runner->GetTestPrefix() == "mnnvbandwidth.");
@@ -2512,8 +2615,10 @@ TEST_CASE("MnDiagMpiRunnerFactory creates runners for supported mndiag tests")
 
     SECTION("Rejects unknown test type")
     {
-        auto runner
-            = factory.CreateMpiRunner(coreProxy, static_cast<dcgmMultinodeTestType_t>(77), MNNVBANDWIDTH_EFFECTIVE_UID);
+        auto runner = factory.CreateMpiRunner(coreProxy,
+                                              static_cast<dcgmMultinodeTestType_t>(77),
+                                              MNNVBANDWIDTH_EFFECTIVE_UID,
+                                              DcgmNs::MnDiag::MnDiagUbergemmBin::Mnubergemm);
 
         CHECK(runner == nullptr);
     }

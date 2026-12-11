@@ -16,6 +16,7 @@
 
 #include "BwCheckerMain.h"
 
+#include <CudaOpsAnyRef.hpp>
 #include <DcgmStringHelpers.h>
 #include <NvcmTCLAP.h>
 #include <json/json.h>
@@ -33,7 +34,7 @@
 #define D2H_NAME    "bwchecker"
 #define D2H_VERSION "1.0"
 
-bool CudaCallLogIfError(CudaOps &cudaOps,
+bool CudaCallLogIfError(CudaOpsAnyRef cudaOps,
                         const std::string &callName,
                         cudaError_t cuSt,
                         unsigned int gpuId,
@@ -61,10 +62,9 @@ void TestHostDeviceBandwidth(std::vector<dcgmGpuPciIdPair_t> &pairs,
                              unsigned int intsPerCopy,
                              unsigned int iterations,
                              bool pinned,
-                             Json::Value &root)
+                             Json::Value &root,
+                             CudaOpsAnyRef cudaOps)
 {
-    CudaOps cudaOps;
-
     // Needs:
     // GPU list
     // ints per copy
@@ -258,7 +258,7 @@ cleanup:
 }
 
 
-int main(int argc, char *argv[])
+int BwCheckerMain(int argc, char *argv[], std::ostream &out, std::ostream &err, CudaOpsAnyRef cudaOps)
 {
     try
     {
@@ -316,17 +316,27 @@ int main(int argc, char *argv[])
                 pairs.push_back(pair);
             }
 
-            TestHostDeviceBandwidth(pairs, intsPerCopy.getValue(), iterations.getValue(), pinned.getValue(), root);
+            TestHostDeviceBandwidth(
+                pairs, intsPerCopy.getValue(), iterations.getValue(), pinned.getValue(), root, cudaOps);
         }
 
         // Write Json output to stdout
-        std::cout << BWC_JSON_OUTPUT_START << std::endl;
-        std::cout << root.toStyledString() << std::endl;
-        std::cout << BWC_JSON_OUTPUT_END << std::endl;
+        out << BWC_JSON_OUTPUT_START << std::endl;
+        out << root.toStyledString() << std::endl;
+        out << BWC_JSON_OUTPUT_END << std::endl;
     }
     catch (TCLAP::ArgException &e)
     {
-        std::cerr << "Argument parsing exception: " << e.error() << std::endl;
+        err << "Argument parsing exception: " << e.error() << std::endl;
         return 1;
     }
+    return 0;
 }
+
+#ifndef DCGM_BW_CHECKER_TESTS
+int main(int argc, char *argv[])
+{
+    CudaOps cudaOps;
+    return BwCheckerMain(argc, argv, std::cout, std::cerr, cudaOps);
+}
+#endif

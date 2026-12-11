@@ -38,6 +38,12 @@ public:
     ChildProcessBuilder &AddArgs(std::vector<std::string> args);
     ChildProcessBuilder &AddEnvironment(std::unordered_map<std::string, std::string> &&env);
     ChildProcessBuilder &ReplaceEnvironment(ChildProcessEnvironment &&env);
+    /**
+     * Enable command-line logging for the child launch.
+     *
+     * @return This builder.
+     */
+    ChildProcessBuilder &EnableCommandLineLogging();
     [[nodiscard]] ChildProcessEnvironment BuildEnvironment(ChildProcessEnvironment baseEnvironment) const;
     /**
      * Register the legacy single framed data channel.
@@ -59,8 +65,9 @@ public:
      */
     ChildProcessBuilder &AddFramedChannel(int fd);
     /**
-     * Configure child launch to close all file descriptors except those listed
-     * here and any framed channel descriptors registered on this builder.
+     * Configure child launch so only the listed file descriptors and any framed channel descriptors registered on
+     * this builder can remain open across exec. Other descriptors are marked close-on-exec when possible, or closed
+     * during child setup if the close-on-exec paths are unavailable.
      *
      * @param[in] allowedFds  Child file descriptors that may remain open across exec.
      *
@@ -90,6 +97,7 @@ private:
     std::vector<std::string> m_args;
     ChildProcessEnvironment m_environment;
     ChildProcessEnvironmentMode m_environmentMode = ChildProcessEnvironmentMode::Inherit;
+    bool m_commandLineLoggingEnabled              = false;
     std::string m_user;
     std::optional<int> m_channelFd;
     std::vector<int> m_framedChannelFds;

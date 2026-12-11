@@ -25,6 +25,7 @@
 
 #include <dcgm_agent.h>
 #include <dcgm_structs.h>
+#include <nvcmvalue.h>
 
 #include <iostream>
 #include <sstream>
@@ -49,13 +50,17 @@
 
 
 /*****************************************************************************/
-Config::Config(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Config::Config(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
 /*****************************************************************************/
 dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool json)
 {
+    // Preserve CLI output in MHz while the API uses Hz, translating blank/error sentinels without scaling them.
+    auto const clockInMHz = [](long long hz) -> unsigned int {
+        return static_cast<unsigned int>(nvcmvalue_int64_to_int32(DCGM_INT64_IS_BLANK(hz) ? hz : hz / 1000000));
+    };
     std::unique_ptr<dcgmGroupInfo_t> stNvcmGroupInfo = std::make_unique<dcgmGroupInfo_t>();
     dcgmStatus_t stHandle                            = 0;
     dcgmConfig_t *pNvcmCurrentConfig                 = NULL;
@@ -74,7 +79,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
     stDeviceAttributes.version = dcgmDeviceAttributes_version;
 
     /* Add config watches for the newly created group */
-    result = m_dcgmOps->dcgmUpdateAllFields(pNvcmHandle, 1);
+    result = m_dcgmOps.dcgmUpdateAllFields(pNvcmHandle, 1);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to update fields. Return: " << errorString(result) << std::endl;
@@ -83,7 +88,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
     }
 
     stNvcmGroupInfo->version = dcgmGroupInfo_version;
-    result                   = m_dcgmOps->dcgmGroupGetInfo(pNvcmHandle, mGroupId, stNvcmGroupInfo.get());
+    result                   = m_dcgmOps.dcgmGroupGetInfo(pNvcmHandle, mGroupId, stNvcmGroupInfo.get());
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -93,7 +98,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
     }
 
     /* Create Status handler */
-    result = m_dcgmOps->dcgmStatusCreate(&stHandle);
+    result = m_dcgmOps.dcgmStatusCreate(&stHandle);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to create status handler. Return:" << errorString(result) << std::endl;
@@ -115,10 +120,10 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
         pNvcmTargetConfig[i].gpuId   = DCGM_INT32_BLANK;
     }
 
-    result = m_dcgmOps->dcgmConfigGet(
+    result = m_dcgmOps.dcgmConfigGet(
         pNvcmHandle, mGroupId, DCGM_CONFIG_CURRENT_STATE, stNvcmGroupInfo->count, pNvcmCurrentConfig, stHandle);
 
-    targetResult = m_dcgmOps->dcgmConfigGet(
+    targetResult = m_dcgmOps.dcgmConfigGet(
         pNvcmHandle, mGroupId, DCGM_CONFIG_TARGET_STATE, stNvcmGroupInfo->count, pNvcmTargetConfig, stHandle);
 
     // Populate information in displayInfo for each GPU and print
@@ -153,7 +158,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
             ss << "GPU ID: " << pNvcmCurrentConfig[i].gpuId;
             out.addHeader(ss.str());
             // Get device name
-            m_dcgmOps->dcgmGetDeviceAttributes(pNvcmHandle, pNvcmCurrentConfig[i].gpuId, &stDeviceAttributes);
+            m_dcgmOps.dcgmGetDeviceAttributes(pNvcmHandle, pNvcmCurrentConfig[i].gpuId, &stDeviceAttributes);
             out.addHeader(stDeviceAttributes.identifiers.deviceName);
         }
         else
@@ -202,7 +207,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
         }
         else
         {
-            out[CONFIG_MEM_APP_CLK_TAG][CURRENT] = pNvcmCurrentConfig[i].perfState.targetClocks.memClock;
+            out[CONFIG_MEM_APP_CLK_TAG][CURRENT] = clockInMHz(pNvcmCurrentConfig[i].perfState.targetClocks.memClock);
         }
 
         if (!verbose
@@ -212,7 +217,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
         }
         else
         {
-            out[CONFIG_SM_APP_CLK_TAG][CURRENT] = pNvcmCurrentConfig[i].perfState.targetClocks.smClock;
+            out[CONFIG_SM_APP_CLK_TAG][CURRENT] = clockInMHz(pNvcmCurrentConfig[i].perfState.targetClocks.smClock);
         }
 
         if (!verbose && !HelperCheckIfAllTheSamePowerLim(pNvcmCurrentConfig, stNvcmGroupInfo->count))
@@ -289,7 +294,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
         }
         else
         {
-            out[CONFIG_MEM_APP_CLK_TAG][TARGET] = pNvcmTargetConfig[i].perfState.targetClocks.memClock;
+            out[CONFIG_MEM_APP_CLK_TAG][TARGET] = clockInMHz(pNvcmTargetConfig[i].perfState.targetClocks.memClock);
         }
 
         if (targetResult != DCGM_ST_OK)
@@ -303,7 +308,7 @@ dcgmReturn_t Config::RunGetConfig(dcgmHandle_t pNvcmHandle, bool verbose, bool j
         }
         else
         {
-            out[CONFIG_SM_APP_CLK_TAG][TARGET] = pNvcmTargetConfig[i].perfState.targetClocks.smClock;
+            out[CONFIG_SM_APP_CLK_TAG][TARGET] = clockInMHz(pNvcmTargetConfig[i].perfState.targetClocks.smClock);
         }
 
         if (targetResult != DCGM_ST_OK)
@@ -363,7 +368,7 @@ cleanup_local:
     /* Destroy Status message */
     if (stHandle)
     {
-        result = m_dcgmOps->dcgmStatusDestroy(stHandle);
+        result = m_dcgmOps.dcgmStatusDestroy(stHandle);
         if (DCGM_ST_OK != result)
         {
             std::cout << "Unable to destroy status handler. Return: " << std::to_underlying(result) << std::endl;
@@ -392,7 +397,7 @@ dcgmReturn_t Config::RunSetConfig(dcgmHandle_t pNvcmHandle)
     GPUErrorOutputController gpuErrView(m_dcgmOps);
 
     /* Add config watches for the newly created group */
-    result = m_dcgmOps->dcgmUpdateAllFields(pNvcmHandle, 1);
+    result = m_dcgmOps.dcgmUpdateAllFields(pNvcmHandle, 1);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to update fields. Return: " << errorString(result) << std::endl;
@@ -401,7 +406,7 @@ dcgmReturn_t Config::RunSetConfig(dcgmHandle_t pNvcmHandle)
     }
 
     /* Create Status handler */
-    result = m_dcgmOps->dcgmStatusCreate(&stHandle);
+    result = m_dcgmOps.dcgmStatusCreate(&stHandle);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to create status handler. Return:" << errorString(result) << std::endl;
@@ -411,7 +416,7 @@ dcgmReturn_t Config::RunSetConfig(dcgmHandle_t pNvcmHandle)
 
     mConfigVal.version = dcgmConfig_version;
 
-    result = m_dcgmOps->dcgmConfigSet(pNvcmHandle, mGroupId, &mConfigVal, stHandle);
+    result = m_dcgmOps.dcgmConfigSet(pNvcmHandle, mGroupId, &mConfigVal, stHandle);
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -447,7 +452,7 @@ cleanup_local:
     /* Destroy Status message */
     if (stHandle)
     {
-        result = m_dcgmOps->dcgmStatusDestroy(stHandle);
+        result = m_dcgmOps.dcgmStatusDestroy(stHandle);
         if (DCGM_ST_OK != result)
         {
             std::cout << "Error: Unable to destroy status handler. Return: " << errorString(result) << std::endl;
@@ -466,7 +471,7 @@ dcgmReturn_t Config::RunEnforceConfig(dcgmHandle_t pNvcmHandle)
     dcgmReturn_t result;
     GPUErrorOutputController gpuErrView(m_dcgmOps);
     /* Add config watches for the newly created group */
-    result = m_dcgmOps->dcgmUpdateAllFields(pNvcmHandle, 1);
+    result = m_dcgmOps.dcgmUpdateAllFields(pNvcmHandle, 1);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to update fields. Return: " << errorString(result) << std::endl;
@@ -475,7 +480,7 @@ dcgmReturn_t Config::RunEnforceConfig(dcgmHandle_t pNvcmHandle)
     }
 
     stNvcmGroupInfo->version = dcgmGroupInfo_version;
-    result                   = m_dcgmOps->dcgmGroupGetInfo(pNvcmHandle, mGroupId, stNvcmGroupInfo.get());
+    result                   = m_dcgmOps.dcgmGroupGetInfo(pNvcmHandle, mGroupId, stNvcmGroupInfo.get());
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -485,7 +490,7 @@ dcgmReturn_t Config::RunEnforceConfig(dcgmHandle_t pNvcmHandle)
     }
 
     /* Create Status handler */
-    result = m_dcgmOps->dcgmStatusCreate(&stHandle);
+    result = m_dcgmOps.dcgmStatusCreate(&stHandle);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to create status handler. Return:" << errorString(result) << std::endl;
@@ -493,7 +498,7 @@ dcgmReturn_t Config::RunEnforceConfig(dcgmHandle_t pNvcmHandle)
         goto cleanup_local;
     }
 
-    result = m_dcgmOps->dcgmConfigEnforce(pNvcmHandle, mGroupId, stHandle);
+    result = m_dcgmOps.dcgmConfigEnforce(pNvcmHandle, mGroupId, stHandle);
 
     /**
      * Check for errors (if any)
@@ -522,7 +527,7 @@ cleanup_local:
     /* Destroy Status message */
     if (stHandle)
     {
-        result = m_dcgmOps->dcgmStatusDestroy(stHandle);
+        result = m_dcgmOps.dcgmStatusDestroy(stHandle);
         if (DCGM_ST_OK != result)
         {
             std::cout << "Error: Unable to destroy status handler. Return: " << errorString(result) << std::endl;
@@ -537,7 +542,7 @@ dcgmReturn_t Config::RunSetConfigWorkloadPowerProfile(dcgmHandle_t pNvcmHandle)
 {
     dcgmReturn_t result = DCGM_ST_OK;
 
-    result = m_dcgmOps->dcgmConfigSetWorkloadPowerProfile(pNvcmHandle, &mWorkloadPowerProfile);
+    result = m_dcgmOps.dcgmConfigSetWorkloadPowerProfile(pNvcmHandle, &mWorkloadPowerProfile);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to set workload power profile. Return:" << errorString(result) << std::endl;
@@ -787,7 +792,7 @@ std::string Config::HelperDisplayBool(unsigned int val)
  *****************************************************************************/
 
 /*****************************************************************************/
-SetConfig::SetConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+SetConfig::SetConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , configObj(std::move(obj))
 {
@@ -810,7 +815,7 @@ dcgmReturn_t SetConfig::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GetConfig::GetConfig(std::string hostname, Config obj, bool verbose, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GetConfig::GetConfig(std::string hostname, Config obj, bool verbose, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , configObj(std::move(obj))
     , verbose(verbose)
@@ -834,7 +839,7 @@ dcgmReturn_t GetConfig::DoExecuteConnected()
  *****************************************************************************
  *****************************************************************************/
 
-EnforceConfig::EnforceConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+EnforceConfig::EnforceConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , configObj(std::move(obj))
 {
@@ -857,7 +862,7 @@ dcgmReturn_t EnforceConfig::DoExecuteConnected()
 
 SetConfigWorkloadPowerProfile::SetConfigWorkloadPowerProfile(std::string hostname,
                                                              Config obj,
-                                                             DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                             DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , configObj(std::move(obj))
 {

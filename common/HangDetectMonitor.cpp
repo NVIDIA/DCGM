@@ -171,169 +171,154 @@ std::vector<std::pair<PidTidPair, HangDetectMonitor::TaskWatch>> HangDetectMonit
 {
     std::vector<std::pair<PidTidPair, TaskWatch>> tasksToUpdate;
 
-    // Check tasks and collect updates
     for (auto const &[pid, threads] : monitoredTasks)
     {
-        // Check the process itself if it was registered (empty thread set)
         if (threads.empty())
         {
-            PidTidPair key { pid, std::nullopt };
-            TaskWatch watch;
-
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                auto watchIt = m_taskWatches.find(key);
-                if (watchIt == m_taskWatches.end())
-                {
-                    // Initialize watch for this process
-                    log_debug("CheckTasks: Initializing new watch for process {}", pid);
-                    watch.checkInterval = m_defaultCheckInterval;
-                    watch.expiryTime    = m_defaultExpiryTime;
-                    watch.lastCheckTime = now - g_initialCheckOffset; // Force first check to happen quickly
-                    watch.hangStartTime = std::chrono::steady_clock::time_point(); // Initialize to zero
-                    watch.isHung        = false;
-                    watch.hasReported   = false;
-                    m_taskWatches.emplace(key, watch);
-                }
-                else
-                {
-                    watch = watchIt->second;
-                }
-            }
-
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.lastCheckTime) >= watch.checkInterval)
-            {
-                auto result = m_detector.IsHung(pid);
-
-                bool stateChanged = false;
-                if (result.has_value() && result.value() && !watch.isHung)
-                {
-                    if (watch.hangStartTime == std::chrono::steady_clock::time_point()) // First time we've seen it hung
-                    {
-                        watch.hangStartTime = now;
-                        stateChanged        = true;
-                        log_verbose("Process {} has started hanging", pid);
-                    }
-
-                    auto hangDuration = now - watch.hangStartTime;
-                    if (hangDuration >= watch.expiryTime)
-                    {
-                        watch.isHung      = true;
-                        watch.hasReported = false;
-                        stateChanged      = true;
-                        log_verbose("Process {} has become hung", pid);
-                    }
-                }
-                else if (result.has_value() && !result.value() && watch.isHung)
-                {
-                    watch.isHung        = false;
-                    watch.hasReported   = false; // Reset report tracking when no longer hung
-                    watch.hangStartTime = std::chrono::steady_clock::time_point(); // Reset hang start time
-                    stateChanged        = true;
-                    log_verbose("Process {} has recovered from hung state", pid);
-                }
-                else if (!result.has_value())
-                {
-                    log_verbose("Error checking hang state for process {}: {}", pid, result.error());
-                }
-
-                if (stateChanged)
-                {
-                    log_verbose("CheckTasks: State changed for process {}", pid);
-                    watch.lastCheckTime = now; // Only update when we're going to update the task
-                    tasksToUpdate.emplace_back(key, watch);
-                }
-                else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.lastCheckTime)
-                         >= watch.checkInterval)
-                {
-                    // No state change but it's time for a regular update
-                    watch.lastCheckTime = now; // Update the check time
-                    tasksToUpdate.emplace_back(key, watch);
-                }
-            }
+            UpdateOneMonitoredTask(pid, std::nullopt, now, tasksToUpdate);
         }
 
-        // Check threads
         for (pid_t tid : threads)
         {
-            PidTidPair key { pid, tid };
-            TaskWatch watch;
-
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                auto watchIt = m_taskWatches.find(key);
-                if (watchIt == m_taskWatches.end())
-                {
-                    // Initialize watch for this thread
-                    log_debug("CheckTasks: Initializing new watch for thread {}/{}", pid, tid);
-                    watch.checkInterval = m_defaultCheckInterval;
-                    watch.expiryTime    = m_defaultExpiryTime;
-                    watch.lastCheckTime = now - g_initialCheckOffset; // Force first check to happen quickly
-                    watch.hangStartTime = std::chrono::steady_clock::time_point(); // Initialize to zero
-                    watch.isHung        = false;
-                    watch.hasReported   = false;
-                    m_taskWatches.emplace(key, watch);
-                }
-                else
-                {
-                    watch = watchIt->second;
-                }
-            }
-
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.lastCheckTime) >= watch.checkInterval)
-            {
-                auto result = m_detector.IsHung(pid, tid);
-
-                bool stateChanged = false;
-                if (result.has_value() && *result && !watch.isHung)
-                {
-                    if (watch.hangStartTime == std::chrono::steady_clock::time_point()) // First time we've seen it hung
-                    {
-                        watch.hangStartTime = now;
-                        stateChanged        = true;
-                        log_verbose("Thread {}/{} has started hanging", pid, tid);
-                    }
-
-                    auto hangDuration = now - watch.hangStartTime;
-                    if (hangDuration >= watch.expiryTime)
-                    {
-                        watch.isHung      = true;
-                        watch.hasReported = false;
-                        stateChanged      = true;
-                        log_verbose("Thread {}/{} has become hung", pid, tid);
-                    }
-                }
-                else if (result.has_value() && !*result && watch.isHung)
-                {
-                    watch.isHung        = false;
-                    watch.hasReported   = false; // Reset report tracking when no longer hung
-                    watch.hangStartTime = std::chrono::steady_clock::time_point(); // Reset hang start time
-                    stateChanged        = true;
-                    log_verbose("Thread {}/{} has recovered from hung state", pid, tid);
-                }
-                else if (!result.has_value())
-                {
-                    log_verbose("Error checking hang state for thread {}/{}: {}", pid, tid, result.error());
-                }
-
-                if (stateChanged)
-                {
-                    log_verbose("CheckTasks: State changed for thread {}/{}", pid, tid);
-                    watch.lastCheckTime = now; // Only update when we're going to update the task
-                    tasksToUpdate.emplace_back(key, watch);
-                }
-                else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.lastCheckTime)
-                         >= watch.checkInterval)
-                {
-                    // No state change but it's time for a regular update
-                    watch.lastCheckTime = now; // Update the check time
-                    tasksToUpdate.emplace_back(key, watch);
-                }
-            }
+            UpdateOneMonitoredTask(pid, tid, now, tasksToUpdate);
         }
     }
 
     return tasksToUpdate;
+}
+
+/************************************************************************************/
+
+void HangDetectMonitor::UpdateOneMonitoredTask(pid_t pid,
+                                               std::optional<pid_t> tid,
+                                               std::chrono::steady_clock::time_point const &now,
+                                               std::vector<std::pair<PidTidPair, TaskWatch>> &tasksToUpdate)
+{
+    PidTidPair key { pid, tid };
+    TaskWatch watch;
+    bool const isThread = tid.has_value();
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto watchIt = m_taskWatches.find(key);
+        if (watchIt == m_taskWatches.end())
+        {
+            if (isThread)
+            {
+                log_debug("CheckTasks: Initializing new watch for thread {}/{}", pid, *tid);
+            }
+            else
+            {
+                log_debug("CheckTasks: Initializing new watch for process {}", pid);
+            }
+            watch.checkInterval = m_defaultCheckInterval;
+            watch.expiryTime    = m_defaultExpiryTime;
+            watch.lastCheckTime = now - g_initialCheckOffset;              // Force first check to happen quickly
+            watch.hangStartTime = std::chrono::steady_clock::time_point(); // Initialize to zero
+            watch.isHung        = false;
+            watch.hasReported   = false;
+            m_taskWatches.emplace(key, watch);
+        }
+        else
+        {
+            watch = watchIt->second;
+        }
+    }
+
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.lastCheckTime) < watch.checkInterval)
+    {
+        return;
+    }
+
+    auto result = isThread ? m_detector.IsHung(pid, *tid) : m_detector.IsHung(pid);
+
+    bool stateChanged = false;
+    if (result.has_value() && result.value() && !watch.isHung)
+    {
+        if (watch.hangStartTime == std::chrono::steady_clock::time_point()) // First time we've seen it hung
+        {
+            watch.hangStartTime = now;
+            stateChanged        = true;
+            if (isThread)
+            {
+                log_verbose("Thread {}/{} has started hanging", pid, *tid);
+            }
+            else
+            {
+                log_verbose("Process {} has started hanging", pid);
+            }
+        }
+
+        auto hangDuration = now - watch.hangStartTime;
+        if (hangDuration >= watch.expiryTime)
+        {
+            watch.isHung      = true;
+            watch.hasReported = false;
+            stateChanged      = true;
+            if (isThread)
+            {
+                log_verbose("Thread {}/{} has become hung", pid, *tid);
+            }
+            else
+            {
+                log_verbose("Process {} has become hung", pid);
+            }
+        }
+    }
+    else if (result.has_value() && !result.value())
+    {
+        bool const hangTimerWasSet = watch.hangStartTime != std::chrono::steady_clock::time_point();
+        watch.hangStartTime        = std::chrono::steady_clock::time_point(); // Reset hang start time
+        if (watch.isHung)
+        {
+            watch.isHung      = false;
+            watch.hasReported = false; // Reset report tracking when no longer hung
+            if (isThread)
+            {
+                log_verbose("Thread {}/{} has recovered from hung state", pid, *tid);
+            }
+            else
+            {
+                log_verbose("Process {} has recovered from hung state", pid);
+            }
+            stateChanged = true;
+        }
+        else if (hangTimerWasSet)
+        {
+            stateChanged = true;
+        }
+    }
+    else if (!result.has_value())
+    {
+        if (isThread)
+        {
+            log_verbose("Error checking hang state for thread {}/{}: {}", pid, *tid, result.error());
+        }
+        else
+        {
+            log_verbose("Error checking hang state for process {}: {}", pid, result.error());
+        }
+    }
+
+    if (stateChanged)
+    {
+        if (isThread)
+        {
+            log_verbose("CheckTasks: State changed for thread {}/{}", pid, *tid);
+        }
+        else
+        {
+            log_verbose("CheckTasks: State changed for process {}", pid);
+        }
+        watch.lastCheckTime = now; // Only update when we're going to update the task
+        tasksToUpdate.emplace_back(key, watch);
+    }
+    else if (std::chrono::duration_cast<std::chrono::milliseconds>(now - watch.lastCheckTime) >= watch.checkInterval)
+    {
+        // No state change but it's time for a regular update
+        watch.lastCheckTime = now; // Update the check time
+        tasksToUpdate.emplace_back(key, watch);
+    }
 }
 
 /************************************************************************************/

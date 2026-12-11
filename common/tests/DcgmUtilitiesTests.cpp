@@ -23,11 +23,13 @@
 #include <TempExecutable.hpp>
 #include <UserCredentials.hpp>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -37,6 +39,97 @@
 #include <vector>
 
 #include <catch2/catch_all.hpp>
+
+SCENARIO("Utils: scalar unit conversions preserve 64-bit values and sentinels")
+{
+    GIVEN("a frequency in Hz")
+    {
+        auto const [hz, mhz] = GENERATE(table<int64_t, int64_t>({
+            { 0, 0 },
+            { 1999999, 1 },
+            { -1999999, -1 },
+            { 3000000000000000LL, 3000000000LL },
+            { std::numeric_limits<int64_t>::min(), -9223372036854LL },
+            { DCGM_INT64_BLANK - 1, 9223372036854LL },
+            { DCGM_INT64_BLANK, DCGM_INT64_BLANK },
+            { DCGM_INT64_NOT_FOUND, DCGM_INT64_NOT_FOUND },
+            { DCGM_INT64_NOT_SUPPORTED, DCGM_INT64_NOT_SUPPORTED },
+            { DCGM_INT64_NOT_PERMISSIONED, DCGM_INT64_NOT_PERMISSIONED },
+        }));
+        CAPTURE(hz);
+        CHECK(DcgmNs::Utils::ConvertHzToMHz(hz) == mhz);
+    }
+
+    GIVEN("a ratio or FP64 sentinel")
+    {
+        auto const [ratio, percent] = GENERATE(table<double, int64_t>({
+            { 0.0, 0 },
+            { -0.12499999999999999, -12 },
+            { -0.125, -13 },
+            { -0.12500000000000003, -13 },
+            { 0.125, 13 },
+            { 30000000.0, 3000000000LL },
+            { DCGM_FP64_BLANK, DCGM_INT64_BLANK },
+            { DCGM_FP64_NOT_FOUND, DCGM_INT64_NOT_FOUND },
+            { DCGM_FP64_NOT_SUPPORTED, DCGM_INT64_NOT_SUPPORTED },
+            { DCGM_FP64_NOT_PERMISSIONED, DCGM_INT64_NOT_PERMISSIONED },
+            { std::numeric_limits<double>::quiet_NaN(), DCGM_INT64_BLANK },
+            { std::numeric_limits<double>::infinity(), DCGM_INT64_BLANK },
+            { -std::numeric_limits<double>::infinity(), DCGM_INT64_BLANK },
+            { -std::numeric_limits<double>::max(), DCGM_INT64_BLANK },
+            { -0x1p63 / 100.0, std::numeric_limits<int64_t>::min() },
+            { std::nextafter(-0x1p63 / 100.0, 0.0), std::numeric_limits<int64_t>::min() + 1024 },
+            { std::nextafter(-0x1p63 / 100.0, -std::numeric_limits<double>::infinity()), DCGM_INT64_BLANK },
+        }));
+        CAPTURE(ratio);
+        CHECK(DcgmNs::Utils::ConvertRatioToPercent(ratio) == percent);
+    }
+}
+
+SCENARIO("Utils: checked nonnegative double-to-int64 conversion")
+{
+    using DcgmNs::Utils::TryDoubleToNonnegativeInt64;
+    STATIC_REQUIRE(noexcept(TryDoubleToNonnegativeInt64(0.0)));
+
+    GIVEN("a finite value in the nonnegative int64 range")
+    {
+        auto const [value, expected] = GENERATE(table<double, int64_t>({
+            { 0.0, 0 },
+            { -0.0, 0 },
+            { std::numeric_limits<double>::denorm_min(), 0 },
+            { 0.5, 0 },
+            { 1.0, 1 },
+            { 1.5, 1 },
+            { 0x1.ffffffffffffep+62, 9223372036854773760LL },
+            { 0x1.fffffffffffffp+62, 9223372036854774784LL },
+        }));
+        CAPTURE(value);
+
+        THEN("conversion truncates the fractional part")
+        {
+            auto const result = TryDoubleToNonnegativeInt64(value);
+            REQUIRE(result.has_value());
+            CHECK(*result == expected);
+        }
+    }
+
+    GIVEN("a negative, nonfinite, or out-of-range value")
+    {
+        auto const value = GENERATE(-std::numeric_limits<double>::denorm_min(),
+                                    -1.0,
+                                    0x1p63,
+                                    std::numeric_limits<double>::max(),
+                                    std::numeric_limits<double>::infinity(),
+                                    -std::numeric_limits<double>::infinity(),
+                                    std::numeric_limits<double>::quiet_NaN());
+        CAPTURE(value);
+
+        THEN("conversion fails without casting the value")
+        {
+            CHECK_FALSE(TryDoubleToNonnegativeInt64(value).has_value());
+        }
+    }
+}
 
 TEST_CASE("Utils: GetMaxAge")
 {

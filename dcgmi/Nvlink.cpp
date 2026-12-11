@@ -114,11 +114,11 @@ constexpr auto NVLINK_ERROR_FIELD_IDS_BLACKWELL_OR_NEWER
 namespace
 {
 
-dcgmReturn_t ValidGpuId(DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t pDcgmHandle, unsigned int gpuId)
+dcgmReturn_t ValidGpuId(DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t pDcgmHandle, unsigned int gpuId)
 {
     std::array<unsigned int, DCGM_MAX_NUM_DEVICES> supportedGpuIds = { 0 };
     int supportedCount                                             = 0;
-    auto ret = dcgmOps->dcgmGetAllSupportedDevices(pDcgmHandle, supportedGpuIds.data(), &supportedCount);
+    auto ret = dcgmOps.dcgmGetAllSupportedDevices(pDcgmHandle, supportedGpuIds.data(), &supportedCount);
     if (ret != DCGM_ST_OK)
     {
         log_error("Failed to get all supported devices, ret: {}", ret);
@@ -136,7 +136,7 @@ dcgmReturn_t ValidGpuId(DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t pDcgmHandle,
 
     std::array<unsigned int, DCGM_MAX_NUM_DEVICES> allGpuIds = { 0 };
     int allGpusCount                                         = 0;
-    ret = dcgmOps->dcgmGetAllDevices(pDcgmHandle, allGpuIds.data(), &allGpusCount);
+    ret = dcgmOps.dcgmGetAllDevices(pDcgmHandle, allGpuIds.data(), &allGpusCount);
     if (ret != DCGM_ST_OK)
     {
         log_error("Failed to get all devices, ret: {}", ret);
@@ -158,7 +158,7 @@ dcgmReturn_t ValidGpuId(DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t pDcgmHandle,
 
 
 /************************************************************************************/
-Nvlink::Nvlink(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Nvlink::Nvlink(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -287,7 +287,7 @@ dcgmReturn_t Nvlink::DisplayNvLinkErrorCountsForGpu(dcgmHandle_t mNvcmHandle, un
 
     // Get chip architecture
     dcgmChipArchitecture_t chipArchitecture;
-    result = m_dcgmOps->dcgmGetGpuChipArchitecture(mNvcmHandle, gpuId, &chipArchitecture);
+    result = m_dcgmOps.dcgmGetGpuChipArchitecture(mNvcmHandle, gpuId, &chipArchitecture);
     if (result != DCGM_ST_OK)
     {
         std::cout << "Error: Unable to get chip architecture. Return : " << errorString(result) << std::endl;
@@ -302,7 +302,7 @@ dcgmReturn_t Nvlink::DisplayNvLinkErrorCountsForGpu(dcgmHandle_t mNvcmHandle, un
     // Add a field group
     dcgmFieldGrp_t fieldGroupId;
     result
-        = m_dcgmOps->dcgmFieldGroupCreate(mNvcmHandle, fieldIds.size(), fieldIds.data(), "dcgmi_nvlink", &fieldGroupId);
+        = m_dcgmOps.dcgmFieldGroupCreate(mNvcmHandle, fieldIds.size(), fieldIds.data(), "dcgmi_nvlink", &fieldGroupId);
     if (result != DCGM_ST_OK)
     {
         std::cout << "Error: Unable to add a nvlink field group. Return : " << errorString(result) << std::endl;
@@ -312,8 +312,8 @@ dcgmReturn_t Nvlink::DisplayNvLinkErrorCountsForGpu(dcgmHandle_t mNvcmHandle, un
 
     // RAII wrapper for destroying field group
     std::experimental::unique_resource raiiFieldGroup(
-        fieldGroupId, [mNvcmHandle, &result, &dcgmOps = m_dcgmOps](dcgmFieldGrp_t id) {
-            dcgmReturn_t r = dcgmOps->dcgmFieldGroupDestroy(mNvcmHandle, id);
+        fieldGroupId, [mNvcmHandle, &result, dcgmOps = m_dcgmOps](dcgmFieldGrp_t id) mutable {
+            dcgmReturn_t r = dcgmOps.dcgmFieldGroupDestroy(mNvcmHandle, id);
             if (r != DCGM_ST_OK)
             {
                 std::cout << "Error: Unable to remove a nvlink field group. Return : " << errorString(r) << std::endl;
@@ -327,7 +327,7 @@ dcgmReturn_t Nvlink::DisplayNvLinkErrorCountsForGpu(dcgmHandle_t mNvcmHandle, un
         });
 
     // Add watch for nvlink error count fields
-    result = m_dcgmOps->dcgmWatchFields(mNvcmHandle, (dcgmGpuGrp_t)DCGM_GROUP_ALL_GPUS, fieldGroupId, 1000000, 300, 0);
+    result = m_dcgmOps.dcgmWatchFields(mNvcmHandle, (dcgmGpuGrp_t)DCGM_GROUP_ALL_GPUS, fieldGroupId, 1000000, 300, 0);
     if (result != DCGM_ST_OK)
     {
         std::cout << "Error: Unable to add watch for nvlink error field collections. Return : " << errorString(result)
@@ -337,7 +337,7 @@ dcgmReturn_t Nvlink::DisplayNvLinkErrorCountsForGpu(dcgmHandle_t mNvcmHandle, un
     }
 
     // Wait for the fields to be updated
-    result = m_dcgmOps->dcgmUpdateAllFields(mNvcmHandle, 1);
+    result = m_dcgmOps.dcgmUpdateAllFields(mNvcmHandle, 1);
     if (result != DCGM_ST_OK)
     {
         std::cout << "Error Updating the nvlink error count fields. Return: " << errorString(result) << std::endl;
@@ -355,7 +355,7 @@ dcgmReturn_t Nvlink::DisplayNvLinkErrorCountsForGpu(dcgmHandle_t mNvcmHandle, un
     // Get the latest values of the fields for the requested gpu Id
     auto valuesRaw = MakeUniqueZero<dcgmFieldValue_v1>(fieldIds.size());
     std::span<dcgmFieldValue_v1> values(valuesRaw.get(), fieldIds.size());
-    result = m_dcgmOps->dcgmGetLatestValuesForFields(
+    result = m_dcgmOps.dcgmGetLatestValuesForFields(
         mNvcmHandle, gpuId, const_cast<unsigned short *>(fieldIds.data()), fieldIds.size(), values.data());
     if (result != DCGM_ST_OK)
     {
@@ -481,7 +481,7 @@ dcgmReturn_t Nvlink::DisplayNvLinkLinkStatus(dcgmHandle_t dcgmHandle, bool showE
     memset(&linkStatus, 0, sizeof(linkStatus));
     linkStatus.version = dcgmNvLinkStatus_version5;
 
-    result = m_dcgmOps->dcgmGetNvLinkLinkStatus(dcgmHandle, &linkStatus);
+    result = m_dcgmOps.dcgmGetNvLinkLinkStatus(dcgmHandle, &linkStatus);
 
     if (result != DCGM_ST_OK)
     {
@@ -567,7 +567,7 @@ dcgmReturn_t Nvlink::DisplayNvLinkLinkStatus(dcgmHandle_t dcgmHandle, bool showE
 GetGpuNvlinkErrorCounts::GetGpuNvlinkErrorCounts(std::string hostname,
                                                  unsigned int gpuId,
                                                  bool json,
-                                                 DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                 DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mNvlinkObj(dcgmOps)
 {
@@ -582,7 +582,7 @@ dcgmReturn_t GetGpuNvlinkErrorCounts::DoExecuteConnected()
 }
 
 
-GetNvLinkLinkStatuses::GetNvLinkLinkStatuses(std::string hostname, bool showEntityIds, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GetNvLinkLinkStatuses::GetNvLinkLinkStatuses(std::string hostname, bool showEntityIds, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mNvlinkObj(dcgmOps)
     , mShowEntityIds(showEntityIds)

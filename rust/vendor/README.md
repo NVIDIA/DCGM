@@ -1,1 +1,1 @@
-To update the vendored crate versions, run scripts/update-vendored-crates
+To update the vendored crate versions, run scripts/cargo/update-vendored-crates

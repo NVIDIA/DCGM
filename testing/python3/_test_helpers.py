@@ -12,9 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from functools import wraps
+import os
+import tempfile
 # pylint: disable=no-name-in-module
-from test_utils import skip_test
+from test_utils import skip_test, worker_unique_path
 import logger
+
+
+def with_diag_log_hostengine_args():
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            if logger.log_dir is None:
+                skip_test("Diagnostic logfile placement requires test logging")
+            log_dir = os.path.abspath(logger.log_dir)
+            home_dir = tempfile.mkdtemp(
+                prefix="diag_filename_home_", dir=log_dir)
+            kwargs["heArgs"] = ["--log-filename", os.path.join(
+                log_dir, worker_unique_path("diag_filename_hostengine.log")),
+                "--home-dir", home_dir]
+            kwargs["diagHomeDir"] = home_dir
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
 
 MOCK_MSG = "mock not installed. Please run \"pip install mock\""
 

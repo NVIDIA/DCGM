@@ -18,19 +18,22 @@
  * Expected YAML File Format:
  *
  * The on-disk schema consists of two top-level keys:
- *   - schema_version: integer written by SerializeToYaml (currently 1).
+ *   - schema_version: major/minor map written by SerializeToYaml (currently 2.0).
  *     LoadPolicies rejects files whose schema_version exceeds CURRENT_SCHEMA_VERSION
  *     and logs a migration notice for older versions.
  *   - policies: sequence of policy entries (see below).
  *
- * schema_version: 1                      # Written by SerializeToYaml; must appear before policies
+ * schema_version:                        # Written by SerializeToYaml when saving policies
+ *   major: 2
+ *   minor: 0
  * policies:
  *   - fieldId: 150                           # DCGM field ID (DCGM_FI_DEV_GPU_TEMP)
  *     name: "GPU Temperature Warning"        # Human-readable policy name
  *     operator: "GREATER_THAN"               # Comparison operator
  *     threshold: 85.0                        # Threshold value
- *     entities:                              # Empty = all GPUs for now
- *       - { entityGroupId: 1, entityId: 0 }
+ *     entities:
+ *       GPU:
+ *         componentUuids: ["GPU-..."]
  *     channels: ["CONSOLE", "FILE"]          # Notification channels
  *     status: "ENABLED"                      # ENABLED or DISABLED
  *     rateLimitSeconds: 60                   # Minimum seconds between notifications
@@ -39,7 +42,9 @@
  *     name: "Power Limit Exceeded"
  *     operator: "GREATER_THAN"
  *     threshold: 300.0
- *     entities: []                           # Empty = all GPUs for now
+ *     entities:
+ *       GPU:
+ *         all: true
  *     channels: ["CONSOLE", "CALLBACK"]
  *     status: "ENABLED"
  *     rateLimitSeconds: 30
@@ -55,26 +60,40 @@
 #include "DcgmPolicyRegistry.h"
 #include "DcgmPolicyUtils.h"
 
+#include <DcgmCoreProxy.h>
+#include <DcgmSettings.h>
 #include <DcgmStringHelpers.h>
 #include <Defer.hpp>
+#include <FileHandle.hpp>
 
 #include <DcgmLogging.h>
 
+#include <boost/iostreams/device/file_descriptor.hpp>
+#include <boost/iostreams/restrict.hpp>
+#include <boost/iostreams/stream.hpp>
 #include <dcgm_fields.h>
 #include <fmt/format.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <iterator>
 #include <limits>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
+#include <utility>
+
+namespace io = boost::iostreams;
 
 // Default config path following Linux FHS (package name: datacenter-gpu-manager-4)
 static constexpr std::string_view DEFAULT_CONFIG_PATH = "/etc/datacenter-gpu-manager-4/policies.yaml";
@@ -83,8 +102,14 @@ static constexpr std::string_view DEFAULT_CONFIG_PATH = "/etc/datacenter-gpu-man
 static constexpr std::array<std::string_view, 2> ALLOWED_DIRECTORIES
     = { "/etc/datacenter-gpu-manager-4/", "/var/log/nvidia-dcgm/" };
 
+struct PolicySchemaVersion
+{
+    unsigned int major;
+    unsigned int minor;
+};
+
 // Current schema version for YAML files (for upgrade/downgrade support)
-static constexpr int CURRENT_SCHEMA_VERSION = 1;
+static constexpr PolicySchemaVersion CURRENT_SCHEMA_VERSION { .major = 2, .minor = 0 };
 
 // File permissions for policy files (owner read/write only)
 static constexpr mode_t FILE_PERMISSIONS = 0600;
@@ -99,18 +124,29 @@ static constexpr std::string_view ALLOWED_DIRS_ENV = "DCGM_POLICY_ALLOWED_DIRS";
 static constexpr std::size_t MAX_CONFIG_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
 
 // YAML key names — shared between ParseYamlFile (read) and SerializeToYaml (write)
-static constexpr std::string_view YAML_KEY_SCHEMA_VERSION = "schema_version";
-static constexpr std::string_view YAML_KEY_POLICIES       = "policies";
-static constexpr std::string_view YAML_KEY_FIELD_ID       = "fieldId";
-static constexpr std::string_view YAML_KEY_NAME           = "name";
-static constexpr std::string_view YAML_KEY_OPERATOR       = "operator";
-static constexpr std::string_view YAML_KEY_THRESHOLD      = "threshold";
-static constexpr std::string_view YAML_KEY_ENTITIES       = "entities";
-static constexpr std::string_view YAML_KEY_ENTITY_GROUP   = "entityGroupId";
-static constexpr std::string_view YAML_KEY_ENTITY_ID      = "entityId";
-static constexpr std::string_view YAML_KEY_CHANNELS       = "channels";
-static constexpr std::string_view YAML_KEY_STATUS         = "status";
-static constexpr std::string_view YAML_KEY_RATE_LIMIT     = "rateLimitSeconds";
+static constexpr std::string_view YAML_KEY_SCHEMA_VERSION  = "schema_version";
+static constexpr std::string_view YAML_KEY_VERSION_MAJOR   = "major";
+static constexpr std::string_view YAML_KEY_VERSION_MINOR   = "minor";
+static constexpr std::string_view YAML_KEY_POLICIES        = "policies";
+static constexpr std::string_view YAML_KEY_FIELD_ID        = "fieldId";
+static constexpr std::string_view YAML_KEY_NAME            = "name";
+static constexpr std::string_view YAML_KEY_OPERATOR        = "operator";
+static constexpr std::string_view YAML_KEY_THRESHOLD       = "threshold";
+static constexpr std::string_view YAML_KEY_ENTITIES        = "entities";
+static constexpr std::string_view YAML_KEY_GPU             = "GPU";
+static constexpr std::string_view YAML_KEY_ALL             = "all";
+static constexpr std::string_view YAML_KEY_COMPONENT_UUIDS = "componentUuids";
+static constexpr std::string_view YAML_KEY_ENTITY_GROUP    = "entityGroupId";
+static constexpr std::string_view YAML_KEY_COMPONENT_UUID  = "componentUuid";
+static constexpr std::string_view YAML_KEY_CHANNELS        = "channels";
+static constexpr std::string_view YAML_KEY_STATUS          = "status";
+static constexpr std::string_view YAML_KEY_RATE_LIMIT      = "rateLimitSeconds";
+
+// Top-level violation_file block: global settings for the FILE notification channel
+static constexpr std::string_view YAML_KEY_VIOLATION_FILE             = "violation_file";
+static constexpr std::string_view YAML_KEY_VIOLATION_FILE_PATH        = "path";
+static constexpr std::string_view YAML_KEY_VIOLATION_FILE_MAX_BYTES   = "max_size_bytes";
+static constexpr std::string_view YAML_KEY_VIOLATION_FILE_MAX_BACKUPS = "max_backups";
 
 /*****************************************************************************/
 DcgmPolicyPersistence::DcgmPolicyPersistence(DcgmPolicyRegistry &registry, std::filesystem::path configFilePath)
@@ -219,7 +255,87 @@ dcgmReturn_t DcgmPolicyPersistence::SetConfigPath(std::filesystem::path const &p
 }
 
 /*****************************************************************************/
-dcgmReturn_t DcgmPolicyPersistence::LoadPolicies(bool rejectEmptyPoliciesSequence)
+dcgmReturn_t DcgmPolicyPersistence::ValidateViolationFilePath(std::filesystem::path const &path) const
+{
+    return ValidatePath(path);
+}
+
+/*****************************************************************************/
+DcgmPolicyViolationFileYamlSettings DcgmPolicyPersistence::GetViolationFileYamlSettings() const
+{
+    return m_violationFileYaml;
+}
+
+/*****************************************************************************/
+void DcgmPolicyPersistence::SetViolationFileYamlSettings(DcgmPolicyViolationFileYamlSettings settings)
+{
+    m_violationFileYaml = std::move(settings);
+}
+
+/*****************************************************************************/
+void DcgmPolicyPersistence::ParseViolationFileNode(YAML::Node const &root)
+{
+    m_violationFileYaml = {};
+
+    YAML::Node const node = root[YAML_KEY_VIOLATION_FILE.data()];
+    if (!node || !node.IsMap())
+    {
+        return;
+    }
+
+    // Each setting is read independently so one bad value does not discard the others.
+    try
+    {
+        if (YAML::Node const pathNode = node[YAML_KEY_VIOLATION_FILE_PATH.data()]; pathNode)
+        {
+            auto const path = pathNode.as<std::string>();
+            if (path.empty())
+            {
+                log_warning("Ignoring empty {}.{}", YAML_KEY_VIOLATION_FILE, YAML_KEY_VIOLATION_FILE_PATH);
+            }
+            else
+            {
+                m_violationFileYaml.path = std::filesystem::path(path);
+            }
+        }
+    }
+    catch (std::exception const &e)
+    {
+        log_warning("Ignoring malformed {}.{}: {}", YAML_KEY_VIOLATION_FILE, YAML_KEY_VIOLATION_FILE_PATH, e.what());
+    }
+
+    try
+    {
+        if (YAML::Node const bytesNode = node[YAML_KEY_VIOLATION_FILE_MAX_BYTES.data()]; bytesNode)
+        {
+            m_violationFileYaml.maxBytes = bytesNode.as<std::size_t>();
+        }
+    }
+    catch (std::exception const &e)
+    {
+        log_warning(
+            "Ignoring malformed {}.{}: {}", YAML_KEY_VIOLATION_FILE, YAML_KEY_VIOLATION_FILE_MAX_BYTES, e.what());
+    }
+
+    try
+    {
+        if (YAML::Node const backupsNode = node[YAML_KEY_VIOLATION_FILE_MAX_BACKUPS.data()]; backupsNode)
+        {
+            auto const backups             = backupsNode.as<unsigned int>();
+            m_violationFileYaml.maxBackups = std::min(backups, DcgmPolicyUtils::VIOLATION_FILE_MAX_BACKUPS_LIMIT);
+        }
+    }
+    catch (std::exception const &e)
+    {
+        log_warning(
+            "Ignoring malformed {}.{}: {}", YAML_KEY_VIOLATION_FILE, YAML_KEY_VIOLATION_FILE_MAX_BACKUPS, e.what());
+    }
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmPolicyPersistence::LoadPolicies(bool rejectEmptyPoliciesSequence,
+                                                 DcgmPolicyParseStats *parseStats,
+                                                 DcgmCoreProxy *coreProxy)
 {
     // Resolve and validate the target path
     std::filesystem::path filePath = GetConfigPath();
@@ -234,7 +350,7 @@ dcgmReturn_t DcgmPolicyPersistence::LoadPolicies(bool rejectEmptyPoliciesSequenc
 
     // Parse YAML into a local vector first — no registry interaction until we have a complete set
     std::vector<DcgmPolicy> parsed;
-    ret = ParseYamlFile(filePath, parsed, rejectEmptyPoliciesSequence);
+    ret = ParseYamlFile(filePath, parsed, rejectEmptyPoliciesSequence, parseStats, coreProxy);
     if (ret != DCGM_ST_OK)
     {
         log_error("Failed to parse YAML file: {}", filePath.native());
@@ -300,12 +416,162 @@ dcgmReturn_t DcgmPolicyPersistence::SavePolicies()
     return DCGM_ST_OK;
 }
 
+namespace
+{
+dcgmReturn_t AddGpuEntity(std::string_view policyName,
+                          std::string const &componentUuid,
+                          std::vector<DcgmPolicyEntity> &entities,
+                          DcgmCoreProxy *coreProxy)
+{
+    std::array<char, NVML_DEVICE_UUID_V2_BUFFER_SIZE> uuid {};
+    if (componentUuid.empty() || componentUuid.size() >= uuid.size())
+    {
+        log_error("Policy '{}' entity has an empty or too long component UUID", policyName);
+        return DCGM_ST_BADPARAM;
+    }
+    std::ranges::copy(componentUuid, uuid.begin());
+
+    dcgm_field_eid_t entityId = DCGM_ENTITY_ID_BAD;
+    if (coreProxy != nullptr)
+    {
+        auto resolvedEntityId = DcgmPolicyUtils::GetEntityId(*coreProxy, DCGM_FE_GPU, componentUuid);
+        if (!resolvedEntityId.has_value())
+        {
+            return resolvedEntityId.error();
+        }
+        entityId = resolvedEntityId->value_or(DCGM_ENTITY_ID_BAD);
+    }
+
+    entities.push_back({ .entityGroupId = DCGM_FE_GPU, .entityId = entityId, .componentUuid = uuid });
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t ParseFlatEntities(std::string_view policyName,
+                               YAML::Node const &entitiesNode,
+                               std::vector<DcgmPolicyEntity> &entities,
+                               DcgmCoreProxy *coreProxy)
+{
+    for (auto const &entityNode : entitiesNode)
+    {
+        auto const entityGroupId = entityNode[YAML_KEY_ENTITY_GROUP.data()].as<unsigned int>();
+        if (entityGroupId != DCGM_FE_GPU)
+        {
+            log_error("Unsupported policy entity group {}", entityGroupId);
+            return DCGM_ST_BADPARAM;
+        }
+
+        if (!entityNode[YAML_KEY_COMPONENT_UUID.data()].IsDefined())
+        {
+            log_error("Policy '{}' entity is missing componentUuid", policyName);
+            return DCGM_ST_BADPARAM;
+        }
+
+        auto const componentUuid = entityNode[YAML_KEY_COMPONENT_UUID.data()].as<std::string>();
+        if (auto const ret = AddGpuEntity(policyName, componentUuid, entities, coreProxy); ret != DCGM_ST_OK)
+        {
+            return ret;
+        }
+    }
+
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t ParseGroupedEntities(std::string_view policyName,
+                                  YAML::Node const &entitiesNode,
+                                  std::vector<DcgmPolicyEntity> &entities,
+                                  DcgmCoreProxy *coreProxy)
+{
+    YAML::Node const gpuSelector = entitiesNode[YAML_KEY_GPU.data()];
+    if (entitiesNode.size() != 1 || !gpuSelector.IsDefined())
+    {
+        log_error("Policy '{}' entities must contain only the GPU group", policyName);
+        return DCGM_ST_BADPARAM;
+    }
+    if (!gpuSelector.IsMap())
+    {
+        log_error("Policy '{}' GPU selector must be a map", policyName);
+        return DCGM_ST_BADPARAM;
+    }
+
+    YAML::Node const allNode            = gpuSelector[YAML_KEY_ALL.data()];
+    YAML::Node const componentUuidsNode = gpuSelector[YAML_KEY_COMPONENT_UUIDS.data()];
+    bool const hasAll                   = allNode.IsDefined();
+    bool const hasComponentUuids        = componentUuidsNode.IsDefined();
+    if (gpuSelector.size() != 1 || hasAll == hasComponentUuids)
+    {
+        log_error("Policy '{}' GPU selector must specify exactly one of 'all' or 'componentUuids'", policyName);
+        return DCGM_ST_BADPARAM;
+    }
+
+    if (hasAll)
+    {
+        // Require an unquoted YAML 1.2 boolean true; as<bool>() would also accept "true", yes, on, etc.
+        static constexpr std::array<std::string_view, 3> trueSpellings { "true", "True", "TRUE" };
+        if (!allNode.IsScalar() || allNode.Tag() != "?" || !std::ranges::contains(trueSpellings, allNode.Scalar()))
+        {
+            log_error("Policy '{}' GPU selector 'all' must be the boolean true", policyName);
+            return DCGM_ST_BADPARAM;
+        }
+        return DCGM_ST_OK;
+    }
+
+    if (!componentUuidsNode.IsSequence() || componentUuidsNode.size() == 0
+        || componentUuidsNode.size() > DCGM_MAX_NUM_DEVICES)
+    {
+        log_error("Policy '{}' componentUuids must be a non-empty sequence with at most {} entries",
+                  policyName,
+                  DCGM_MAX_NUM_DEVICES);
+        return DCGM_ST_BADPARAM;
+    }
+
+    std::unordered_set<std::string> componentUuids;
+    for (auto const &componentUuidNode : componentUuidsNode)
+    {
+        auto componentUuid = componentUuidNode.as<std::string>();
+        if (!componentUuids.insert(componentUuid).second)
+        {
+            log_error("Policy '{}' contains duplicate component UUID '{}'", policyName, componentUuid);
+            return DCGM_ST_BADPARAM;
+        }
+        if (auto const ret = AddGpuEntity(policyName, componentUuid, entities, coreProxy); ret != DCGM_ST_OK)
+        {
+            return ret;
+        }
+    }
+
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t ParseEntities(std::string_view policyName,
+                           YAML::Node const &entitiesNode,
+                           std::vector<DcgmPolicyEntity> &entities,
+                           DcgmCoreProxy *coreProxy)
+{
+    if (!entitiesNode.IsDefined())
+    {
+        return DCGM_ST_OK;
+    }
+    if (entitiesNode.IsSequence())
+    {
+        return ParseFlatEntities(policyName, entitiesNode, entities, coreProxy);
+    }
+    if (entitiesNode.IsMap())
+    {
+        return ParseGroupedEntities(policyName, entitiesNode, entities, coreProxy);
+    }
+
+    log_error("Policy '{}' entities must be a grouped map or legacy sequence", policyName);
+    return DCGM_ST_BADPARAM;
+}
+} // namespace
+
 /*****************************************************************************/
-dcgmReturn_t DcgmPolicyPersistence::ParsePolicyNode(YAML::Node const &node, DcgmPolicy &policy)
+dcgmReturn_t DcgmPolicyPersistence::ParsePolicyNode(YAML::Node const &node,
+                                                    DcgmPolicy &policy,
+                                                    DcgmCoreProxy *coreProxy)
 {
     int fieldId      = node[YAML_KEY_FIELD_ID.data()].as<int>();
     std::string name = node[YAML_KEY_NAME.data()].as<std::string>();
-    double threshold = node[YAML_KEY_THRESHOLD.data()].as<double>();
 
     if (fieldId < 0 || fieldId > std::numeric_limits<unsigned short>::max())
     {
@@ -322,28 +588,25 @@ dcgmReturn_t DcgmPolicyPersistence::ParsePolicyNode(YAML::Node const &node, Dcgm
         return DCGM_ST_BADPARAM;
     }
 
-    std::vector<dcgmGroupEntityPair_t> entities;
-    YAML::Node const entitiesNode = node[YAML_KEY_ENTITIES.data()];
-    if (entitiesNode.IsDefined() && !entitiesNode.IsSequence())
+    double threshold               = 0.0;
+    YAML::Node const thresholdNode = node[YAML_KEY_THRESHOLD.data()];
+    if (thresholdNode.IsDefined())
     {
-        log_error("Skipping policy '{}': entities must be a sequence", name);
+        threshold = thresholdNode.as<double>();
+    }
+    else if (*opOpt != DCGM_POLICY_OP_CHANGED)
+    {
+        log_error("Skipping policy '{}': threshold is required for operator '{}'",
+                  name,
+                  node[YAML_KEY_OPERATOR.data()].as<std::string>());
         return DCGM_ST_BADPARAM;
     }
 
-    if (entitiesNode.IsDefined())
+    std::vector<DcgmPolicyEntity> entities;
+    YAML::Node const entitiesNode = node[YAML_KEY_ENTITIES.data()];
+    if (auto const ret = ParseEntities(name, entitiesNode, entities, coreProxy); ret != DCGM_ST_OK)
     {
-        for (auto const &entityNode : entitiesNode)
-        {
-            auto const entityGroupId = entityNode[YAML_KEY_ENTITY_GROUP.data()].as<unsigned int>();
-            auto const entityId      = entityNode[YAML_KEY_ENTITY_ID.data()].as<unsigned int>();
-            if (entityGroupId != DCGM_FE_GPU)
-            {
-                log_error("Unsupported policy entity group {}", entityGroupId);
-                return DCGM_ST_BADPARAM;
-            }
-            entities.push_back({ .entityGroupId = static_cast<dcgm_field_entity_group_t>(entityGroupId),
-                                 .entityId      = static_cast<dcgm_field_eid_t>(entityId) });
-        }
+        return ret;
     }
 
     // Validate and map channel strings; collapse into a bitmask
@@ -365,9 +628,19 @@ dcgmReturn_t DcgmPolicyPersistence::ParsePolicyNode(YAML::Node const &node, Dcgm
         return DCGM_ST_BADPARAM;
     }
 
-    dcgmPolicyState_t state = (node[YAML_KEY_STATUS.data()].as<std::string>() == "ENABLED")
-                                  ? DCGM_POLICY_STATE_ENABLED
-                                  : DCGM_POLICY_STATE_DISABLED;
+    // Default to ENABLED only when status is omitted; a present but malformed value still throws.
+    std::string status { DcgmPolicyUtils::POLICY_STATUS_ENABLED };
+    if (YAML::Node const statusNode = node[YAML_KEY_STATUS.data()]; statusNode.IsDefined())
+    {
+        status = statusNode.as<std::string>();
+    }
+    if (status != DcgmPolicyUtils::POLICY_STATUS_ENABLED && status != DcgmPolicyUtils::POLICY_STATUS_DISABLED)
+    {
+        log_error("Skipping policy '{}': unknown status '{}'", name, status);
+        return DCGM_ST_BADPARAM;
+    }
+    dcgmPolicyState_t const state
+        = status == DcgmPolicyUtils::POLICY_STATUS_ENABLED ? DCGM_POLICY_STATE_ENABLED : DCGM_POLICY_STATE_DISABLED;
     // Default to 60s when rateLimitSeconds is omitted so older/hand-crafted configs keep loading.
     long long parsedRateLimit = 0;
     try
@@ -395,56 +668,130 @@ dcgmReturn_t DcgmPolicyPersistence::ParsePolicyNode(YAML::Node const &node, Dcgm
 }
 
 /*****************************************************************************/
+namespace
+{
+void SetParseStats(DcgmPolicyParseStats *parseStats, unsigned int parsedCount, unsigned int skippedCount)
+{
+    if (parseStats != nullptr)
+    {
+        parseStats->parsedCount  = parsedCount;
+        parseStats->skippedCount = skippedCount;
+    }
+}
+} // namespace
+
+/*****************************************************************************/
 dcgmReturn_t DcgmPolicyPersistence::ParseYamlFile(std::filesystem::path const &filePath,
                                                   std::vector<DcgmPolicy> &policies,
-                                                  bool rejectEmptyPoliciesSequence)
+                                                  bool rejectEmptyPoliciesSequence,
+                                                  DcgmPolicyParseStats *parseStats,
+                                                  DcgmCoreProxy *coreProxy)
 {
     policies.clear();
     std::vector<DcgmPolicy> parsedPolicies;
-    std::error_code ec;
+    SetParseStats(parseStats, 0, 0);
 
-    // Guard against missing files, symlinks, and oversized inputs before parsing
-    if (!std::filesystem::exists(filePath, ec))
+    // Open once and validate the descriptor so the object we check is the object we parse.
+    // O_NOFOLLOW rejects a symlink final component; O_NONBLOCK keeps a FIFO from blocking.
+    int const fd = open(filePath.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
     {
-        log_debug("Config file does not exist: {}", filePath.native());
+        if (errno == ENOENT)
+        {
+            log_debug("Config file does not exist: {}", filePath.native());
+        }
+        else
+        {
+            log_error("Failed to open config file {} (errno: {})", filePath.native(), errno);
+        }
         return DCGM_ST_FILE_IO_ERROR;
     }
-    if (std::filesystem::is_symlink(filePath, ec))
+    DcgmNs::Utils::FileHandle const file(fd);
+
+    struct stat st = {};
+    if (fstat(file.Get(), &st) != 0 || !S_ISREG(st.st_mode))
     {
-        log_error("Config path must not be a symlink: {}", filePath.native());
+        log_error("Config path is not a regular file: {}", filePath.native());
         return DCGM_ST_FILE_IO_ERROR;
     }
-    auto fileSize = std::filesystem::file_size(filePath, ec);
-    if (ec)
+
+    int const flags = fcntl(file.Get(), F_GETFL);
+    if (flags < 0 || fcntl(file.Get(), F_SETFL, flags & ~O_NONBLOCK) != 0)
     {
-        log_error("Failed to read config file size {}: {}", filePath.native(), ec.message());
+        log_error("Failed to clear non-blocking mode for config file {} (errno: {})", filePath.native(), errno);
         return DCGM_ST_FILE_IO_ERROR;
     }
-    if (fileSize > MAX_CONFIG_FILE_SIZE)
-    {
-        log_error("Config file too large ({} bytes): {}", fileSize, filePath.native());
-        return DCGM_ST_BADPARAM;
-    }
+
+    // Allow one byte past the limit so an oversized file is detected after parsing rather than silently truncated.
+    auto constexpr maxSize = static_cast<std::streamoff>(MAX_CONFIG_FILE_SIZE);
+    io::stream<io::restriction<io::file_descriptor_source>> istream(
+        io::file_descriptor_source(file.Get(), io::never_close_handle), 0, maxSize + 1);
 
     try
     {
-        YAML::Node root = YAML::LoadFile(filePath.native());
-
-        // Check schema version for compatibility
-        int schemaVersion = root[YAML_KEY_SCHEMA_VERSION.data()].as<int>(1);
-        if (schemaVersion > CURRENT_SCHEMA_VERSION)
+        YAML::Node root = YAML::Load(istream);
+        // Load stops after the first document; drain the rest so the limit applies to the whole file.
+        istream.clear();
+        istream.ignore(std::numeric_limits<std::streamsize>::max());
+        istream.clear();
+        if (istream.tellg() > maxSize)
         {
-            log_error("Config file schema version {} is newer than supported version {}. "
-                      "Please upgrade DCGM to read this file.",
-                      schemaVersion,
-                      CURRENT_SCHEMA_VERSION);
+            log_error("Config file too large: {}", filePath.native());
             return DCGM_ST_BADPARAM;
         }
-        if (schemaVersion < CURRENT_SCHEMA_VERSION)
+
+        // Check schema version for compatibility. Scalar versions remain readable for backward compatibility.
+        auto schemaVersion           = CURRENT_SCHEMA_VERSION;
+        auto const schemaVersionNode = root[YAML_KEY_SCHEMA_VERSION.data()];
+        if (schemaVersionNode)
         {
-            log_info("Migrating config file from schema version {} to {}", schemaVersion, CURRENT_SCHEMA_VERSION);
-            // Future: Add migration logic here when schema changes
+            if (schemaVersionNode.IsScalar())
+            {
+                schemaVersion.major = schemaVersionNode.as<unsigned int>();
+                schemaVersion.minor = 0;
+            }
+            else if (schemaVersionNode.IsMap() && schemaVersionNode[YAML_KEY_VERSION_MAJOR.data()]
+                     && schemaVersionNode[YAML_KEY_VERSION_MINOR.data()])
+            {
+                schemaVersion.major = schemaVersionNode[YAML_KEY_VERSION_MAJOR.data()].as<unsigned int>();
+                schemaVersion.minor = schemaVersionNode[YAML_KEY_VERSION_MINOR.data()].as<unsigned int>();
+            }
+            else
+            {
+                log_error("Config file schema version must contain integer '{}' and '{}' components",
+                          YAML_KEY_VERSION_MAJOR,
+                          YAML_KEY_VERSION_MINOR);
+                return DCGM_ST_BADPARAM;
+            }
         }
+
+        bool const isNewer = schemaVersion.major > CURRENT_SCHEMA_VERSION.major
+                             || (schemaVersion.major == CURRENT_SCHEMA_VERSION.major
+                                 && schemaVersion.minor > CURRENT_SCHEMA_VERSION.minor);
+        if (isNewer)
+        {
+            log_error("Config file schema version {}.{} is newer than supported version {}.{}. "
+                      "Please upgrade DCGM to read this file.",
+                      schemaVersion.major,
+                      schemaVersion.minor,
+                      CURRENT_SCHEMA_VERSION.major,
+                      CURRENT_SCHEMA_VERSION.minor);
+            return DCGM_ST_BADPARAM;
+        }
+        bool const isOlder = schemaVersion.major < CURRENT_SCHEMA_VERSION.major
+                             || (schemaVersion.major == CURRENT_SCHEMA_VERSION.major
+                                 && schemaVersion.minor < CURRENT_SCHEMA_VERSION.minor);
+        if (isOlder)
+        {
+            log_info("Migrating config file from schema version {}.{} to {}.{}",
+                     schemaVersion.major,
+                     schemaVersion.minor,
+                     CURRENT_SCHEMA_VERSION.major,
+                     CURRENT_SCHEMA_VERSION.minor);
+        }
+
+        // Read before the no-policies early return; the log block is independent of any policies.
+        ParseViolationFileNode(root);
 
         if (!root[YAML_KEY_POLICIES.data()])
         {
@@ -468,15 +815,15 @@ dcgmReturn_t DcgmPolicyPersistence::ParseYamlFile(std::filesystem::path const &f
         }
 
         // Parse each policy node; skip invalid entries and track counts for summary
-        int parsedCount  = 0;
-        int skippedCount = 0;
+        unsigned int parsedCount  = 0;
+        unsigned int skippedCount = 0;
         for (auto const &node : root[YAML_KEY_POLICIES.data()])
         {
             DcgmPolicy policy;
             dcgmReturn_t parseRet = DCGM_ST_BADPARAM;
             try
             {
-                parseRet = ParsePolicyNode(node, policy);
+                parseRet = ParsePolicyNode(node, policy, coreProxy);
             }
             catch (YAML::Exception const &e)
             {
@@ -500,11 +847,13 @@ dcgmReturn_t DcgmPolicyPersistence::ParseYamlFile(std::filesystem::path const &f
 
         if (skippedCount > 0)
         {
+            SetParseStats(parseStats, parsedCount, skippedCount);
             log_error("Policy parse summary: {} parsed, {} skipped — refusing to load file", parsedCount, skippedCount);
             return DCGM_ST_BADPARAM;
         }
 
-        log_debug("Policy parse summary: {} parsed", parsedCount);
+        SetParseStats(parseStats, parsedCount, 0);
+        log_debug("Policy parse summary: {} parsed, {} skipped", parsedCount, skippedCount);
 
         policies = std::move(parsedPolicies);
         return DCGM_ST_OK;
@@ -532,7 +881,35 @@ dcgmReturn_t DcgmPolicyPersistence::SerializeToYaml(DcgmPolicy const *first,
 
         // Write top-level map with schema version and policies sequence
         out << YAML::BeginMap;
-        out << YAML::Key << YAML_KEY_SCHEMA_VERSION.data() << YAML::Value << CURRENT_SCHEMA_VERSION;
+        out << YAML::Key << YAML_KEY_SCHEMA_VERSION.data() << YAML::Value << YAML::BeginMap;
+        out << YAML::Key << YAML_KEY_VERSION_MAJOR.data() << YAML::Value << CURRENT_SCHEMA_VERSION.major;
+        out << YAML::Key << YAML_KEY_VERSION_MINOR.data() << YAML::Value << CURRENT_SCHEMA_VERSION.minor;
+        out << YAML::EndMap;
+
+        // Re-emit only the settings the file actually specified, so saving a policy change does
+        // not drop an admin's violation_file block or bake environment overrides into the file.
+        if (m_violationFileYaml.path.has_value() || m_violationFileYaml.maxBytes.has_value()
+            || m_violationFileYaml.maxBackups.has_value())
+        {
+            out << YAML::Key << YAML_KEY_VIOLATION_FILE.data();
+            out << YAML::Value << YAML::BeginMap;
+            if (m_violationFileYaml.path.has_value())
+            {
+                out << YAML::Key << YAML_KEY_VIOLATION_FILE_PATH.data() << YAML::Value
+                    << m_violationFileYaml.path->native();
+            }
+            if (m_violationFileYaml.maxBytes.has_value())
+            {
+                out << YAML::Key << YAML_KEY_VIOLATION_FILE_MAX_BYTES.data() << YAML::Value
+                    << *m_violationFileYaml.maxBytes;
+            }
+            if (m_violationFileYaml.maxBackups.has_value())
+            {
+                out << YAML::Key << YAML_KEY_VIOLATION_FILE_MAX_BACKUPS.data() << YAML::Value
+                    << *m_violationFileYaml.maxBackups;
+            }
+            out << YAML::EndMap;
+        }
 
         out << YAML::Key << YAML_KEY_POLICIES.data();
         out << YAML::Value << YAML::BeginSeq;
@@ -549,17 +926,28 @@ dcgmReturn_t DcgmPolicyPersistence::SerializeToYaml(DcgmPolicy const *first,
                 << DcgmPolicyUtils::OperatorToString(policy.GetPolicyOperator()).value_or("unknown").data();
             out << YAML::Key << YAML_KEY_THRESHOLD.data() << YAML::Value << policy.GetThreshold();
 
-            out << YAML::Key << YAML_KEY_ENTITIES.data() << YAML::Value << YAML::Flow << YAML::BeginSeq;
-            for (auto const &entity : policy.GetEntities())
+            out << YAML::Key << YAML_KEY_ENTITIES.data() << YAML::Value << YAML::BeginMap;
+            out << YAML::Key << YAML_KEY_GPU.data() << YAML::Value << YAML::BeginMap;
+            if (policy.GetEntities().empty())
             {
-                out << YAML::BeginMap;
-                out << YAML::Key << YAML_KEY_ENTITY_GROUP.data() << YAML::Value
-                    << static_cast<unsigned int>(entity.entityGroupId);
-                out << YAML::Key << YAML_KEY_ENTITY_ID.data() << YAML::Value
-                    << static_cast<unsigned int>(entity.entityId);
-                out << YAML::EndMap;
+                out << YAML::Key << YAML_KEY_ALL.data() << YAML::Value << true;
             }
-            out << YAML::EndSeq;
+            else
+            {
+                out << YAML::Key << YAML_KEY_COMPONENT_UUIDS.data() << YAML::Value << YAML::Flow << YAML::BeginSeq;
+                for (auto const &entity : policy.GetEntities())
+                {
+                    if (entity.entityGroupId != DCGM_FE_GPU)
+                    {
+                        log_error("Cannot serialize unsupported policy entity group {}", entity.entityGroupId);
+                        return DCGM_ST_BADPARAM;
+                    }
+                    out << entity.componentUuid.data();
+                }
+                out << YAML::EndSeq;
+            }
+            out << YAML::EndMap;
+            out << YAML::EndMap;
 
             out << YAML::Key << YAML_KEY_CHANNELS.data() << YAML::Value << YAML::Flow << YAML::BeginSeq;
             for (auto const ch :
@@ -572,7 +960,9 @@ dcgmReturn_t DcgmPolicyPersistence::SerializeToYaml(DcgmPolicy const *first,
             }
             out << YAML::EndSeq;
 
-            out << YAML::Key << YAML_KEY_STATUS.data() << YAML::Value << (policy.IsEnabled() ? "ENABLED" : "DISABLED");
+            out << YAML::Key << YAML_KEY_STATUS.data() << YAML::Value
+                << (policy.IsEnabled() ? DcgmPolicyUtils::POLICY_STATUS_ENABLED.data()
+                                       : DcgmPolicyUtils::POLICY_STATUS_DISABLED.data());
             out << YAML::Key << YAML_KEY_RATE_LIMIT.data() << YAML::Value << policy.GetRateLimit().count();
             out << YAML::EndMap;
         }

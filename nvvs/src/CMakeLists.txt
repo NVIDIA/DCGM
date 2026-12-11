@@ -33,6 +33,7 @@ target_link_libraries(nvvs_without_main_objects
 target_sources(nvvs_without_main_objects
     PRIVATE
         ConfigFileParser_v2.cpp
+        ConnectXSet.cpp
         CpuSet.cpp
         DcgmGdFieldGroup.cpp
         DcgmGroup.cpp

@@ -20,7 +20,7 @@
 #include "dcgm_structs.h"
 
 #include <DcgmLogging.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmUtilities.h>
 
 #include <fmt/core.h>
@@ -221,7 +221,7 @@ dcgmReturn_t dcgmi_create_entity_group(dcgmHandle_t dcgmHandle,
                                        dcgmGroupType_t groupType,
                                        dcgmGpuGrp_t *groupId,
                                        std::vector<dcgmGroupEntityPair_t> &entityList,
-                                       DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                                       DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 /*****************************************************************************/
 /*
@@ -270,7 +270,7 @@ dcgmReturn_t dcgmi_parse_field_id_list_string(std::string input, std::vector<uns
 dcgmReturn_t dcgmi_create_field_group(dcgmHandle_t dcgmHandle,
                                       dcgmFieldGrp_t *groupId,
                                       std::vector<unsigned short> const &fieldIds,
-                                      DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                                      DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 /*****************************************************************************/
 /*

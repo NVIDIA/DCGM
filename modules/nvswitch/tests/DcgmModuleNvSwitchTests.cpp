@@ -16,7 +16,8 @@
 
 #include <DcgmModuleNvSwitch.h>
 #include <ScopedDcgmFields.hpp>
-#include <catch2/catch_all.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
 
@@ -164,6 +165,45 @@ namespace
             return ret;
         }
 
+        dcgmReturn_t WatchField(dcgm_field_entity_group_t entityGroupId,
+                                unsigned int entityId,
+                                unsigned int numFieldIds,
+                                const unsigned short *fieldIds,
+                                timelib64_t updateIntervalUsec,
+                                DcgmWatcherType_t watcherType,
+                                dcgm_connection_id_t connectionId,
+                                bool forceWatch) override
+        {
+            watchFieldCalls++;
+            lastWatchedEntityGroup = entityGroupId;
+            lastWatchedEntityId    = entityId;
+            lastWatchedFieldIds.assign(fieldIds, fieldIds + numFieldIds);
+            lastUpdateIntervalUsec = updateIntervalUsec;
+            lastWatcherType        = watcherType;
+            lastConnectionId       = connectionId;
+            lastForceWatch         = forceWatch;
+            if (useBaseWatchField)
+            {
+                return DcgmNvSwitchManagerBase::WatchField(entityGroupId,
+                                                           entityId,
+                                                           numFieldIds,
+                                                           fieldIds,
+                                                           updateIntervalUsec,
+                                                           watcherType,
+                                                           connectionId,
+                                                           forceWatch);
+            }
+            return watchFieldReturn;
+        }
+
+        dcgmReturn_t UnwatchField(DcgmWatcherType_t watcherType, dcgm_connection_id_t connectionId) override
+        {
+            unwatchFieldCalls++;
+            lastUnwatcherType = watcherType;
+            lastUnwatchConnId = connectionId;
+            return unwatchFieldReturn;
+        }
+
         dcgm_nvswitch_info_t *GetNvSwitchObject(dcgm_field_entity_group_t entityGroupId,
                                                 dcgm_field_eid_t entityId) override
         {
@@ -204,6 +244,9 @@ namespace
         dcgmReturn_t readIbStatusReturn     = DCGM_ST_NOT_SUPPORTED;
         dcgmReturn_t getBackendReturn       = DCGM_ST_OK;
         dcgmReturn_t updateFieldsReturn     = DCGM_ST_OK;
+        dcgmReturn_t watchFieldReturn       = DCGM_ST_OK;
+        dcgmReturn_t unwatchFieldReturn     = DCGM_ST_OK;
+        bool useBaseWatchField              = true;
 
         unsigned int initCalls                            = 0;
         unsigned int pauseCalls                           = 0;
@@ -215,12 +258,23 @@ namespace
         unsigned int getBackendCalls                      = 0;
         unsigned int getLinkListCalls                     = 0;
         unsigned int getEntityListCalls                   = 0;
+        unsigned int watchFieldCalls                      = 0;
+        unsigned int unwatchFieldCalls                    = 0;
         mutable unsigned int updateFieldsFromLibraryCalls = 0;
 
-        int64_t lastLinkListFlags                 = 0;
-        dcgm_field_entity_group_t lastEntityGroup = DCGM_FE_NONE;
-        int64_t lastEntityFlags                   = 0;
-        std::array<unsigned int, 2> fakeLinkIds   = { 101, 102 };
+        int64_t lastLinkListFlags                        = 0;
+        dcgm_field_entity_group_t lastEntityGroup        = DCGM_FE_NONE;
+        int64_t lastEntityFlags                          = 0;
+        dcgm_field_entity_group_t lastWatchedEntityGroup = DCGM_FE_NONE;
+        unsigned int lastWatchedEntityId                 = 0;
+        std::vector<unsigned short> lastWatchedFieldIds;
+        timelib64_t lastUpdateIntervalUsec      = 0;
+        DcgmWatcherType_t lastWatcherType       = DcgmWatcherTypeClient;
+        dcgm_connection_id_t lastConnectionId   = 0;
+        bool lastForceWatch                     = true;
+        DcgmWatcherType_t lastUnwatcherType     = DcgmWatcherTypeClient;
+        dcgm_connection_id_t lastUnwatchConnId  = 0;
+        std::array<unsigned int, 2> fakeLinkIds = { 101, 102 };
     };
 
 } // namespace
@@ -246,6 +300,28 @@ public:
     {
         return static_cast<MockNvSwitchManager &>(m_nvswitchMgr);
     }
+};
+
+class DcgmModuleNvSwitchTestFixture
+{
+protected:
+    DcgmModuleNvSwitchTestFixture()
+        : dcc(MakeCoreCallbacks())
+        , module(dcc, MakeManager(dcc, manager))
+    {
+        manager->useBaseWatchField = false;
+    }
+
+    static std::unique_ptr<MockNvSwitchManager> MakeManager(dcgmCoreCallbacks_t &dcc, MockNvSwitchManager *&observer)
+    {
+        auto owned = std::make_unique<MockNvSwitchManager>(&dcc);
+        observer   = owned.get();
+        return owned;
+    }
+
+    dcgmCoreCallbacks_t dcc;
+    MockNvSwitchManager *manager = nullptr;
+    TestDcgmModuleNvSwitch module;
 };
 
 } // namespace DcgmNs
@@ -380,8 +456,7 @@ TEST_CASE("DcgmModuleNvSwitch::ProcessMessage rejects null moduleCommand")
 
 SCENARIO("DcgmModuleNvSwitch public ProcessMessage routes NvSwitch requests through the task runner")
 {
-    auto ret = DcgmFieldsInit();
-    REQUIRE(ret == DCGM_ST_OK);
+    ScopedDcgmFields dcgmFields;
 
     GIVEN("a module backed by a mock NvSwitch manager")
     {
@@ -398,7 +473,7 @@ SCENARIO("DcgmModuleNvSwitch public ProcessMessage routes NvSwitch requests thro
                            dcgm_nvswitch_msg_get_backend_version,
                            sizeof(msg));
 
-            ret = module.ProcessMessage(&msg.header);
+            auto const ret = module.ProcessMessage(&msg.header);
 
             THEN("the task runner dispatches it to the manager and returns the populated response")
             {
@@ -413,8 +488,7 @@ SCENARIO("DcgmModuleNvSwitch public ProcessMessage routes NvSwitch requests thro
 
 SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager")
 {
-    auto ret = DcgmFieldsInit();
-    REQUIRE(ret == DCGM_ST_OK);
+    ScopedDcgmFields dcgmFields;
 
     GIVEN("a module backed by a mock NvSwitch manager")
     {
@@ -433,7 +507,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
                            sizeof(msg));
             msg.numToCreate = 2;
 
-            ret = module.ProcessMessageFromTaskRunner(&msg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
 
             THEN("the manager creates and reports switch ids")
             {
@@ -457,7 +531,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
                            dcgm_nvswitch_msg_get_switches_version,
                            sizeof(msg));
 
-            ret = module.ProcessMessageFromTaskRunner(&msg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
 
             THEN("all known switch ids are returned")
             {
@@ -478,7 +552,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
                            sizeof(msg));
             msg.flags = 77;
 
-            ret = module.ProcessMessageFromTaskRunner(&msg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
 
             THEN("the manager receives the request and fills the link id list")
             {
@@ -506,7 +580,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
             msg.entityGroup = DCGM_FE_SWITCH;
             msg.flags       = 123;
 
-            ret = module.ProcessMessageFromTaskRunner(&msg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
 
             THEN("the request is forwarded with the requested entity group and flags")
             {
@@ -545,7 +619,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
                            sizeof(getMsg));
             getMsg.entityId = ids[0];
 
-            ret = module.ProcessMessageFromTaskRunner(&getMsg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&getMsg.header);
 
             THEN("the requested link state is updated and returned through the module")
             {
@@ -575,7 +649,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
                            dcgm_nvswitch_msg_get_all_link_states_version,
                            sizeof(msg));
 
-            ret = module.ProcessMessageFromTaskRunner(&msg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
 
             THEN("the base manager snapshot is returned for every fake switch")
             {
@@ -607,7 +681,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
             msg.entityGroupId = DCGM_FE_LINK;
             msg.entityId      = link.raw;
 
-            ret = module.ProcessMessageFromTaskRunner(&msg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
 
             THEN("the link is resolved to its parent fake switch status")
             {
@@ -625,7 +699,7 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
                            dcgm_nvswitch_msg_get_backend_version,
                            sizeof(msg));
 
-            ret = module.ProcessMessageFromTaskRunner(&msg.header);
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
 
             THEN("the manager populates the backend response")
             {
@@ -633,6 +707,168 @@ SCENARIO("DcgmModuleNvSwitch dispatches public NvSwitch messages to the manager"
                 CHECK(manager.getBackendCalls == 1);
                 CHECK(msg.active == true);
                 CHECK(std::string_view(msg.backendName) == "FAKE");
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(DcgmModuleNvSwitchTestFixture, "DcgmModuleNvSwitch handles watch, unwatch, and core control messages")
+{
+    GIVEN("a stopped module backed by a mock NvSwitch manager")
+    {
+        REQUIRE(module.StopAndWait(ModuleStopTimeoutMs) == 0);
+
+        WHEN("a valid watch-field message is processed")
+        {
+            dcgm_nvswitch_msg_watch_field_t msg {};
+            PopulateHeader(msg.header,
+                           DcgmModuleIdNvSwitch,
+                           DCGM_NVSWITCH_SR_WATCH_FIELD,
+                           dcgm_nvswitch_msg_watch_field_version,
+                           sizeof(msg));
+            msg.entityGroupId      = DCGM_FE_SWITCH;
+            msg.entityId           = 7;
+            msg.numFieldIds        = 2;
+            msg.fieldIds[0]        = DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS;
+            msg.fieldIds[1]        = DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT;
+            msg.updateIntervalUsec = 9000;
+            msg.watcherType        = DcgmWatcherTypeClient;
+            msg.connectionId       = 44;
+
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
+
+            THEN("the manager receives the watch parameters without force-watch")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(manager->watchFieldCalls == 1);
+                CHECK(manager->lastWatchedEntityGroup == DCGM_FE_SWITCH);
+                CHECK(manager->lastWatchedEntityId == 7);
+                CHECK(manager->lastWatchedFieldIds == std::vector<unsigned short> { msg.fieldIds[0], msg.fieldIds[1] });
+                CHECK(manager->lastUpdateIntervalUsec == 9000);
+                CHECK(manager->lastWatcherType == DcgmWatcherTypeClient);
+                CHECK(manager->lastConnectionId == 44);
+                CHECK(manager->lastForceWatch == false);
+            }
+        }
+
+        WHEN("a watch-field message carries too many fields")
+        {
+            dcgm_nvswitch_msg_watch_field_t msg {};
+            PopulateHeader(msg.header,
+                           DcgmModuleIdNvSwitch,
+                           DCGM_NVSWITCH_SR_WATCH_FIELD,
+                           dcgm_nvswitch_msg_watch_field_version,
+                           sizeof(msg));
+            msg.entityGroupId = DCGM_FE_SWITCH;
+            msg.numFieldIds   = NVSWITCH_MSG_MAX_WATCH_FIELD_IDS + 1;
+            msg.fieldIds[0]   = DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS;
+
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
+
+            THEN("the input is rejected before reaching the manager")
+            {
+                CHECK(ret == DCGM_ST_BADPARAM);
+                CHECK(manager->watchFieldCalls == 0);
+            }
+        }
+
+        WHEN("a watch-field message carries the largest accepted field list")
+        {
+            dcgm_nvswitch_msg_watch_field_t msg {};
+            PopulateHeader(msg.header,
+                           DcgmModuleIdNvSwitch,
+                           DCGM_NVSWITCH_SR_WATCH_FIELD,
+                           dcgm_nvswitch_msg_watch_field_version,
+                           sizeof(msg));
+            msg.entityGroupId      = DCGM_FE_SWITCH;
+            msg.entityId           = 8;
+            msg.numFieldIds        = NVSWITCH_MSG_MAX_WATCH_FIELD_IDS;
+            msg.updateIntervalUsec = 7000;
+            msg.watcherType        = DcgmWatcherTypeClient;
+            msg.connectionId       = 45;
+            for (unsigned int i = 0; i < msg.numFieldIds; ++i)
+            {
+                msg.fieldIds[i] = DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS;
+            }
+            msg.fieldIds[msg.numFieldIds - 1] = DCGM_FI_SYSTEM_FIELD_UNKNOWN;
+
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
+
+            THEN("the boundary-sized request is forwarded without dropping the invalid field id")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(manager->watchFieldCalls == 1);
+                CHECK(manager->lastWatchedFieldIds.size() == msg.numFieldIds);
+                CHECK(manager->lastWatchedFieldIds.back() == DCGM_FI_SYSTEM_FIELD_UNKNOWN);
+                CHECK(manager->lastUpdateIntervalUsec == 7000);
+            }
+        }
+
+        WHEN("an unwatch-field message is processed")
+        {
+            dcgm_nvswitch_msg_unwatch_field_t msg {};
+            PopulateHeader(msg.header,
+                           DcgmModuleIdNvSwitch,
+                           DCGM_NVSWITCH_SR_UNWATCH_FIELD,
+                           dcgm_nvswitch_msg_unwatch_field_version,
+                           sizeof(msg));
+            msg.watcherType  = DcgmWatcherTypeClient;
+            msg.connectionId = 51;
+
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
+
+            THEN("the manager receives the watcher identity")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(manager->unwatchFieldCalls == 1);
+                CHECK(manager->lastUnwatcherType == DcgmWatcherTypeClient);
+                CHECK(manager->lastUnwatchConnId == 51);
+            }
+        }
+
+        WHEN("a client disconnect core message is processed")
+        {
+            dcgm_core_msg_client_disconnect_t msg {};
+            PopulateHeader(msg.header,
+                           DcgmModuleIdCore,
+                           DCGM_CORE_SR_CLIENT_DISCONNECT,
+                           dcgm_core_msg_client_disconnect_version,
+                           sizeof(msg));
+            msg.connectionId = 61;
+
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
+
+            THEN("client watches are removed for that connection")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(manager->unwatchFieldCalls == 1);
+                CHECK(manager->lastUnwatcherType == DcgmWatcherTypeClient);
+                CHECK(manager->lastUnwatchConnId == 61);
+            }
+        }
+
+        WHEN("pause and resume core messages are processed")
+        {
+            dcgm_core_msg_pause_resume_t pauseMsg {};
+            PopulateHeader(pauseMsg.header,
+                           DcgmModuleIdCore,
+                           DCGM_CORE_SR_PAUSE_RESUME,
+                           dcgm_core_msg_pause_resume_version,
+                           sizeof(pauseMsg));
+            pauseMsg.pause = true;
+
+            dcgm_core_msg_pause_resume_t resumeMsg = pauseMsg;
+            resumeMsg.pause                        = false;
+
+            auto const pauseRet  = module.ProcessMessageFromTaskRunner(&pauseMsg.header);
+            auto const resumeRet = module.ProcessMessageFromTaskRunner(&resumeMsg.header);
+
+            THEN("the manager pause and resume APIs are invoked")
+            {
+                CHECK(pauseRet == DCGM_ST_OK);
+                CHECK(resumeRet == DCGM_ST_OK);
+                CHECK(manager->pauseCalls == 1);
+                CHECK(manager->resumeCalls == 1);
             }
         }
     }
@@ -688,7 +924,7 @@ SCENARIO("DcgmModuleNvSwitch rejects unsupported messages and version mismatches
         {
             auto const ret = module.ProcessMessageFromTaskRunner(&msg);
 
-            THEN("function-not-found is returned")
+            THEN("function-not-found is returned for an unknown subcommand")
             {
                 CHECK(ret == DCGM_ST_FUNCTION_NOT_FOUND);
             }
@@ -704,7 +940,7 @@ SCENARIO("DcgmModuleNvSwitch rejects unsupported messages and version mismatches
         {
             auto const ret = module.ProcessMessage(&msg);
 
-            THEN("it is rejected before any manager call is enqueued")
+            THEN("function-not-found is returned and no manager call is enqueued")
             {
                 CHECK(ret == DCGM_ST_FUNCTION_NOT_FOUND);
                 CHECK(module.MockManager().getBackendCalls == 0);
@@ -759,6 +995,153 @@ SCENARIO("DcgmModuleNvSwitch rejects unsupported messages and version mismatches
     }
 }
 
+SCENARIO_METHOD(DcgmModuleNvSwitchTestFixture,
+                "DcgmModuleNvSwitch propagates manager failures from public task-runner handlers")
+{
+    REQUIRE(module.StopAndWait(ModuleStopTimeoutMs) == 0);
+
+    GIVEN("the backend manager reports a backend query failure")
+    {
+        manager->getBackendReturn = DCGM_ST_NVML_ERROR;
+        dcgm_nvswitch_msg_get_backend_t msg {};
+        PopulateHeader(msg.header,
+                       DcgmModuleIdNvSwitch,
+                       DCGM_NVSWITCH_SR_GET_BACKEND,
+                       dcgm_nvswitch_msg_get_backend_version,
+                       sizeof(msg));
+
+        WHEN("the backend request is processed")
+        {
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
+
+            THEN("the manager return code is propagated")
+            {
+                CHECK(ret == DCGM_ST_NVML_ERROR);
+                CHECK(manager->getBackendCalls == 1);
+            }
+        }
+    }
+
+    GIVEN("the backend manager rejects an entity-list group")
+    {
+        dcgm_nvswitch_msg_get_entities_ids_t msg {};
+        PopulateHeader(msg.header,
+                       DcgmModuleIdNvSwitch,
+                       DCGM_NVSWITCH_SR_GET_ENTITIES_IDS,
+                       dcgm_nvswitch_msg_get_entities_ids_version,
+                       sizeof(msg));
+        msg.entityGroup = DCGM_FE_CPU;
+        msg.flags       = 919;
+        msg.entities[0] = 0xBEEF;
+
+        WHEN("the entity-list request is processed")
+        {
+            auto const ret = module.ProcessMessageFromTaskRunner(&msg.header);
+
+            THEN("the rejection and forwarded request metadata are observable")
+            {
+                CHECK(ret == DCGM_ST_BADPARAM);
+                CHECK(manager->getEntityListCalls == 1);
+                CHECK(manager->lastEntityGroup == DCGM_FE_CPU);
+                CHECK(manager->lastEntityFlags == 919);
+            }
+        }
+    }
+
+    GIVEN("watch and unwatch operations fail in the manager")
+    {
+        manager->watchFieldReturn   = DCGM_ST_NOT_SUPPORTED;
+        manager->unwatchFieldReturn = DCGM_ST_CONNECTION_NOT_VALID;
+
+        dcgm_nvswitch_msg_watch_field_t watchMsg {};
+        PopulateHeader(watchMsg.header,
+                       DcgmModuleIdNvSwitch,
+                       DCGM_NVSWITCH_SR_WATCH_FIELD,
+                       dcgm_nvswitch_msg_watch_field_version,
+                       sizeof(watchMsg));
+        watchMsg.entityGroupId      = DCGM_FE_SWITCH;
+        watchMsg.entityId           = 7;
+        watchMsg.numFieldIds        = 1;
+        watchMsg.fieldIds[0]        = DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS;
+        watchMsg.updateIntervalUsec = 1234;
+        watchMsg.watcherType        = DcgmWatcherTypeClient;
+        watchMsg.connectionId       = 55;
+
+        dcgm_nvswitch_msg_unwatch_field_t unwatchMsg {};
+        PopulateHeader(unwatchMsg.header,
+                       DcgmModuleIdNvSwitch,
+                       DCGM_NVSWITCH_SR_UNWATCH_FIELD,
+                       dcgm_nvswitch_msg_unwatch_field_version,
+                       sizeof(unwatchMsg));
+        unwatchMsg.watcherType  = DcgmWatcherTypeClient;
+        unwatchMsg.connectionId = 55;
+
+        WHEN("both requests are processed")
+        {
+            auto const watchRet   = module.ProcessMessageFromTaskRunner(&watchMsg.header);
+            auto const unwatchRet = module.ProcessMessageFromTaskRunner(&unwatchMsg.header);
+
+            THEN("each manager return code is propagated and inputs are forwarded")
+            {
+                CHECK(watchRet == DCGM_ST_NOT_SUPPORTED);
+                CHECK(unwatchRet == DCGM_ST_CONNECTION_NOT_VALID);
+                CHECK(manager->watchFieldCalls == 1);
+                CHECK(manager->lastWatchedEntityId == 7);
+                CHECK(manager->lastWatchedFieldIds
+                      == std::vector<unsigned short> { DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS });
+                CHECK(manager->lastForceWatch == false);
+                CHECK(manager->unwatchFieldCalls == 1);
+                CHECK(manager->lastUnwatchConnId == 55);
+            }
+        }
+    }
+
+    GIVEN("core control requests fail in the manager")
+    {
+        manager->pauseReturn        = DCGM_ST_UNINITIALIZED;
+        manager->resumeReturn       = DCGM_ST_NVML_ERROR;
+        manager->unwatchFieldReturn = DCGM_ST_CONNECTION_NOT_VALID;
+
+        dcgm_core_msg_pause_resume_t pauseMsg {};
+        PopulateHeader(pauseMsg.header,
+                       DcgmModuleIdCore,
+                       DCGM_CORE_SR_PAUSE_RESUME,
+                       dcgm_core_msg_pause_resume_version,
+                       sizeof(pauseMsg));
+        pauseMsg.pause = true;
+
+        dcgm_core_msg_pause_resume_t resumeMsg = pauseMsg;
+        resumeMsg.pause                        = false;
+
+        dcgm_core_msg_client_disconnect_t disconnectMsg {};
+        PopulateHeader(disconnectMsg.header,
+                       DcgmModuleIdCore,
+                       DCGM_CORE_SR_CLIENT_DISCONNECT,
+                       dcgm_core_msg_client_disconnect_version,
+                       sizeof(disconnectMsg));
+        disconnectMsg.connectionId = 66;
+
+        WHEN("the core messages are processed")
+        {
+            auto const pauseRet      = module.ProcessMessageFromTaskRunner(&pauseMsg.header);
+            auto const resumeRet     = module.ProcessMessageFromTaskRunner(&resumeMsg.header);
+            auto const disconnectRet = module.ProcessMessageFromTaskRunner(&disconnectMsg.header);
+
+            THEN("core message handlers expose the manager failures")
+            {
+                CHECK(pauseRet == DCGM_ST_UNINITIALIZED);
+                CHECK(resumeRet == DCGM_ST_NVML_ERROR);
+                CHECK(disconnectRet == DCGM_ST_CONNECTION_NOT_VALID);
+                CHECK(manager->pauseCalls == 1);
+                CHECK(manager->resumeCalls == 1);
+                CHECK(manager->unwatchFieldCalls == 1);
+                CHECK(manager->lastUnwatchConnId == 66);
+            }
+        }
+    }
+}
+
+
 SCENARIO("DcgmModuleNvSwitch public dispatcher handles core notifications without hardware")
 {
     auto dcc = MakeCoreCallbacks();
@@ -796,7 +1179,7 @@ SCENARIO("DcgmModuleNvSwitch public dispatcher handles core notifications withou
         {
             auto const ret = module.ProcessMessageFromTaskRunner(&msg);
 
-            THEN("function-not-found is returned")
+            THEN("function-not-found is returned for an unknown core subcommand")
             {
                 CHECK(ret == DCGM_ST_FUNCTION_NOT_FOUND);
             }

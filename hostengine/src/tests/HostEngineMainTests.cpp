@@ -476,3 +476,45 @@ SCENARIO("HostEngine exit-oriented daemon helpers report failure contracts in ch
         }
     }
 }
+
+SCENARIO("HostEngine local client address describes where the host engine listens")
+{
+    GIVEN("a host engine listening on a Unix domain socket")
+    {
+        THEN("clients connect through the socket")
+        {
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeDomainSocket, 5555, "127.0.0.1", "/tmp/he.sock")
+                    == "unix:///tmp/he.sock");
+        }
+    }
+
+    GIVEN("a host engine listening on TCP")
+    {
+        THEN("clients connect to the IPv4 interface and port it listens on")
+        {
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeTcp, 5655, "127.0.0.1", "") == "127.0.0.1:5655");
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeTcp, 5555, "10.1.2.3", "") == "10.1.2.3:5555");
+        }
+
+        THEN("clients of a host engine listening on all interfaces connect through the loopback interface")
+        {
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeTcp, 6000, "", "") == "127.0.0.1:6000");
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeTcp, 6000, "0.0.0.0", "") == "127.0.0.1:6000");
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeTcp, 6000, "::", "") == "[::1]:6000");
+        }
+
+        THEN("clients connect to the bracketed IPv6 interface and port it listens on")
+        {
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeTcp, 5555, "::1", "") == "[::1]:5555");
+            REQUIRE(GetLocalClientAddress(DcgmConnectionTypeTcp, 5555, "fe80::1", "") == "[fe80::1]:5555");
+        }
+    }
+
+    GIVEN("a host engine listening on vsock")
+    {
+        THEN("there is no address")
+        {
+            REQUIRE_FALSE(GetLocalClientAddress(DcgmConnectionTypeVsock, 5555, "3", "").has_value());
+        }
+    }
+}

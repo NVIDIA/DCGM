@@ -75,7 +75,6 @@
 #define DCGM_CORE_SR_ENTITIES_GET_LATEST_VALUES_V2    52 /* Get the latest field values for the specified entities */
 #define DCGM_CORE_SR_WATCH_FIELD_VALUE_V2             53 /* Watch a gpu's field value (DCGM 3.x+) */
 #define DCGM_CORE_SR_GET_MULTIPLE_VALUES_FOR_FIELD_V2 54 /* Get multiples values for a given field (V2) */
-#define DCGM_CORE_SR_NVML_CREATE_FAKE_ENTITY          55 /* Create an entity in the injection NVML library */
 #define DCGM_CORE_SR_NVML_INJECT_FIELD_VALUE          56 /* Inject a value into injection NVML */
 #define DCGM_CORE_SR_NVML_INJECT_DEVICE               57 /* Inject a value for an NVML device */
 #define DCGM_CORE_SR_PAUSE_RESUME                     58 /* Pause/Resume all metrics collection */
@@ -101,6 +100,7 @@
 #define DCGM_CORE_SR_MARK_MODULES_RELOADABLE 78 /* Mark modules reloadable */
 #define DCGM_CORE_SR_ENTITIES_GET_LATEST_VALUES_V4 \
     79 /* Same as V3 with a smaller payload buffer so the message fits DCGM_PROTO_MAX_MESSAGE_SIZE */
+#define DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES 80
 
 /*****************************************************************************/
 /* Subrequest message definitions */
@@ -630,10 +630,17 @@ typedef struct
     dcgmPidGetInfo_v1 info;
 } dcgm_core_msg_pid_get_info_v1;
 
-#define dcgm_core_msg_pid_get_info_version1 MAKE_DCGM_VERSION(dcgm_core_msg_pid_get_info_v1, 1)
-#define dcgm_core_msg_pid_get_info_version  dcgm_core_msg_pid_get_info_version1
+typedef struct
+{
+    dcgm_module_command_header_t header;
+    dcgmPidGetInfo_v2 info;
+} dcgm_core_msg_pid_get_info_v2;
 
-typedef dcgm_core_msg_pid_get_info_v1 dcgm_core_msg_pid_get_info_t;
+#define dcgm_core_msg_pid_get_info_version1 MAKE_DCGM_VERSION(dcgm_core_msg_pid_get_info_v1, 1)
+#define dcgm_core_msg_pid_get_info_version2 MAKE_DCGM_VERSION(dcgm_core_msg_pid_get_info_v2, 2)
+#define dcgm_core_msg_pid_get_info_version  dcgm_core_msg_pid_get_info_version2
+
+typedef dcgm_core_msg_pid_get_info_v2 dcgm_core_msg_pid_get_info_t;
 
 typedef struct
 {
@@ -747,6 +754,18 @@ typedef struct
 
 typedef dcgm_core_msg_get_gpu_instance_hierarchy_v1 dcgm_core_msg_get_gpu_instance_hierarchy_t;
 
+typedef struct
+{
+    dcgm_module_command_header_t header;
+    unsigned int gpuId;
+    unsigned int fullGpuSliceCount;
+    dcgmMigProfileNameList_v1 profiles;
+    dcgmReturn_t cmdRet;
+} dcgm_core_msg_get_full_gpu_mig_profile_names_v1;
+
+#define dcgm_core_msg_get_full_gpu_mig_profile_names_version1 \
+    MAKE_DCGM_VERSION(dcgm_core_msg_get_full_gpu_mig_profile_names_v1, 1)
+
 /**
  * Subrequest DCGM_CORE_SR_PROF_GET_METRIC_GROUPS
  */
@@ -761,18 +780,6 @@ typedef struct
 #define dcgm_core_msg_get_metric_groups_version  dcgm_core_msg_get_metric_groups_version1
 
 typedef dcgm_core_msg_get_metric_groups_v1 dcgm_core_msg_get_metric_groups_t;
-
-typedef struct
-{
-    dcgm_module_command_header_t header;   /* Command header */
-    dcgmMsgNvmlCreateInjectionGpu_v1 info; /* IN/OUT user request to process */
-} dcgm_core_msg_nvml_create_injection_gpu_v1;
-
-#define dcgm_core_msg_nvml_create_injection_gpu_version1 \
-    MAKE_DCGM_VERSION(dcgm_core_msg_nvml_create_injection_gpu_v1, 1)
-#define dcgm_core_msg_nvml_create_injection_gpu_version dcgm_core_msg_nvml_create_injection_gpu_version1
-
-typedef dcgm_core_msg_nvml_create_injection_gpu_v1 dcgm_core_msg_nvml_create_injection_gpu_t;
 
 typedef struct dcgm_core_msg_pause_resume_v1
 {
@@ -1005,6 +1012,7 @@ DCGM_CASSERT(dcgm_core_msg_get_nvlink_p2p_status_version1 == (long)0x10010a4, 1)
 DCGM_CASSERT(dcgm_core_msg_set_entity_nvlink_state_version1 == (long)0x1000034, 1);
 DCGM_CASSERT(dcgm_core_msg_fieldgroup_op_version1 == (long)0x1000230, 1);
 DCGM_CASSERT(dcgm_core_msg_pid_get_info_version1 == (long)0x1004550, 1);
+DCGM_CASSERT(dcgm_core_msg_pid_get_info_version2 == (long)0x2004b80, 1);
 DCGM_CASSERT(dcgm_core_msg_get_field_summary_version1 == (long)0x1000088, 1);
 DCGM_CASSERT(dcgm_core_msg_create_fake_entities_version1 == (long)0x1002324, 1);
 DCGM_CASSERT(dcgm_core_msg_watch_predefined_fields_version1 == (long)0x1000048, 1);

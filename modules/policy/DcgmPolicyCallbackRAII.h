@@ -19,10 +19,7 @@
 #include "DcgmProtocol.h"
 #include "dcgm_policy_structs.h"
 
-#include <timelib.h>
-
 #include <atomic>
-#include <unordered_map>
 #include <utility>
 
 enum class DcgmPolicyCallbackPayload
@@ -53,11 +50,6 @@ struct DcgmPolicyCallbackInfo
     unsigned short fieldIdFilter; //!< 0 means all fields
     uint64_t policyIdFilter;      //!< 0 means all policies
     DcgmPolicyCallbackPayload payloadKind;
-    std::unordered_map<unsigned short, timelib64_t>
-        lastSentTimestampPerField;           //!< Last notification time per fieldId (for rate limiting).
-                                             //!< Matches legacy DcgmPolicyManager::SetViolation semantics:
-                                             //!< rate limit is per (subscriber, fieldId), so an unrelated
-                                             //!< field's violation does not suppress this one.
     std::atomic<bool> pendingDeregistration; //!< Whether the callback is pending deregistration
 };
 

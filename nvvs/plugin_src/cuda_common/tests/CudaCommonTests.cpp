@@ -29,7 +29,7 @@ class TestPlugin : public Plugin
 {
 public:
     explicit TestPlugin(DcgmNs::DcgmOpsAnyUniquePtr dcgmOps)
-        : Plugin(dcgmOps.AsAnyPtr())
+        : Plugin(dcgmOps.AsAnyRef())
         , m_dcgmOpsUnique(std::move(dcgmOps))
     {}
 
@@ -53,7 +53,7 @@ struct CudaCommonTestFixture
         , dcgmOps(dcgmOpsUnique.get())
         , cudaOpsUnique(std::make_unique<MockCudaOps>())
         , cudaOps(cudaOpsUnique.get())
-        , cudaCommon(cudaOps)
+        , cudaCommon(*cudaOps)
         , plugin(std::move(dcgmOpsUnique))
     {}
 
@@ -126,7 +126,7 @@ TEST_CASE_METHOD(CudaCommonTestFixture, "Logging GPU Specific Errors")
         CHECK(entityResults.errors[i].entity.entityGroupId == DCGM_FE_GPU);
     }
 
-    LOG_CUDA_ERROR_FOR_PLUGIN(&cudaCommon, &plugin, testName, "cudaFake", cudaErrorMemoryAllocation, 1);
+    LOG_CUDA_ERROR_FOR_PLUGIN(cudaCommon, &plugin, testName, "cudaFake", cudaErrorMemoryAllocation, 1);
     cublasStatus_t cubSt = (cublasStatus_t)1;
     cudaCommon.LogCublasErrorForPlugin(&plugin, testName, "cublasFake", cubSt, 0);
     memset(&entityResults, 0, sizeof(entityResults));
@@ -149,8 +149,8 @@ TEST_CASE_METHOD(CudaCommonTestFixture, "Verify entityResults when logging gener
     initializePluginWithGpus(plugin, testName, 3);
 
     cudaCommon.LogCudaErrorForPlugin(&plugin, testName, "cudaMalloc", cudaErrorMemoryAllocation, 2, 123400, false);
-    LOG_CUDA_ERROR_FOR_PLUGIN(&cudaCommon, &plugin, testName, "cudaFake", cudaErrorMemoryAllocation, 1, 0, false);
-    LOG_CUBLAS_ERROR_FOR_PLUGIN(&cudaCommon, &plugin, testName, "cublasFake", cubSt, 0, 0, false);
+    LOG_CUDA_ERROR_FOR_PLUGIN(cudaCommon, &plugin, testName, "cudaFake", cudaErrorMemoryAllocation, 1, 0, false);
+    LOG_CUBLAS_ERROR_FOR_PLUGIN(cudaCommon, &plugin, testName, "cublasFake", cubSt, 0, 0, false);
 
     auto pEntityResults                     = MakeUniqueZero<dcgmDiagEntityResults_v2>();
     dcgmDiagEntityResults_v2 &entityResults = *(pEntityResults.get());

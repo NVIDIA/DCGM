@@ -317,7 +317,7 @@ DCGM_FR_INTERNAL_MSG = "There was an internal error during the test: '%s'"
 DCGM_FR_PCIE_GENERATION_MSG = "GPU %u is running at PCI link generation %d, which is below "\
     "the minimum allowed link generation of %d (parameter '%s')"
 DCGM_FR_PCIE_WIDTH_MSG = "GPU %u is running at PCI link width %dX, which is below the "\
-    "minimum allowed link generation of %d (parameter '%s')"
+    "minimum allowed link width of %d (parameter '%s')"
 DCGM_FR_ABORTED_MSG = "Test was aborted early due to user signal"
 DCGM_FR_TEST_DISABLED_MSG = "The %s test is skipped."
 DCGM_FR_CANNOT_GET_STAT_MSG = "Unable to generate / collect stat %s for GPU %u"

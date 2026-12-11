@@ -81,6 +81,7 @@ pub fn cpp_builder() -> Result<bindgen::Builder, ToolchainError> {
         repo_root.join("dcgmlib"),
         repo_root.join("nvvs/include"),
         repo_root.join("common"),
+        repo_root.join("common/ErrorThresholds"),
         repo_root.join("sdk/nvidia/nvml"),
     ] {
         clang_args.push(format!("-I{}", dir.display()));

@@ -26,28 +26,29 @@
 /*****************************************************************************/
 int main_init(BusGrind &bg,
               const dcgmDiagPluginEntityList_v1 &entityInfo,
-              DcgmNs::DcgmOpsAnyPtr dcgmOps,
+              DcgmNs::DcgmOpsAnyRef dcgmOps,
               dcgmHandle_t handle,
-              CudaOpsAnyPtr cudaOps);
+              CudaOpsAnyRef cudaOps);
 
 /*****************************************************************************/
 int main_entry(BusGrind *bg,
                const dcgmDiagPluginEntityList_v1 &entityInfo,
-               DcgmNs::DcgmOpsAnyPtr dcgmOps,
+               DcgmNs::DcgmOpsAnyRef dcgmOps,
                dcgmHandle_t handle,
-               CudaOpsAnyPtr cudaOps);
+               CudaOpsAnyRef cudaOps);
 
 /*****************************************************************************/
 bool pcie_gpu_id_in_list(unsigned int gpuId, const dcgmDiagPluginEntityList_v1 &entityInfo);
 
 /**
- * Check whether the global PCIe stop flag is set.
+ * Check PCIe GPU temperatures and the global stop flag.
  *
- * When the stop flag is set, records a DCGM_FR_ABORTED error and marks the PCIe test as skipped.
+ * A GPU above its maximum operating temperature is recorded as a temperature failure.
+ * An ordinary external stop records an abort and skips the test.
  *
  * @param[in,out] bg BusGrind context used to record the abort error and test result
  *
- * @return 0 if the stop flag is clear; 1 if the stop flag is set and the test was skipped
+ * @return 0 if testing may continue; 1 if a stop was requested
  */
 int bg_should_stop(BusGrind *bg);
 
@@ -74,7 +75,7 @@ void addBandwidthInfo(BusGrind &bg, unsigned int gpu, const std::string &key, do
 /*****************************************************************************/
 void pcie_check_nvlink_status(BusGrind *bg,
                               const dcgmDiagPluginEntityList_v1 &entityInfo,
-                              DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                              DcgmNs::DcgmOpsAnyRef dcgmOps,
                               dcgmHandle_t handle);
 
 typedef struct
@@ -96,7 +97,7 @@ unsigned int ProcessChildrenOutputs(std::vector<dcgmChildInfo_t> &childrenInfo,
 std::unique_ptr<DcgmGroup> StartDcgmGroupWatch(BusGrind *bg,
                                                std::vector<unsigned short> const &fieldIds,
                                                std::vector<unsigned int> const &gpuIds,
-                                               DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                                               DcgmNs::DcgmOpsAnyRef dcgmOps,
                                                dcgmHandle_t handle);
 
 std::string_view ExtractJson(std::string_view output);
@@ -105,7 +106,10 @@ std::string_view ExtractJson(std::string_view output);
  * Output a pairs P2P bandwidth matrix for concurrent GPU transfers
  *
  * Computes and records bandwidth measurements for P2P transfers between GPU pairs,
- * with optional P2P enablement. Skips the test if fewer than 2 GPUs are available.
+ * with optional P2P enablement. Pairs adjacent entries in the plugin GPU list as
+ * (0,1), (2,3), and so on, ignoring an unpaired final GPU. Records each measurement
+ * as `<direction>_<firstGpuId>_<secondGpuId>` plus `<direction>_sum`, where direction
+ * is `r2l`, `l2r`, or `bidir`. Skips the test if fewer than 2 GPUs are available.
  *
  * @param[in] bg  BusGrind context containing GPUs, test parameters, and logging helpers
  * @param[in] cudaOps CUDA API interface
@@ -113,7 +117,7 @@ std::string_view ExtractJson(std::string_view output);
  *
  * @return 0 when the subtest is skipped or completes successfully
  */
-int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p);
+int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool p2p);
 
 /**
  * Output a 1D exchange bandwidth matrix for concurrent neighbor GPU transfers
@@ -128,7 +132,7 @@ int outputConcurrentPairsP2PBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps,
  *
  * @return 0 when the subtest is skipped or completes successfully
  */
-int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyPtr cudaOps, bool p2p);
+int outputConcurrent1DExchangeBandwidthMatrix(BusGrind *bg, CudaOpsAnyRef cudaOps, bool p2p);
 
 /**
  * Check PCIe link width and generation for all GPUs
@@ -198,5 +202,14 @@ int pcie_check_latency(BusGrind &bg,
                        std::string const &groupName,
                        std::vector<double> const &latencyMatrix,
                        bool pinned);
+
+/**
+ * Threshold the DCGM error-threshold YAML file declares for a field.
+ *
+ * @param[in] fieldId   Field the check reads.
+ *
+ * @return The declared threshold, or 0.0 when the file declares none for the field.
+ */
+double ErrorThresholdForField(NvvsCommon const &nvvsCommon, unsigned short fieldId);
 
 #endif // PCIEMAIN_H

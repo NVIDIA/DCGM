@@ -17,6 +17,7 @@
 #include "DcgmPolicyNotificationRouter.h"
 
 #include <DcgmStringHelpers.h>
+#include <TempDir.hpp>
 #include <dcgm_core_communication.h>
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
@@ -25,8 +26,10 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -35,8 +38,9 @@ class TestNotificationRouter
 public:
     dcgmCoreCallbacks_t callbacks;
 
-    /// Conditions seen by postfunc, in delivery order. Tests can assert against this.
+    /// Legacy callback payloads seen by postfunc, in delivery order.
     std::vector<dcgmPolicyCondition_t> deliveredConditions;
+    std::vector<unsigned int> deliveredGpuIds;
 
     TestNotificationRouter()
         : callbacks(createCallbacks())
@@ -51,8 +55,9 @@ private:
             auto *notify = static_cast<dcgm_msg_policy_notify_t *>(raw->request.msgData);
             if (notify != nullptr)
             {
-                static_cast<TestNotificationRouter *>(poster)->deliveredConditions.push_back(
-                    notify->response.condition);
+                auto *fixture = static_cast<TestNotificationRouter *>(poster);
+                fixture->deliveredConditions.push_back(notify->response.condition);
+                fixture->deliveredGpuIds.push_back(notify->response.gpuId);
             }
         }
         return DCGM_ST_OK;
@@ -199,7 +204,9 @@ TEST_CASE("DcgmPolicyNotificationRouter")
         std::string testLogPath = "/tmp/dcgm-policy-test-" + std::to_string(timelib_usecSince1970()) + ".log";
 
         {
-            DcgmPolicyNotificationRouter router(fixture.callbacks, std::make_unique<std::ofstream>(testLogPath));
+            DcgmPolicyNotificationRouter router(fixture.callbacks);
+            REQUIRE(router.EnableFileChannel(testLogPath, 1024 * 1024, 3) == DCGM_ST_OK);
+            REQUIRE(router.HasFileChannel());
 
             auto violation
                 = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 85.0, 80.0, DCGM_POLICY_CHANNEL_FILE);
@@ -220,6 +227,72 @@ TEST_CASE("DcgmPolicyNotificationRouter")
         REQUIRE(content.find("\"currentValue\":85") != std::string::npos);
 
         std::remove(testLogPath.c_str());
+    }
+
+    SECTION("FILE channel - enabled after construction")
+    {
+        TestNotificationRouter fixture;
+
+        std::string testLogPath = "/tmp/dcgm-policy-test-setfile-" + std::to_string(timelib_usecSince1970()) + ".log";
+
+        {
+            // The manager constructs the router before configuration is loaded, so the FILE
+            // channel starts disabled and is attached later via EnableFileChannel.
+            DcgmPolicyNotificationRouter router(fixture.callbacks);
+            REQUIRE_FALSE(router.HasFileChannel());
+
+            auto beforeAttach
+                = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 91.0, 80.0, DCGM_POLICY_CHANNEL_FILE);
+            REQUIRE(router.RouteViolation(beforeAttach) == DCGM_ST_OK);
+
+            REQUIRE(router.EnableFileChannel(testLogPath, 1024 * 1024, 3) == DCGM_ST_OK);
+            REQUIRE(router.HasFileChannel());
+
+            auto whileAttached
+                = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 92.0, 80.0, DCGM_POLICY_CHANNEL_FILE);
+            REQUIRE(router.RouteViolation(whileAttached) == DCGM_ST_OK);
+
+            router.DisableFileChannel();
+            REQUIRE_FALSE(router.HasFileChannel());
+
+            auto afterDetach
+                = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 93.0, 80.0, DCGM_POLICY_CHANNEL_FILE);
+            REQUIRE(router.RouteViolation(afterDetach) == DCGM_ST_OK);
+        }
+
+        std::ifstream logFile(testLogPath);
+        REQUIRE(logFile.is_open());
+
+        std::string content((std::istreambuf_iterator<char>(logFile)), std::istreambuf_iterator<char>());
+        logFile.close();
+
+        // Violations routed while detached are dropped outright rather than replayed on attach.
+        CHECK(content.find("\"currentValue\":91") == std::string::npos);
+        CHECK(content.find("\"currentValue\":92") != std::string::npos);
+        CHECK(content.find("\"currentValue\":93") == std::string::npos);
+
+        std::remove(testLogPath.c_str());
+    }
+
+    SECTION("FILE channel - rotates once the size limit is reached")
+    {
+        TestNotificationRouter fixture;
+        TempDir dir        = TempDir::Random("dcgm-violation-rotate-");
+        auto const path    = dir.Path() / "policy-violations.jsonl";
+        auto const backup1 = std::filesystem::path(path.native() + ".1");
+
+        DcgmPolicyNotificationRouter router(fixture.callbacks);
+        REQUIRE(router.EnableFileChannel(path, 30, 3) == DCGM_ST_OK);
+
+        // Each compact JSON record is larger than 10 bytes; three writes exceed 30.
+        for (int i = 0; i < 3; ++i)
+        {
+            auto violation
+                = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 80.0 + i, 70.0, DCGM_POLICY_CHANNEL_FILE);
+            REQUIRE(router.RouteViolation(violation) == DCGM_ST_OK);
+        }
+
+        REQUIRE(std::filesystem::exists(backup1));
     }
 
     SECTION("CALLBACK channel - registration")
@@ -263,94 +336,59 @@ TEST_CASE("DcgmPolicyNotificationRouter")
         REQUIRE(router.RouteViolation(violation) == DCGM_ST_OK);
     }
 
-    SECTION("CALLBACK channel - rate limiting suppresses repeats of the same fieldId within the window")
+    SECTION("CALLBACK channel - repeats within 5s are still delivered")
     {
+        // Registry::RecordViolation owns rateLimitSec. The router must not apply a second
+        // per-field 5s window, including --rateLimit 0.
+        timelib64_t constexpr firstTimestampUs  = 1000000;
+        timelib64_t constexpr withinOldWindowUs = 4000000;
+
         TestNotificationRouter fixture;
-
-        DcgmPolicyNotificationRouter router(fixture.callbacks);
-
-        auto guard = router.RegisterCallback(1, 100);
-        REQUIRE(guard.has_value());
-
-        auto violation1
-            = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 85.0, 80.0, DCGM_POLICY_CHANNEL_CALLBACK);
-        violation1.timestamp = 1000000;
-
-        auto violation2      = violation1;
-        violation2.timestamp = 1000000 + 4000000; // 4 seconds later (within 5s window — should be suppressed)
-
-        auto violation3      = violation1;
-        violation3.timestamp = 1000000 + 6000000; // 6 seconds later (past window — should be delivered)
-
-        REQUIRE(router.RouteViolation(violation1) == DCGM_ST_OK);
-        REQUIRE(router.RouteViolation(violation2) == DCGM_ST_OK);
-        REQUIRE(router.RouteViolation(violation3) == DCGM_ST_OK);
-
-        // Two deliveries: violation1 and violation3. violation2 was rate-limited.
-        REQUIRE(fixture.deliveredConditions.size() == 2);
-    }
-
-    SECTION("CALLBACK channel - stale timestamps do not regress rate limit state")
-    {
-        TestNotificationRouter fixture;
-
         DcgmPolicyNotificationRouter router(fixture.callbacks);
 
         auto guard = router.RegisterCallback(1, 100);
         REQUIRE(guard.has_value());
 
         auto first = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 85.0, 80.0, DCGM_POLICY_CHANNEL_CALLBACK);
-        first.timestamp = 10000000;
+        first.timestamp = firstTimestampUs;
 
-        auto stale      = first;
-        stale.timestamp = first.timestamp - 1000000;
-
-        auto stillLimited      = first;
-        stillLimited.timestamp = first.timestamp + 4000000;
-
-        auto outsideWindow      = first;
-        outsideWindow.timestamp = first.timestamp + 6000000;
+        auto withinFiveSeconds      = first;
+        withinFiveSeconds.timestamp = firstTimestampUs + withinOldWindowUs;
 
         REQUIRE(router.RouteViolation(first) == DCGM_ST_OK);
-        REQUIRE(router.RouteViolation(stale) == DCGM_ST_OK);
-        REQUIRE(router.RouteViolation(stillLimited) == DCGM_ST_OK);
-        REQUIRE(router.RouteViolation(outsideWindow) == DCGM_ST_OK);
+        REQUIRE(router.RouteViolation(withinFiveSeconds) == DCGM_ST_OK);
 
-        // first and outsideWindow deliver. stale is ignored and must not move the marker backwards;
-        // otherwise stillLimited would incorrectly be delivered.
-        REQUIRE(fixture.deliveredConditions.size() == 2);
+        CAPTURE(fixture.deliveredGpuIds, fixture.deliveredConditions);
+        REQUIRE(fixture.deliveredGpuIds == std::vector<unsigned int> { 0, 0 });
+        REQUIRE(fixture.deliveredConditions
+                == std::vector<dcgmPolicyCondition_t> { DCGM_POLICY_COND_THERMAL, DCGM_POLICY_COND_THERMAL });
     }
 
-    SECTION("CALLBACK channel - rate limiting is per (subscriber, fieldId), not per subscriber")
+    SECTION("CALLBACK channel - distinct entities both notify")
     {
-        // Regression guard: an earlier violation on one fieldId must not suppress a near-simultaneous
-        // violation on a different fieldId. Matches legacy DcgmPolicyManager::SetViolation semantics.
-        TestNotificationRouter fixture;
+        // The old per-(subscriber, fieldId) window dropped GPU 1 when GPU 0 had just fired.
+        timelib64_t constexpr firstTimestampUs = 1000000;
+        timelib64_t constexpr oneSecondUs      = 1000000;
 
+        TestNotificationRouter fixture;
         DcgmPolicyNotificationRouter router(fixture.callbacks);
 
         auto guard = router.RegisterCallback(1, 100);
         REQUIRE(guard.has_value());
 
-        auto thermal
-            = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 85.0, 80.0, DCGM_POLICY_CHANNEL_CALLBACK);
-        thermal.timestamp = 1000000;
+        auto gpu0 = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 0, 85.0, 80.0, DCGM_POLICY_CHANNEL_CALLBACK);
+        gpu0.timestamp = firstTimestampUs;
 
-        auto power
-            = fixture.CreateViolation(DCGM_FI_DEV_BOARD_POWER_WATTS, 0, 350.0, 300.0, DCGM_POLICY_CHANNEL_CALLBACK);
-        power.timestamp = 1000000 + 1000000; // 1 second later — well inside the 5s window
+        auto gpu1 = fixture.CreateViolation(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 1, 90.0, 80.0, DCGM_POLICY_CHANNEL_CALLBACK);
+        gpu1.timestamp = firstTimestampUs + oneSecondUs;
 
-        auto thermalAgain      = thermal;
-        thermalAgain.timestamp = 1000000 + 2000000; // 2s after thermal — within window, must be suppressed
+        REQUIRE(router.RouteViolation(gpu0) == DCGM_ST_OK);
+        REQUIRE(router.RouteViolation(gpu1) == DCGM_ST_OK);
 
-        REQUIRE(router.RouteViolation(thermal) == DCGM_ST_OK);
-        REQUIRE(router.RouteViolation(power) == DCGM_ST_OK);
-        REQUIRE(router.RouteViolation(thermalAgain) == DCGM_ST_OK);
-
-        // thermal + power delivered; thermalAgain suppressed by the per-fieldId thermal window.
-        REQUIRE(fixture.deliveredConditions.size() == 2);
-        REQUIRE(fixture.deliveredConditions[0] == DCGM_POLICY_COND_THERMAL);
-        REQUIRE(fixture.deliveredConditions[1] == DCGM_POLICY_COND_POWER);
+        CAPTURE(fixture.deliveredGpuIds, fixture.deliveredConditions);
+        REQUIRE(fixture.deliveredGpuIds == std::vector<unsigned int> { 0, 1 });
+        REQUIRE(fixture.deliveredConditions
+                == std::vector<dcgmPolicyCondition_t> { DCGM_POLICY_COND_THERMAL, DCGM_POLICY_COND_THERMAL });
     }
 
     SECTION("CALLBACK channel - field to condition mapping")

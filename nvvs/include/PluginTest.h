@@ -74,7 +74,11 @@ public:
     void SetGroupedStat(std::string const &groupName, std::string const &name, double value);
     void SetGroupedStat(std::string const &groupName, std::string const &name, long long value);
     std::vector<dcgmTimeseriesInfo_t> GetCustomGpuStat(unsigned int gpuId, std::string const &name);
-    void PopulateCustomStats(dcgmDiagCustomStats_t &customStats);
+    /** Populate the next page of custom stats.
+     * @param[out] customStats Destination for the next page of stats.
+     * @return DCGM_ST_OK on completion, including when no stats remain.
+     */
+    dcgmReturn_t PopulateCustomStats(dcgmDiagCustomStats_t &customStats);
 
     void RecordObservedMetric(unsigned int gpuId, std::string const &valueName, double value);
     observedMetrics_t GetObservedMetrics() const;

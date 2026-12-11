@@ -19,6 +19,7 @@
 #include <DcgmLogging.h>
 #include <DcgmOps.h>
 #include <DcgmOpsAnyUniquePtr.hpp>
+#include <PluginCommon.h>
 #include <PluginInterface.h>
 #include <PluginStrings.h>
 #include <dcgm_structs.h>
@@ -104,7 +105,7 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
     try
     {
         auto tmpNcclTestsPlugin
-            = std::make_unique<NcclTestsPlugin>(handle, std::make_unique<DcgmNs::DcgmOps>(), nvvsCommon);
+            = std::make_unique<NcclTestsPlugin>(handle, std::make_unique<DcgmNs::DcgmOps>(), *nvvsCommon);
         tmpNcclTestsPlugin->SetPluginAttr(pluginAttr);
         tmpNcclTestsPlugin->SetHangDetectMonitor(monitor);
         *userData = tmpNcclTestsPlugin.release();
@@ -122,33 +123,33 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
     }
 }
 
-void RunTest(char const *testName,
-             unsigned int /* timeout */,
-             unsigned int numParameters,
-             const dcgmDiagPluginTestParameter_t *testParameters,
-             dcgmDiagPluginEntityList_v1 const *entityInfo,
-             void *userData)
+dcgmReturn_t RunTest(char const *testName,
+                     unsigned int /* timeout */,
+                     unsigned int numParameters,
+                     const dcgmDiagPluginTestParameter_t *testParameters,
+                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                     void *userData)
 {
-    if (testName == nullptr || testParameters == nullptr || entityInfo == nullptr || userData == nullptr)
+    auto const ret
+        = DcgmNs::Nvvs::ValidateRunTestParameters(testName, numParameters, testParameters, entityInfo, userData);
+    if (ret != DCGM_ST_OK)
     {
-        log_error("[NcclTests] The RunTest function was called with invalid parameters: {}{}{}{}",
-                  (testName == nullptr ? "[testName is null]" : ""),
-                  (testParameters == nullptr ? "[testParameters is null]" : ""),
-                  (entityInfo == nullptr ? "[entityInfo is null]" : ""),
-                  (userData == nullptr ? "[userData is null]" : ""));
-        return;
+        return ret;
     }
     auto *ncclTestsPlugin = std::launder(reinterpret_cast<NcclTestsPlugin *>(userData));
     ncclTestsPlugin->Go(testName, entityInfo, numParameters, testParameters);
+    return DCGM_ST_OK;
 }
 
-void RetrieveCustomStats(char const * /* testName */, dcgmDiagCustomStats_t * /* customStats */, void * /* userData */)
+dcgmReturn_t RetrieveCustomStats(char const * /* testName */,
+                                 dcgmDiagCustomStats_t * /* customStats */,
+                                 void * /* userData */)
 {
     // There are no custom stats for this plugin
-    return;
+    return DCGM_ST_OK;
 }
 
-void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
+dcgmReturn_t RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
 {
     if (testName == nullptr || entityResults == nullptr || userData == nullptr)
     {
@@ -156,10 +157,10 @@ void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResul
                   (testName == nullptr ? "[testName is null]" : ""),
                   (entityResults == nullptr ? "[entityResults is null]" : ""),
                   (userData == nullptr ? "[userData is null]" : ""));
-        return;
+        return DCGM_ST_BADPARAM;
     }
     auto *ncclTestsPlugin = std::launder(reinterpret_cast<NcclTestsPlugin *>(userData));
-    ncclTestsPlugin->GetResults(testName, entityResults);
+    return ncclTestsPlugin->GetResults(testName, entityResults);
 }
 
 

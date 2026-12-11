@@ -233,7 +233,7 @@ public:
      * @param[in] path Import path copied from the module message.
      * @return DCGM_ST_OK on success, or a load/watch/persistence error code.
      */
-    dcgmReturn_t ImportPolicies(std::string const &path);
+    dcgmReturn_t ImportPolicies(std::string const &path, DcgmPolicyParseStats *parseStats = nullptr);
 
     /**
      * Get recent field-based policy violations.
@@ -323,6 +323,19 @@ private:
      * @return DCGM_ST_OK on success, or the first registry/routing error code.
      */
     dcgmReturn_t RoutePolicyViolations(std::vector<dcgm_policy_violation_t> const &violations);
+
+    /**
+     * Open the violation file and attach it to the router's FILE channel.
+     *
+     * Must run after persistence has loaded, so that violation_file settings from the config file
+     * are visible. A failure here leaves the FILE channel detached and is not fatal: the other
+     * channels continue to work and violations requesting FILE are dropped with a warning.
+     *
+     * @return DCGM_ST_OK if the log was opened and attached
+     * @return DCGM_ST_BADPARAM if the configured path is outside the allowed directories
+     * @return DCGM_ST_FILE_IO_ERROR if the log file could not be opened
+     */
+    dcgmReturn_t InitializeViolationFile();
 
     // mutex for use when manipulating members of this object
     DcgmMutex *m_mutex;

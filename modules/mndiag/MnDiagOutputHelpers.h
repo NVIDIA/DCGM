@@ -92,11 +92,15 @@ using HostnameToIpResolver = std::function<std::string(std::string const &)>;
 
 /** Build a mapping from output hostnames to expected hostnames.
  *
- * For each output host not found by exact or case-insensitive match in
- * @p nodeInfo keys, checks whether the expected host is a numeric IP. If so,
- * resolves the output hostname to an IPv4 address via @c ResolveHostnameToIp
- * and matches against the expected IP. Enforces a one-to-one mapping;
- * ambiguous or unresolvable hosts are not mapped.
+ * For each output host not found by exact match in @p nodeInfo keys, matches
+ * against the hostname each host reported for itself, then against the
+ * @p nodeInfo keys and their recorded MPI node names, ignoring case and
+ * trailing dots. Whatever remains unmatched is resolved to an IPv4 address via
+ * @c ResolveHostnameToIp and matched against the expected IP. Enforces a
+ * one-to-one mapping; ambiguous or unresolvable hosts are not mapped.
+ *
+ * Self-reported hostnames come from each host's GetNodeInfo response and need
+ * no resolver, so they are matched before any name resolution is attempted.
  *
  * Entries where the output and expected hostname are identical are omitted.
  *

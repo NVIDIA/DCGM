@@ -13,3 +13,10 @@
 # limitations under the License.
 
 add_subdirectory(tests)
+
+if (BUILD_TESTING)
+    target_sources(bw_checkertests
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/BwCheckerMain.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/BwCheckerMain.h")
+endif()

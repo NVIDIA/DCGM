@@ -94,7 +94,7 @@ dcgmPolicyOperator_t DcgmPolicy::GetPolicyOperator() const
 }
 
 /*****************************************************************************/
-std::vector<dcgmGroupEntityPair_t> const &DcgmPolicy::GetEntities() const
+std::vector<DcgmPolicyEntity> const &DcgmPolicy::GetEntities() const
 {
     return m_entities;
 }

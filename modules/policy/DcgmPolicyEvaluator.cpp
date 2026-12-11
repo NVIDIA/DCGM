@@ -62,15 +62,14 @@ dcgmReturn_t DcgmPolicyEvaluator::EvaluatePolicy(DcgmPolicy const &policy,
         return DCGM_ST_NOT_CONFIGURED;
     }
 
-    std::vector<dcgmGroupEntityPair_t> const &configuredEntities = policy.GetEntities();
+    auto const &configuredEntities = policy.GetEntities();
     if (!configuredEntities.empty())
     {
-        auto const entityIt = std::find_if(configuredEntities.begin(),
-                                           configuredEntities.end(),
-                                           [entity](dcgmGroupEntityPair_t const &configuredEntity) {
-                                               return configuredEntity.entityGroupId == entity.entityGroupId
-                                                      && configuredEntity.entityId == entity.entityId;
-                                           });
+        auto const entityIt = std::find_if(
+            configuredEntities.begin(), configuredEntities.end(), [entity](DcgmPolicyEntity const &configuredEntity) {
+                return configuredEntity.entityGroupId == entity.entityGroupId
+                       && configuredEntity.entityId == entity.entityId;
+            });
         if (entityIt == configuredEntities.end())
         {
             return DCGM_ST_NO_DATA;
@@ -104,6 +103,22 @@ dcgmReturn_t DcgmPolicyEvaluator::EvaluatePolicy(DcgmPolicy const &policy,
 void DcgmPolicyEvaluator::ClearFieldState(unsigned short fieldId)
 {
     m_previousValues.erase(fieldId);
+}
+
+/*****************************************************************************/
+void DcgmPolicyEvaluator::ClearEntityState(unsigned short fieldId, dcgmGroupEntityPair_t entity)
+{
+    auto fieldIt = m_previousValues.find(fieldId);
+    if (fieldIt == m_previousValues.end())
+    {
+        return;
+    }
+
+    fieldIt->second.erase({ entity.entityGroupId, entity.entityId });
+    if (fieldIt->second.empty())
+    {
+        m_previousValues.erase(fieldIt);
+    }
 }
 
 /*****************************************************************************/

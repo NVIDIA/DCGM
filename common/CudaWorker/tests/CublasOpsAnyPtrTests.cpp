@@ -24,7 +24,7 @@
 
 TEST_CASE("CublasOps type-erased wrappers forward CUBLAS calls to the wrapped implementation")
 {
-    STATIC_REQUIRE(std::is_constructible_v<CublasOpsAnyPtr, MockCublasOps *>);
+    STATIC_REQUIRE(std::is_constructible_v<CublasOpsAnyRef, MockCublasOps &>);
     STATIC_REQUIRE(std::is_convertible_v<std::unique_ptr<MockCublasOps>, CublasOpsAnyUniquePtr>);
     STATIC_REQUIRE_FALSE(std::is_copy_constructible_v<CublasOpsAnyUniquePtr>);
     STATIC_REQUIRE(std::is_move_constructible_v<CublasOpsAnyUniquePtr>);
@@ -43,151 +43,150 @@ TEST_CASE("CublasOps type-erased wrappers forward CUBLAS calls to the wrapped im
         float floatValue   = 1.0F;
         __half halfValue {};
 
-        CHECK(cublasOps->cublasCreate_v2(&handle) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasCreate_v2(&handle) == CUBLAS_STATUS_SUCCESS);
         CHECK(handle == reinterpret_cast<cublasHandle_t>(1));
-        CHECK(cublasOps->cublasGetVersion_v2(handle, &intValue) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasGetVersion_v2(handle, &intValue) == CUBLAS_STATUS_SUCCESS);
         CHECK(intValue == 0);
-        CHECK(cublasOps->cublasDgemv_v2(handle,
-                                        CUBLAS_OP_N,
-                                        1,
-                                        1,
-                                        &doubleValue,
-                                        &doubleValue,
-                                        1,
-                                        &doubleValue,
-                                        1,
-                                        &doubleValue,
-                                        &doubleValue,
-                                        1)
+        CHECK(cublasOps.cublasDgemv_v2(handle,
+                                       CUBLAS_OP_N,
+                                       1,
+                                       1,
+                                       &doubleValue,
+                                       &doubleValue,
+                                       1,
+                                       &doubleValue,
+                                       1,
+                                       &doubleValue,
+                                       &doubleValue,
+                                       1)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasDgemm_v2(handle,
-                                        CUBLAS_OP_N,
-                                        CUBLAS_OP_N,
-                                        1,
-                                        1,
-                                        1,
-                                        &doubleValue,
-                                        &doubleValue,
-                                        1,
-                                        &doubleValue,
-                                        1,
-                                        &doubleValue,
-                                        &doubleValue,
-                                        1)
+        CHECK(cublasOps.cublasDgemm_v2(handle,
+                                       CUBLAS_OP_N,
+                                       CUBLAS_OP_N,
+                                       1,
+                                       1,
+                                       1,
+                                       &doubleValue,
+                                       &doubleValue,
+                                       1,
+                                       &doubleValue,
+                                       1,
+                                       &doubleValue,
+                                       &doubleValue,
+                                       1)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasSgemm_v2(handle,
-                                        CUBLAS_OP_N,
-                                        CUBLAS_OP_N,
-                                        1,
-                                        1,
-                                        1,
-                                        &floatValue,
-                                        &floatValue,
-                                        1,
-                                        &floatValue,
-                                        1,
-                                        &floatValue,
-                                        &floatValue,
-                                        1)
+        CHECK(cublasOps.cublasSgemm_v2(handle,
+                                       CUBLAS_OP_N,
+                                       CUBLAS_OP_N,
+                                       1,
+                                       1,
+                                       1,
+                                       &floatValue,
+                                       &floatValue,
+                                       1,
+                                       &floatValue,
+                                       1,
+                                       &floatValue,
+                                       &floatValue,
+                                       1)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasHgemm(handle,
-                                     CUBLAS_OP_N,
-                                     CUBLAS_OP_N,
-                                     1,
-                                     1,
-                                     1,
-                                     &halfValue,
-                                     &halfValue,
-                                     1,
-                                     &halfValue,
-                                     1,
-                                     &halfValue,
-                                     &halfValue,
-                                     1)
+        CHECK(cublasOps.cublasHgemm(handle,
+                                    CUBLAS_OP_N,
+                                    CUBLAS_OP_N,
+                                    1,
+                                    1,
+                                    1,
+                                    &halfValue,
+                                    &halfValue,
+                                    1,
+                                    &halfValue,
+                                    1,
+                                    &halfValue,
+                                    &halfValue,
+                                    1)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasSetStream_v2(handle, nullptr) == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasDestroy_v2(handle) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasSetStream_v2(handle, nullptr) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasDestroy_v2(handle) == CUBLAS_STATUS_SUCCESS);
 
-        CHECK(cublasOps->cublasLtCreate(&ltHandle) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtCreate(&ltHandle) == CUBLAS_STATUS_SUCCESS);
         CHECK(ltHandle == reinterpret_cast<cublasLtHandle_t>(1));
-        CHECK(cublasOps->cublasLtGetProperty(static_cast<libraryPropertyType>(0), &intValue) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtGetProperty(static_cast<libraryPropertyType>(0), &intValue) == CUBLAS_STATUS_SUCCESS);
         CHECK(intValue == 0);
-        CHECK(cublasOps->cublasLtGetVersion() == 0);
-        CHECK(cublasOps->cublasLtMatmul(ltHandle,
-                                        matmulDesc,
-                                        &floatValue,
-                                        &floatValue,
-                                        matrixLayout,
-                                        &floatValue,
-                                        matrixLayout,
-                                        &floatValue,
-                                        &floatValue,
-                                        matrixLayout,
-                                        &floatValue,
-                                        matrixLayout,
-                                        &algo,
-                                        nullptr,
-                                        0,
-                                        nullptr)
+        CHECK(cublasOps.cublasLtGetVersion() == 0);
+        CHECK(cublasOps.cublasLtMatmul(ltHandle,
+                                       matmulDesc,
+                                       &floatValue,
+                                       &floatValue,
+                                       matrixLayout,
+                                       &floatValue,
+                                       matrixLayout,
+                                       &floatValue,
+                                       &floatValue,
+                                       matrixLayout,
+                                       &floatValue,
+                                       matrixLayout,
+                                       &algo,
+                                       nullptr,
+                                       0,
+                                       nullptr)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatmulAlgoConfigGetAttribute(
+        CHECK(cublasOps.cublasLtMatmulAlgoConfigGetAttribute(
                   &algo, static_cast<cublasLtMatmulAlgoConfigAttributes_t>(0), nullptr, 0, &sizeWritten)
               == CUBLAS_STATUS_SUCCESS);
         CHECK(sizeWritten == 0);
-        CHECK(cublasOps->cublasLtMatmulAlgoConfigSetAttribute(
+        CHECK(cublasOps.cublasLtMatmulAlgoConfigSetAttribute(
                   &algo, static_cast<cublasLtMatmulAlgoConfigAttributes_t>(0), nullptr, 0)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatmulAlgoGetHeuristic(ltHandle,
-                                                        matmulDesc,
-                                                        matrixLayout,
-                                                        matrixLayout,
-                                                        matrixLayout,
-                                                        matrixLayout,
-                                                        preference,
-                                                        1,
-                                                        &heuristicResult,
-                                                        &intValue)
+        CHECK(cublasOps.cublasLtMatmulAlgoGetHeuristic(ltHandle,
+                                                       matmulDesc,
+                                                       matrixLayout,
+                                                       matrixLayout,
+                                                       matrixLayout,
+                                                       matrixLayout,
+                                                       preference,
+                                                       1,
+                                                       &heuristicResult,
+                                                       &intValue)
               == CUBLAS_STATUS_SUCCESS);
         CHECK(intValue == 0);
-        CHECK(cublasOps->cublasLtMatmulAlgoInit(
+        CHECK(cublasOps.cublasLtMatmulAlgoInit(
                   ltHandle, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, 0, &algo)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatmulDescCreate(&matmulDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F)
-              == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtMatmulDescCreate(&matmulDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS);
         CHECK(matmulDesc == reinterpret_cast<cublasLtMatmulDesc_t>(1));
-        CHECK(cublasOps->cublasLtMatmulDescGetAttribute(
+        CHECK(cublasOps.cublasLtMatmulDescGetAttribute(
                   matmulDesc, static_cast<cublasLtMatmulDescAttributes_t>(0), nullptr, 0, &sizeWritten)
               == CUBLAS_STATUS_SUCCESS);
         CHECK(sizeWritten == 0);
-        CHECK(cublasOps->cublasLtMatmulDescSetAttribute(
+        CHECK(cublasOps.cublasLtMatmulDescSetAttribute(
                   matmulDesc, static_cast<cublasLtMatmulDescAttributes_t>(0), nullptr, 0)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatmulDescDestroy(matmulDesc) == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatmulPreferenceCreate(&preference) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtMatmulDescDestroy(matmulDesc) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtMatmulPreferenceCreate(&preference) == CUBLAS_STATUS_SUCCESS);
         CHECK(preference == reinterpret_cast<cublasLtMatmulPreference_t>(1));
-        CHECK(cublasOps->cublasLtMatmulPreferenceSetAttribute(
+        CHECK(cublasOps.cublasLtMatmulPreferenceSetAttribute(
                   preference, static_cast<cublasLtMatmulPreferenceAttributes_t>(0), nullptr, 0)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatmulPreferenceDestroy(preference) == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatrixLayoutCreate(&matrixLayout, CUDA_R_32F, 1, 1, 1) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtMatmulPreferenceDestroy(preference) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtMatrixLayoutCreate(&matrixLayout, CUDA_R_32F, 1, 1, 1) == CUBLAS_STATUS_SUCCESS);
         CHECK(matrixLayout == reinterpret_cast<cublasLtMatrixLayout_t>(1));
-        CHECK(cublasOps->cublasLtMatrixLayoutGetAttribute(
+        CHECK(cublasOps.cublasLtMatrixLayoutGetAttribute(
                   matrixLayout, static_cast<cublasLtMatrixLayoutAttribute_t>(0), nullptr, 0, &sizeWritten)
               == CUBLAS_STATUS_SUCCESS);
         CHECK(sizeWritten == 0);
-        CHECK(cublasOps->cublasLtMatrixLayoutSetAttribute(
+        CHECK(cublasOps.cublasLtMatrixLayoutSetAttribute(
                   matrixLayout, static_cast<cublasLtMatrixLayoutAttribute_t>(0), nullptr, 0)
               == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtMatrixLayoutDestroy(matrixLayout) == CUBLAS_STATUS_SUCCESS);
-        CHECK(cublasOps->cublasLtDestroy(ltHandle) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtMatrixLayoutDestroy(matrixLayout) == CUBLAS_STATUS_SUCCESS);
+        CHECK(cublasOps.cublasLtDestroy(ltHandle) == CUBLAS_STATUS_SUCCESS);
     };
 
     MockCublasOps borrowedMock;
-    CublasOpsAnyPtr borrowed(&borrowedMock);
+    CublasOpsAnyRef borrowed(borrowedMock);
     exerciseWrapper(borrowed);
 
     CublasOpsAnyUniquePtr owned(std::make_unique<MockCublasOps>());
-    auto ownedView = owned.AsAnyPtr();
+    auto ownedView = owned.AsAnyRef();
     exerciseWrapper(ownedView);
 }

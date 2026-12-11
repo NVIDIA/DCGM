@@ -109,7 +109,6 @@ def setupEnvironment(cmdArgs):
 
     # Tries to remove older log files
     remove_file_yolo(logFile)
-    remove_file_yolo(debugFile)
 
     print("============= TEST CONFIG ==========")
     print("TEST CYLES:   {}".format(cmdArgs.cycles))
@@ -261,7 +260,7 @@ class TestRunner():
         if (failCount != 0):
             if self.failed_runs > 0:
                 print(
-                    "%d of %d runs Failed. Please attach %s and %s to your bug report." %
+                    "%d of %d runs Failed. Please attach %s and the hostengine nvvs/%s log to your bug report." %
                     (self.failed_runs, cycles, logFile, debugFile))
             print("ExclusionCount: %d" % exclusion_total)
             print("FailCount: %d" % fail_total)

@@ -29,8 +29,8 @@ MemtestPlugin::MemtestPlugin(dcgmHandle_t handle,
                              DcgmNs::DcgmOpsAnyUniquePtr dcgmOps,
                              CudaOpsAnyUniquePtr cudaOps,
                              CudaCommonAnyUniquePtr cudaCommon,
-                             NvvsCommon *nvvsCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+                             NvvsCommon &nvvsCommon)
+    : Plugin(dcgmOps.AsAnyRef())
     , m_dcgmOpsUnique(std::move(dcgmOps))
     , m_cudaOpsUnique(std::move(cudaOps))
     , m_cudaCommonUnique(std::move(cudaCommon))
@@ -136,17 +136,14 @@ void MemtestPlugin::Go(std::string const &testName,
                                                  this,
                                                  m_handle,
                                                  m_dcgmOps,
-                                                 m_cudaOpsUnique.AsAnyPtr(),
-                                                 m_cudaCommonUnique.AsAnyPtr(),
+                                                 m_cudaOpsUnique.AsAnyRef(),
+                                                 m_cudaCommonUnique.AsAnyRef(),
                                                  m_nvvsCommon);
 
         st = memtest->Run(*entityInfo);
         if (main_should_stop)
         {
-            DcgmError d { DcgmError::GpuIdTag::Unknown };
-            DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, d);
-            AddError(testName, d);
-            SetResult(testName, NVVS_RESULT_SKIP);
+            SetResultForStop(testName);
         }
         else if (st)
         {

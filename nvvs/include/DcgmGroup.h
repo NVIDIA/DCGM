@@ -18,13 +18,13 @@
 
 #include "DcgmGdFieldGroup.h"
 #include "dcgm_structs.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <memory>
 
 class DcgmGroup
 {
 public:
-    explicit DcgmGroup(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit DcgmGroup(DcgmNs::DcgmOpsAnyRef dcgmOps);
     DcgmGroup(DcgmGroup &&other) noexcept;
     ~DcgmGroup();
 
@@ -120,7 +120,7 @@ private:
     dcgmHandle_t m_handle;  // DCGM connection handle.
     std::unique_ptr<dcgmGroupInfo_t> m_info;
     DcgmGdFieldGroup *m_fieldGroup;
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
 };
 
 #endif

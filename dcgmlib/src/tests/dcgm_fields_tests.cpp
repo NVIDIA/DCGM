@@ -16,15 +16,57 @@
 // Opt into deprecated aliases so this compatibility test runs in source-tree builds.
 #undef DCGM_DEPRECATED
 #define DCGM_DEPRECATED 1
+#include <Defer.hpp>
 #include <ScopedDcgmFields.hpp>
 #include <dcgm_fields.h>
 #include <dcgm_fields_internal.hpp>
 #include <dcgm_nvml.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstring>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
+
+namespace
+{
+void CheckFieldMetadata(dcgm_field_meta_p fieldMeta,
+                        unsigned short fieldId,
+                        char const *tag,
+                        char fieldType,
+                        int scope,
+                        dcgm_field_entity_group_t entityLevel)
+{
+    REQUIRE(fieldMeta != nullptr);
+    CHECK(fieldMeta->fieldId == fieldId);
+    CHECK(fieldMeta->fieldType == fieldType);
+    REQUIRE(fieldMeta->tag != nullptr);
+    CHECK(std::strcmp(fieldMeta->tag, tag) == 0);
+    CHECK(fieldMeta->scope == scope);
+    CHECK(fieldMeta->entityLevel == entityLevel);
+    REQUIRE(fieldMeta->valueFormat != nullptr);
+    CHECK(fieldMeta->valueFormat->width > 0);
+}
+
+void CheckNvLinkBytesPerSecondMetadata(dcgm_field_meta_p metadata, unsigned short fieldId, std::string_view tag)
+{
+    REQUIRE(metadata != nullptr);
+    CHECK(metadata->fieldId == fieldId);
+    CHECK(metadata->fieldType == DCGM_FT_INT64);
+    CHECK(metadata->scope == DCGM_FS_DEVICE);
+    CHECK(metadata->entityLevel == DCGM_FE_GPU);
+    CHECK(std::string_view(metadata->tag) == tag);
+    REQUIRE(metadata->valueFormat != nullptr);
+    CHECK(std::string_view(metadata->valueFormat->unit) == "");
+}
+} // namespace
 
 TEST_CASE("dcgm_fields: CPU SDC result field metadata")
 {
@@ -39,12 +81,93 @@ TEST_CASE("dcgm_fields: CPU SDC result field metadata")
     CHECK(metadata->entityLevel == DCGM_FE_NONE);
     CHECK(std::string_view(metadata->tag) == "cpu_sdc_test_result");
     REQUIRE(metadata->valueFormat != nullptr);
-    CHECK(std::string_view(metadata->valueFormat->shortName) == "CPUSDCRES");
+}
+
+SCENARIO("dcgm_fields: NIC EUD result field metadata")
+{
+    ScopedDcgmFields fields;
+
+    auto const *metadata = DcgmFieldGetById(DCGM_FI_DEV_DIAG_NIC_EUD_RESULT);
+
+    REQUIRE(metadata != nullptr);
+    CHECK(metadata->fieldId == 365);
+    CHECK(metadata->fieldType == DCGM_FT_INT64);
+    CHECK(metadata->scope == DCGM_FS_GLOBAL);
+    CHECK(metadata->entityLevel == DCGM_FE_NONE);
+    CHECK(std::string_view(metadata->tag) == "nic_eud_test_result");
+    CHECK(DcgmFieldGetByTag("nic_eud_test_result") == metadata);
+    REQUIRE(metadata->valueFormat != nullptr);
+}
+
+SCENARIO("dcgm_fields: NvSwitch name field metadata")
+{
+    STATIC_REQUIRE(DCGM_FI_DEV_NVSWITCH_NAME == 898);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVSWITCH_NAME >= DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVSWITCH_NAME <= DCGM_FI_SYSTEM_NVSWITCH_LAST_ID);
+
+    ScopedDcgmFields fields;
+
+    auto const *metadata = DcgmFieldGetById(DCGM_FI_DEV_NVSWITCH_NAME);
+
+    REQUIRE(metadata != nullptr);
+    CHECK(metadata->fieldId == DCGM_FI_DEV_NVSWITCH_NAME);
+    CHECK(metadata->fieldType == DCGM_FT_STRING);
+    CHECK(metadata->scope == DCGM_FS_ENTITY);
+    CHECK(metadata->entityLevel == DCGM_FE_SWITCH);
+    CHECK(std::string_view(metadata->tag) == "nvswitch_name");
+    CHECK(DcgmFieldGetByTag("nvswitch_name") == metadata);
+    REQUIRE(metadata->valueFormat != nullptr);
+    CHECK(metadata->valueFormat->width == 40);
+    CHECK(std::string_view(metadata->valueFormat->unit).empty());
+}
+
+TEST_CASE("dcgm_fields: ConnectX field metadata")
+{
+    ScopedDcgmFields fields;
+
+    struct Metadata
+    {
+        unsigned short fieldId;
+        std::string_view tag;
+    };
+
+    std::array<Metadata, 3> const expectedMetadata = {
+        Metadata { DCGM_FI_DEV_CONNECTX_GUID, "cx_guid" },
+        Metadata { DCGM_FI_DEV_CONNECTX_NAME, "cx_name" },
+        Metadata { DCGM_FI_DEV_CONNECTX_PCI_BUS_ID, "cx_pci_bus_id" },
+    };
+
+    for (auto const &expected : expectedMetadata)
+    {
+        DYNAMIC_SECTION(expected.tag)
+        {
+            auto const *metadata = DcgmFieldGetById(expected.fieldId);
+
+            REQUIRE(metadata != nullptr);
+            CHECK(metadata->fieldId == expected.fieldId);
+            CHECK(metadata->fieldType == DCGM_FT_STRING);
+            CHECK(metadata->scope == DCGM_FS_ENTITY);
+            CHECK(metadata->entityLevel == DCGM_FE_CONNECTX);
+            CHECK(std::string_view(metadata->tag) == expected.tag);
+            REQUIRE(metadata->valueFormat != nullptr);
+        }
+    }
 }
 
 TEST_CASE("dcgm_fields: deprecated aliases resolve to canonical field IDs")
 {
     // REQUIRE(DEPRECATED == CANONICAL)
+    REQUIRE(DCGM_FI_FIRST_VGPU_FIELD_ID == DCGM_FI_SYSTEM_VGPU_FIRST_ID);
+    REQUIRE(DCGM_FI_LAST_VGPU_FIELD_ID == DCGM_FI_SYSTEM_VGPU_LAST_ID);
+    REQUIRE(DCGM_FI_MAX_VGPU_FIELDS == DCGM_FI_SYSTEM_VGPU_MAX_IDS);
+    REQUIRE(DCGM_FI_INTERNAL_FIELDS_0_START == DCGM_FI_SYSTEM_INTERNAL_FIRST_ID);
+    REQUIRE(DCGM_FI_INTERNAL_FIELDS_0_END == DCGM_FI_SYSTEM_INTERNAL_LAST_ID);
+    REQUIRE(DCGM_FI_FIRST_NVSWITCH_FIELD_ID == DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID);
+    REQUIRE(DCGM_FI_LAST_NVSWITCH_FIELD_ID == DCGM_FI_SYSTEM_NVSWITCH_LAST_ID);
+    REQUIRE(DCGM_FI_MAX_NVSWITCH_FIELDS == DCGM_FI_SYSTEM_NVSWITCH_MAX_IDS);
+    REQUIRE(DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID == DCGM_FI_SYSTEM_CONNECTX_FIRST_ID);
+    REQUIRE(DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID == DCGM_FI_SYSTEM_CONNECTX_LAST_ID);
+    REQUIRE(DCGM_FI_MAX_FIELDS == DCGM_FI_SYSTEM_FIELD_MAX_IDS);
     REQUIRE(DCGM_FI_UNKNOWN == DCGM_FI_SYSTEM_FIELD_UNKNOWN);
     REQUIRE(DCGM_FI_DRIVER_VERSION == DCGM_FI_SYSTEM_DRIVER_VERSION);
     REQUIRE(DCGM_FI_NVML_VERSION == DCGM_FI_SYSTEM_NVML_VERSION);
@@ -260,6 +383,10 @@ TEST_CASE("dcgm_fields: deprecated aliases resolve to canonical field IDs")
     REQUIRE(DCGM_FI_PROF_PIPE_FP64_ACTIVE == DCGM_FI_PROF_FP64_UTIL_RATIO);
     REQUIRE(DCGM_FI_PROF_PIPE_FP32_ACTIVE == DCGM_FI_PROF_FP32_UTIL_RATIO);
     REQUIRE(DCGM_FI_PROF_PIPE_FP16_ACTIVE == DCGM_FI_PROF_FP16_UTIL_RATIO);
+    REQUIRE(DCGM_FI_PROF_PCIE_TX_BYTES == DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND);
+    REQUIRE(DCGM_FI_PROF_PCIE_RX_BYTES == DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND);
+    REQUIRE(DCGM_FI_PROF_NVLINK_TX_BYTES == DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND);
+    REQUIRE(DCGM_FI_PROF_NVLINK_RX_BYTES == DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND);
     REQUIRE(DCGM_FI_PROF_PIPE_TENSOR_IMMA_ACTIVE == DCGM_FI_PROF_IMMA_UTIL_RATIO);
     REQUIRE(DCGM_FI_PROF_PIPE_TENSOR_HMMA_ACTIVE == DCGM_FI_PROF_HMMA_UTIL_RATIO);
     REQUIRE(DCGM_FI_PROF_PIPE_TENSOR_DFMA_ACTIVE == DCGM_FI_PROF_DFMA_UTIL_RATIO);
@@ -282,6 +409,10 @@ TEST_CASE("dcgm_fields: deprecated aliases resolve to canonical field IDs")
     REQUIRE(DCGM_FI_PROF_NVJPG7_ACTIVE == DCGM_FI_PROF_NVJPG_UTIL_7_RATIO);
     REQUIRE(DCGM_FI_PROF_NVOFA0_ACTIVE == DCGM_FI_PROF_NVOFA_UTIL_0_RATIO);
     REQUIRE(DCGM_FI_PROF_NVOFA1_ACTIVE == DCGM_FI_PROF_NVOFA_UTIL_1_RATIO);
+    REQUIRE(DCGM_FI_PROF_C2C_TX_ALL_BYTES == DCGM_FI_PROF_C2C_TX_BYTES_PER_SECOND);
+    REQUIRE(DCGM_FI_PROF_C2C_TX_DATA_BYTES == DCGM_FI_PROF_C2C_TX_DATA_BYTES_PER_SECOND);
+    REQUIRE(DCGM_FI_PROF_C2C_RX_ALL_BYTES == DCGM_FI_PROF_C2C_RX_BYTES_PER_SECOND);
+    REQUIRE(DCGM_FI_PROF_C2C_RX_DATA_BYTES == DCGM_FI_PROF_C2C_RX_DATA_BYTES_PER_SECOND);
     REQUIRE(DCGM_FI_DEV_CPU_UTIL_TOTAL == DCGM_FI_DEV_CPU_UTIL_RATIO);
     REQUIRE(DCGM_FI_DEV_CPU_UTIL_USER == DCGM_FI_DEV_CPU_UTIL_USER_RATIO);
     REQUIRE(DCGM_FI_DEV_CPU_UTIL_NICE == DCGM_FI_DEV_CPU_UTIL_NICE_RATIO);
@@ -351,6 +482,28 @@ TEST_CASE("dcgm_fields: deprecated aliases resolve to canonical field IDs")
     REQUIRE(DCGM_FI_DEV_GET_GPU_RECOVERY_ACTION == DCGM_FI_DEV_GPU_RECOVERY_ACTION);
 }
 
+TEST_CASE("dcgm_fields: profiling byte-rate fields use bytes-per-second metadata names")
+{
+    ScopedDcgmFields fields;
+
+    auto const [fieldId, tag] = GENERATE(table<unsigned short, char const *>({
+        { DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND, "pcie_tx_bytes_per_second" },
+        { DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND, "pcie_rx_bytes_per_second" },
+        { DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, "prof_nvlink_tx_bytes_per_second" },
+        { DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, "prof_nvlink_rx_bytes_per_second" },
+        { DCGM_FI_PROF_C2C_TX_BYTES_PER_SECOND, "c2c_tx_bytes_per_second" },
+        { DCGM_FI_PROF_C2C_TX_DATA_BYTES_PER_SECOND, "c2c_tx_data_bytes_per_second" },
+        { DCGM_FI_PROF_C2C_RX_BYTES_PER_SECOND, "c2c_rx_bytes_per_second" },
+        { DCGM_FI_PROF_C2C_RX_DATA_BYTES_PER_SECOND, "c2c_rx_data_bytes_per_second" },
+    }));
+
+    auto const *metadata = DcgmFieldGetById(fieldId);
+    REQUIRE(metadata != nullptr);
+    CHECK(std::string_view(metadata->tag) == tag);
+    REQUIRE(metadata->valueFormat != nullptr);
+    CHECK(DcgmFieldGetByTag(tag) == metadata);
+}
+
 TEST_CASE("dcgm_fields: legacy NVLink profiling fields read their identity values from NVML GPM metrics")
 {
     std::array<unsigned int, 36> const expectedMetricIds = {
@@ -373,18 +526,19 @@ TEST_CASE("dcgm_fields: legacy NVLink profiling fields read their identity value
         NVML_GPM_METRIC_NVLINK_L16_TX_PER_SEC, NVML_GPM_METRIC_NVLINK_L16_RX_PER_SEC,
         NVML_GPM_METRIC_NVLINK_L17_TX_PER_SEC, NVML_GPM_METRIC_NVLINK_L17_RX_PER_SEC,
     };
-    static_assert(DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST - DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST + 1
+    static_assert(DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID - DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID + 1
                   == expectedMetricIds.size());
 
     std::array<unsigned int, NVML_GPM_METRIC_MAX + 1> metricValues {};
     for (std::size_t i = 0; i < expectedMetricIds.size(); ++i)
     {
-        metricValues[expectedMetricIds[i]] = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST + static_cast<unsigned int>(i);
+        metricValues[expectedMetricIds[i]]
+            = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID + static_cast<unsigned int>(i);
     }
 
     for (std::size_t i = 0; i < expectedMetricIds.size(); ++i)
     {
-        unsigned int const fieldId  = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST + static_cast<unsigned int>(i);
+        unsigned int const fieldId  = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID + static_cast<unsigned int>(i);
         bool isPercentageField      = true;
         unsigned int const metricId = DcgmFieldIdToNvmlGpmMetricId(fieldId, DCGM_FE_GPU, isPercentageField);
 
@@ -415,7 +569,7 @@ TEST_CASE("dcgm_fields: deprecated NVLink profiling symbols retain 4.7 compatibi
     for (std::size_t i = 0; i < publicLegacyIds.size(); ++i)
     {
         CAPTURE(i);
-        CHECK(publicLegacyIds[i] == DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST + i);
+        CHECK(publicLegacyIds[i] == DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID + i);
     }
 
     CHECK(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK == DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID);
@@ -434,10 +588,10 @@ TEST_CASE("dcgm_fields: deprecated NVLink profiling IDs retain metadata and tags
     };
 
     std::array<Metadata, 6> const expectedMetadata = {
-        Metadata { DCGM_FI_PROF_NVLINK_TX_BYTES, "nvlink_tx_bytes", DCGM_FE_GPU },
-        Metadata { DCGM_FI_PROF_NVLINK_RX_BYTES, "nvlink_rx_bytes", DCGM_FE_GPU },
-        Metadata { DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST, "nvlink_l0_tx_bytes", DCGM_FE_GPU },
-        Metadata { DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST, "nvlink_l17_rx_bytes", DCGM_FE_GPU },
+        Metadata { DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, "prof_nvlink_tx_bytes_per_second", DCGM_FE_GPU },
+        Metadata { DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, "prof_nvlink_rx_bytes_per_second", DCGM_FE_GPU },
+        Metadata { DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID, "nvlink_l0_tx_bytes", DCGM_FE_GPU },
+        Metadata { DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID, "nvlink_l17_rx_bytes", DCGM_FE_GPU },
         Metadata { DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID, "nvlink_tx_bytes_per_link", DCGM_FE_LINK },
         Metadata { DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID, "nvlink_rx_bytes_per_link", DCGM_FE_LINK },
     };
@@ -471,11 +625,11 @@ TEST_CASE("dcgm_fields: canonical NVLink profiling fields overload GPU aggregate
     };
 
     bool isPercentageField = true;
-    CHECK(DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_PROF_NVLINK_TX_BYTES, DCGM_FE_GPU, isPercentageField)
+    CHECK(DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, DCGM_FE_GPU, isPercentageField)
           == NVML_GPM_METRIC_NVLINK_TOTAL_TX_PER_SEC);
     CHECK_FALSE(isPercentageField);
     isPercentageField = true;
-    CHECK(DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_PROF_NVLINK_RX_BYTES, DCGM_FE_GPU, isPercentageField)
+    CHECK(DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, DCGM_FE_GPU, isPercentageField)
           == NVML_GPM_METRIC_NVLINK_TOTAL_RX_PER_SEC);
     CHECK_FALSE(isPercentageField);
 
@@ -485,13 +639,13 @@ TEST_CASE("dcgm_fields: canonical NVLink profiling fields overload GPU aggregate
 
         isPercentageField = true;
         CHECK(DcgmFieldIdToNvmlGpmMetricId(
-                  DCGM_FI_PROF_NVLINK_TX_BYTES, DCGM_FE_LINK, isPercentageField, mapping.linkIndex)
+                  DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, DCGM_FE_LINK, isPercentageField, mapping.linkIndex)
               == mapping.txMetricId);
         CHECK_FALSE(isPercentageField);
 
         isPercentageField = true;
         CHECK(DcgmFieldIdToNvmlGpmMetricId(
-                  DCGM_FI_PROF_NVLINK_RX_BYTES, DCGM_FE_LINK, isPercentageField, mapping.linkIndex)
+                  DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, DCGM_FE_LINK, isPercentageField, mapping.linkIndex)
               == mapping.rxMetricId);
         CHECK_FALSE(isPercentageField);
 
@@ -508,7 +662,535 @@ TEST_CASE("dcgm_fields: canonical NVLink profiling fields overload GPU aggregate
         CHECK_FALSE(isPercentageField);
     }
 
-    CHECK(DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_PROF_NVLINK_TX_BYTES, DCGM_FE_LINK, isPercentageField, 36) == 0);
+    CHECK(DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, DCGM_FE_LINK, isPercentageField, 36)
+          == 0);
     CHECK(DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID, DCGM_FE_LINK, isPercentageField, 36)
           == 0);
+}
+
+TEST_CASE("dcgm_fields: NvSwitch voltage volts field metadata")
+{
+    ScopedDcgmFields fields;
+
+    auto const *metadata = DcgmFieldGetById(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS);
+
+    REQUIRE(metadata != nullptr);
+    CHECK(metadata->fieldId == DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS);
+    CHECK(metadata->fieldType == DCGM_FT_DOUBLE);
+    CHECK(metadata->scope == DCGM_FS_ENTITY);
+    CHECK(metadata->entityLevel == DCGM_FE_SWITCH);
+    CHECK(std::string_view(metadata->tag) == "nvswitch_voltage_volts");
+    REQUIRE(metadata->valueFormat != nullptr);
+}
+
+TEST_CASE("dcgm_fields: NvSwitch IDDQ amps field metadata")
+{
+    ScopedDcgmFields fields;
+
+    struct Case
+    {
+        unsigned short fieldId;
+        char const *tag;
+    };
+
+    Case const cases[] = {
+        { DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS, "nvswitch_iddq_amps" },
+        { DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS, "nvswitch_iddq_rev_amps" },
+        { DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS, "nvswitch_iddq_dvdd_amps" },
+    };
+
+    for (auto const &testCase : cases)
+    {
+        CAPTURE(testCase.fieldId, testCase.tag);
+
+        auto const *metadata = DcgmFieldGetById(testCase.fieldId);
+
+        REQUIRE(metadata != nullptr);
+        CHECK(metadata->fieldId == testCase.fieldId);
+        CHECK(metadata->fieldType == DCGM_FT_DOUBLE);
+        CHECK(metadata->scope == DCGM_FS_ENTITY);
+        CHECK(metadata->entityLevel == DCGM_FE_SWITCH);
+        CHECK(std::string_view(metadata->tag) == testCase.tag);
+        REQUIRE(metadata->valueFormat != nullptr);
+    }
+}
+
+SCENARIO("dcgm_fields: NVLink directional bytes-per-second field metadata")
+{
+    ScopedDcgmFields fields;
+
+    STATIC_REQUIRE(DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND + 17 == DCGM_FI_DEV_NVLINK_TX_L17_BYTES_PER_SECOND);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVLINK_TX_L17_BYTES_PER_SECOND + 1 == DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND + 1 == DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND + 17 == DCGM_FI_DEV_NVLINK_RX_L17_BYTES_PER_SECOND);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVLINK_RX_L17_BYTES_PER_SECOND + 1 == DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL == DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND + 1);
+    STATIC_REQUIRE(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL == DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL + 1);
+    STATIC_REQUIRE(DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO == DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL + 1);
+
+    GIVEN("a directional lane bytes-per-second field id")
+    {
+        auto const [baseFieldId, tagInfix] = GENERATE(table<unsigned short, char const *>({
+            { DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND, "tx" },
+            { DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND, "rx" },
+        }));
+        auto const lane                    = GENERATE(range(0, 18));
+        CAPTURE(baseFieldId, tagInfix, lane);
+
+        unsigned short const fieldId = static_cast<unsigned short>(baseFieldId + lane);
+        auto const tag = std::string("nvlink_") + tagInfix + "_l" + std::to_string(lane) + "_bytes_per_second";
+
+        WHEN("its metadata is looked up")
+        {
+            auto const *metadata = DcgmFieldGetById(fieldId);
+
+            THEN("it is an INT64 FE_GPU device field with the expected names")
+            {
+                CheckNvLinkBytesPerSecondMetadata(metadata, fieldId, tag);
+            }
+        }
+    }
+
+    GIVEN("a directional all-lanes bytes-per-second field id")
+    {
+        auto const [fieldId, tag] = GENERATE(table<unsigned short, char const *>({
+            { DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND, "nvlink_tx_bytes_per_second" },
+            { DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND, "nvlink_rx_bytes_per_second" },
+        }));
+        CAPTURE(fieldId, tag);
+
+        WHEN("its metadata is looked up")
+        {
+            auto const *metadata = DcgmFieldGetById(fieldId);
+
+            THEN("it is an INT64 FE_GPU device field with the expected names")
+            {
+                CheckNvLinkBytesPerSecondMetadata(metadata, fieldId, tag);
+            }
+        }
+    }
+
+    GIVEN("a legacy or base-unit per-link NVLink throughput field")
+    {
+        auto const [fieldId, tag, unit] = GENERATE(table<unsigned short, char const *, char const *>({
+            { DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK, "nvlink_throughput_per_link", "MB/" },
+            { DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK, "nvlink_tx_throughput_per_link", "MB/" },
+            { DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK, "nvlink_rx_throughput_per_link", "MB/" },
+            { DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+              "nvlink_throughput_per_link_bytes_per_second",
+              "B/s" },
+            { DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND, "nvlink_tx_per_link_bytes_per_second", "B/s" },
+            { DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND, "nvlink_rx_per_link_bytes_per_second", "B/s" },
+        }));
+        CAPTURE(fieldId);
+
+        WHEN("its metadata is looked up")
+        {
+            auto const *metadata = DcgmFieldGetById(fieldId);
+
+            THEN("it is an INT64 FE_LINK field with the expected names and units")
+            {
+                CheckFieldMetadata(metadata, fieldId, tag, DCGM_FT_INT64, DCGM_FS_ENTITY, DCGM_FE_LINK);
+                CHECK(std::string_view(metadata->valueFormat->unit) == unit);
+                CHECK(DcgmFieldGetByTag(tag) == metadata);
+            }
+        }
+    }
+}
+
+SCENARIO("dcgm_fields: NvSwitch link byte total metadata")
+{
+    ScopedDcgmFields fields;
+
+    GIVEN("a per-link NvSwitch byte-total field id")
+    {
+        auto const [fieldId, tag] = GENERATE(table<unsigned short, char const *>({
+            { DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL, "nvswitch_link_tx_bytes_total" },
+            { DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL, "nvswitch_link_rx_bytes_total" },
+        }));
+        CAPTURE(fieldId, tag);
+
+        WHEN("its metadata is looked up")
+        {
+            auto const *metadata = DcgmFieldGetById(fieldId);
+
+            THEN("it is an INT64 FE_LINK cumulative byte counter")
+            {
+                REQUIRE(metadata != nullptr);
+                CHECK(metadata->fieldId == fieldId);
+                CHECK(metadata->fieldType == DCGM_FT_INT64);
+                CHECK(metadata->scope == DCGM_FS_ENTITY);
+                CHECK(metadata->entityLevel == DCGM_FE_LINK);
+                CHECK(std::string_view(metadata->tag) == tag);
+                REQUIRE(metadata->valueFormat != nullptr);
+                CHECK(std::string_view(metadata->valueFormat->unit) == "B");
+            }
+        }
+    }
+}
+
+SCENARIO("dcgm_fields: NvSwitch byte total metadata")
+{
+    ScopedDcgmFields fields;
+
+    GIVEN("a switch-level NvSwitch byte-total field id")
+    {
+        auto const [fieldId, tag] = GENERATE(table<unsigned short, char const *>({
+            { DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL, "nvswitch_tx_bytes_total" },
+            { DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL, "nvswitch_rx_bytes_total" },
+        }));
+        CAPTURE(fieldId, tag);
+
+        WHEN("its metadata is looked up")
+        {
+            auto const *metadata = DcgmFieldGetById(fieldId);
+
+            THEN("it is an INT64 FE_SWITCH cumulative byte counter")
+            {
+                REQUIRE(metadata != nullptr);
+                CHECK(metadata->fieldId == fieldId);
+                CHECK(metadata->fieldType == DCGM_FT_INT64);
+                CHECK(metadata->scope == DCGM_FS_ENTITY);
+                CHECK(metadata->entityLevel == DCGM_FE_SWITCH);
+                CHECK(std::string_view(metadata->tag) == tag);
+                REQUIRE(metadata->valueFormat != nullptr);
+                CHECK(std::string_view(metadata->valueFormat->unit) == "B");
+            }
+        }
+    }
+}
+
+TEST_CASE("dcgm_fields runtime metadata lookup")
+{
+    STATIC_REQUIRE(sizeof(dcgm_field_output_format_t) == 16);
+    STATIC_REQUIRE(offsetof(dcgm_field_output_format_t, unit) == 10);
+    STATIC_REQUIRE(offsetof(dcgm_field_output_format_t, width) == 14);
+
+    GIVEN("the field metadata table is not initialized")
+    {
+        DcgmFieldsTerm();
+        DcgmNs::Defer reinit([] { REQUIRE(DcgmFieldsInit() == 0); });
+
+        WHEN("metadata is queried before initialization")
+        {
+            THEN("lookups fail without producing field metadata")
+            {
+                CHECK(DcgmFieldGetById(DCGM_FI_DEV_GPU_NAME) == nullptr);
+                CHECK(DcgmFieldGetByTag("name") == nullptr);
+
+                std::vector<unsigned short> fieldIds { DCGM_FI_DEV_GPU_NAME };
+                CHECK(DcgmFieldGetAllFieldIds(fieldIds) != 0);
+                CHECK(fieldIds == std::vector<unsigned short> { DCGM_FI_DEV_GPU_NAME });
+            }
+        }
+    }
+
+    GIVEN("the field metadata table is initialized")
+    {
+        ScopedDcgmFields fields;
+
+        WHEN("well-known fields are queried by id and tag")
+        {
+            auto const gpuNameById     = DcgmFieldGetById(DCGM_FI_DEV_GPU_NAME);
+            auto const gpuNameByTag    = DcgmFieldGetByTag("name");
+            auto const gpuTempById     = DcgmFieldGetById(DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+            auto const driverVerById   = DcgmFieldGetById(DCGM_FI_SYSTEM_DRIVER_VERSION);
+            auto const switchLinkByTag = DcgmFieldGetByTag("nvswitch_nvlink_status");
+
+            THEN("the returned metadata describes the expected public field contracts")
+            {
+                CHECK(gpuNameById == gpuNameByTag);
+                CheckFieldMetadata(
+                    gpuNameById, DCGM_FI_DEV_GPU_NAME, "name", DCGM_FT_STRING, DCGM_FS_DEVICE, DCGM_FE_GPU_CI);
+                CheckFieldMetadata(
+                    gpuTempById, DCGM_FI_DEV_GPU_TEMP_CELSIUS, "gpu_temp", DCGM_FT_INT64, DCGM_FS_DEVICE, DCGM_FE_GPU);
+                CheckFieldMetadata(driverVerById,
+                                   DCGM_FI_SYSTEM_DRIVER_VERSION,
+                                   "driver_version",
+                                   DCGM_FT_STRING,
+                                   DCGM_FS_GLOBAL,
+                                   DCGM_FE_NONE);
+                CheckFieldMetadata(switchLinkByTag,
+                                   DCGM_FI_DEV_NVSWITCH_LINK_STATUS,
+                                   "nvswitch_nvlink_status",
+                                   DCGM_FT_INT64,
+                                   DCGM_FS_ENTITY,
+                                   DCGM_FE_LINK);
+            }
+        }
+
+        WHEN("invalid field identifiers and tags are queried")
+        {
+            THEN("the lookup helpers return null")
+            {
+                CHECK(DcgmFieldGetById(0) == nullptr);
+                CHECK(DcgmFieldGetById(DCGM_FI_SYSTEM_FIELD_MAX_IDS) == nullptr);
+                CHECK(DcgmFieldGetByTag(nullptr) == nullptr);
+                CHECK(DcgmFieldGetByTag("not_a_dcgm_field") == nullptr);
+            }
+        }
+
+        WHEN("the complete field id list is requested")
+        {
+            std::vector<unsigned short> fieldIds { 42 };
+            auto const result = DcgmFieldGetAllFieldIds(fieldIds);
+
+            THEN("the helper replaces the caller vector with sorted valid field ids")
+            {
+                REQUIRE(result == 0);
+                REQUIRE_FALSE(fieldIds.empty());
+                CHECK(std::is_sorted(fieldIds.begin(), fieldIds.end()));
+                CHECK(std::find(fieldIds.begin(), fieldIds.end(), DCGM_FI_DEV_GPU_NAME) != fieldIds.end());
+                CHECK(std::find(fieldIds.begin(), fieldIds.end(), DCGM_FI_DEV_GPU_TEMP_CELSIUS) != fieldIds.end());
+                CHECK(std::find(fieldIds.begin(), fieldIds.end(), DCGM_FI_DEV_NVSWITCH_LINK_STATUS) != fieldIds.end());
+                CHECK(std::find(fieldIds.begin(), fieldIds.end(), 0) == fieldIds.end());
+                for (auto const fieldId : fieldIds)
+                {
+                    CAPTURE(fieldId);
+                    auto const *metadata = DcgmFieldGetById(fieldId);
+                    REQUIRE(metadata != nullptr);
+                    REQUIRE(metadata->valueFormat != nullptr);
+                    CHECK(std::ranges::all_of(metadata->valueFormat->reserved, [](char byte) { return byte == 0; }));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("dcgm_fields entity group strings are stable")
+{
+    std::array<std::pair<dcgm_field_entity_group_t, char const *>, 9> const groups = { {
+        { DCGM_FE_GPU, "GPU" },
+        { DCGM_FE_VGPU, "vGPU" },
+        { DCGM_FE_SWITCH, "Switch" },
+        { DCGM_FE_GPU_I, "GPU_I" },
+        { DCGM_FE_GPU_CI, "GPU_CI" },
+        { DCGM_FE_LINK, "LINK" },
+        { DCGM_FE_CPU, "CPU" },
+        { DCGM_FE_CPU_CORE, "CPU_CORE" },
+        { DCGM_FE_CONNECTX, "ConnectX" },
+    } };
+
+    GIVEN("public entity group values")
+    {
+        WHEN("the entity groups are converted to text")
+        {
+            THEN("the expected stable labels are returned")
+            {
+                for (auto const &[entityGroup, expectedText] : groups)
+                {
+                    CAPTURE(entityGroup);
+                    auto const text = DcgmFieldsGetEntityGroupString(entityGroup);
+
+                    REQUIRE(text != nullptr);
+                    CHECK(std::strcmp(text, expectedText) == 0);
+                }
+            }
+        }
+    }
+
+    GIVEN("an unknown entity group value")
+    {
+        auto const entityGroup = static_cast<dcgm_field_entity_group_t>(9999);
+
+        WHEN("the entity group is converted to text")
+        {
+            auto const text = DcgmFieldsGetEntityGroupString(entityGroup);
+
+            THEN("the fallback label is returned")
+            {
+                REQUIRE(text != nullptr);
+                CHECK(std::strcmp(text, "None") == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("dcgm_fields maps profiling fields to NVML GPM metrics")
+{
+    ScopedDcgmFields fields;
+
+    GIVEN("profiling fields that report percentages")
+    {
+        std::array<unsigned int, 7> const percentageFields = {
+            DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO, DCGM_FI_PROF_SM_UTIL_RATIO,   DCGM_FI_PROF_SM_OCCUPANCY_RATIO,
+            DCGM_FI_PROF_TENSOR_UTIL_RATIO,    DCGM_FI_PROF_DRAM_UTIL_RATIO, DCGM_FI_PROF_FP64_UTIL_RATIO,
+            DCGM_FI_PROF_FP16_UTIL_RATIO,
+        };
+
+        WHEN("the fields are mapped to NVML GPM metrics")
+        {
+            THEN("metric ids are returned and percentage scaling is required")
+            {
+                for (auto const fieldId : percentageFields)
+                {
+                    CAPTURE(fieldId);
+                    bool isPercentageField = false;
+                    auto const metricId    = DcgmFieldIdToNvmlGpmMetricId(fieldId, DCGM_FE_GPU, isPercentageField);
+
+                    CHECK(metricId != 0);
+                    CHECK(isPercentageField);
+                }
+            }
+        }
+    }
+
+    GIVEN("profiling fields that report byte counters or bandwidth")
+    {
+        std::array<unsigned int, 8> const counterFields = {
+            DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND,   DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND,
+            DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND,
+            DCGM_FI_PROF_C2C_TX_BYTES_PER_SECOND,    DCGM_FI_PROF_C2C_RX_DATA_BYTES_PER_SECOND,
+            DCGM_FI_PROF_SM_CYCLES_ELAPSED_TOTAL,    DCGM_FI_PROF_FP32_CYCLES_ACTIVE_TOTAL,
+        };
+
+        WHEN("the fields are mapped to NVML GPM metrics")
+        {
+            THEN("metric ids are returned without percentage scaling")
+            {
+                for (auto const fieldId : counterFields)
+                {
+                    CAPTURE(fieldId);
+                    bool isPercentageField = true;
+                    auto const metricId    = DcgmFieldIdToNvmlGpmMetricId(fieldId, DCGM_FE_GPU, isPercentageField);
+
+                    CHECK(metricId != 0);
+                    CHECK_FALSE(isPercentageField);
+                }
+            }
+        }
+    }
+
+    GIVEN("legacy percentage fields and their ratio replacements")
+    {
+        auto const [legacyFieldId,
+                    ratioFieldId,
+                    nvmlMetricId] = GENERATE(table<unsigned int, unsigned int, unsigned int>({
+            { DCGM_FI_PROF_HOSTMEM_CACHE_HIT, DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO, NVML_GPM_METRIC_HOSTMEM_CACHE_HIT },
+            { DCGM_FI_PROF_HOSTMEM_CACHE_MISS,
+              DCGM_FI_PROF_HOSTMEM_CACHE_MISS_RATIO,
+              NVML_GPM_METRIC_HOSTMEM_CACHE_MISS },
+            { DCGM_FI_PROF_PEERMEM_CACHE_HIT, DCGM_FI_PROF_PEERMEM_CACHE_HIT_RATIO, NVML_GPM_METRIC_PEERMEM_CACHE_HIT },
+            { DCGM_FI_PROF_PEERMEM_CACHE_MISS,
+              DCGM_FI_PROF_PEERMEM_CACHE_MISS_RATIO,
+              NVML_GPM_METRIC_PEERMEM_CACHE_MISS },
+        }));
+
+        THEN("both IDs map to the same NVML metric but only the replacement is scaled")
+        {
+            bool isLegacyPercentageField = true;
+            bool isRatioPercentageField  = false;
+
+            CHECK(DcgmFieldIdToNvmlGpmMetricId(legacyFieldId, DCGM_FE_GPU, isLegacyPercentageField) == nvmlMetricId);
+            CHECK(DcgmFieldIdToNvmlGpmMetricId(ratioFieldId, DCGM_FE_GPU, isRatioPercentageField) == nvmlMetricId);
+            CHECK_FALSE(isLegacyPercentageField);
+            CHECK(isRatioPercentageField);
+        }
+    }
+
+    GIVEN("a non-profiling field id")
+    {
+        WHEN("the field is mapped to an NVML GPM metric")
+        {
+            bool isPercentageField = true;
+            auto const metricId
+                = DcgmFieldIdToNvmlGpmMetricId(DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_FE_GPU, isPercentageField);
+
+            THEN("the mapping fails and clears percentage classification")
+            {
+                CHECK(metricId == 0);
+                CHECK_FALSE(isPercentageField);
+            }
+        }
+    }
+}
+
+TEST_CASE("dcgm_fields: Host and peer memory cache field metadata")
+{
+    ScopedDcgmFields fields;
+
+    struct Metadata
+    {
+        unsigned short fieldId;
+        char fieldType;
+        char const *tag;
+    };
+
+    std::array<Metadata, 8> const cases = {
+        Metadata { DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO, DCGM_FT_DOUBLE, "hostmem_cache_hit_ratio" },
+        Metadata { DCGM_FI_PROF_HOSTMEM_CACHE_MISS_RATIO, DCGM_FT_DOUBLE, "hostmem_cache_miss_ratio" },
+        Metadata { DCGM_FI_PROF_PEERMEM_CACHE_HIT_RATIO, DCGM_FT_DOUBLE, "peermem_cache_hit_ratio" },
+        Metadata { DCGM_FI_PROF_PEERMEM_CACHE_MISS_RATIO, DCGM_FT_DOUBLE, "peermem_cache_miss_ratio" },
+        Metadata { DCGM_FI_PROF_HOSTMEM_CACHE_HIT, DCGM_FT_INT64, "hostmem_cache_hit" },
+        Metadata { DCGM_FI_PROF_HOSTMEM_CACHE_MISS, DCGM_FT_INT64, "hostmem_cache_miss" },
+        Metadata { DCGM_FI_PROF_PEERMEM_CACHE_HIT, DCGM_FT_INT64, "peermem_cache_hit" },
+        Metadata { DCGM_FI_PROF_PEERMEM_CACHE_MISS, DCGM_FT_INT64, "peermem_cache_miss" },
+    };
+
+    for (auto const &testCase : cases)
+    {
+        CAPTURE(testCase.fieldId, testCase.tag);
+        auto const *metadata = DcgmFieldGetById(testCase.fieldId);
+
+        CheckFieldMetadata(metadata, testCase.fieldId, testCase.tag, testCase.fieldType, DCGM_FS_DEVICE, DCGM_FE_GPU);
+    }
+
+    STATIC_REQUIRE(DCGM_FI_PROF_PEERMEM_CACHE_MISS_RATIO == DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO + 3);
+    STATIC_REQUIRE(DCGM_FI_SYSTEM_FIELD_MAX_IDS == DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND + 1);
+}
+
+SCENARIO("dcgm_fields: power smoothing ratio metadata")
+{
+    ScopedDcgmFields fields;
+
+    struct Metadata
+    {
+        unsigned short fieldId;
+        char const *tag;
+    };
+
+    std::array const cases {
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_MAX_PERCENT_TMP_FLOOR_SETTING,
+                   "power_smoothing_max_percent_tmp_floor_setting" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_MAX_TMP_FLOOR_RATIO, "power_smoothing_max_tmp_floor_ratio" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_MIN_PERCENT_TMP_FLOOR_SETTING,
+                   "power_smoothing_min_percent_tmp_floor_setting" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_MIN_TMP_FLOOR_RATIO, "power_smoothing_min_tmp_floor_ratio" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_HW_CIRCUITRY_PERCENT_LIFETIME_REMAINING,
+                   "power_smoothing_hw_circuitry_percent_lifetime_r" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_LIFETIME_REMAINING_RATIO, "power_smoothing_lifetime_remaining_ratio" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_PERCENT_TMP_FLOOR, "power_smoothing_profile_percent_tmp_floor" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_TMP_FLOOR_RATIO, "power_smoothing_profile_tmp_floor_ratio" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_PERCENT_TMP_FLOOR,
+                   "power_smoothing_admin_override_percent_tmp_floo" },
+        Metadata { DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_TMP_FLOOR_RATIO,
+                   "power_smoothing_admin_override_tmp_floor_ratio" },
+    };
+
+    for (auto const &testCase : cases)
+    {
+        CAPTURE(testCase.fieldId, testCase.tag);
+        auto const *metadata = DcgmFieldGetById(testCase.fieldId);
+        CheckFieldMetadata(metadata, testCase.fieldId, testCase.tag, DCGM_FT_DOUBLE, DCGM_FS_DEVICE, DCGM_FE_GPU);
+    }
+}
+
+SCENARIO("DcgmFields: internal process fields preserve IDs and register ratio metadata")
+{
+    ScopedDcgmFields fields;
+    STATIC_REQUIRE(DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO == 212);
+    STATIC_REQUIRE(DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO == 213);
+    STATIC_REQUIRE(DCGM_FI_DEV_GPU_COMPUTE_PIDS == 221);
+
+    auto const [fieldId, tag] = GENERATE(table<unsigned short, char const *>({
+        { DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO, "memory_process_util_ratio" },
+        { DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO, "sm_process_util_ratio" },
+    }));
+    CAPTURE(fieldId);
+    auto const *metadata = DcgmFieldGetById(fieldId);
+    REQUIRE(metadata != nullptr);
+    CHECK(metadata->fieldType == DCGM_FT_DOUBLE);
+    CHECK(metadata->entityLevel == DCGM_FE_GPU);
+    CHECK(metadata->scope == DCGM_FS_DEVICE);
+    CHECK(std::string_view(metadata->tag) == tag);
 }

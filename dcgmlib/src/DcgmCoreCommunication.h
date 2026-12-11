@@ -64,6 +64,7 @@ public:
     dcgmReturn_t ProcessRequestInCore(dcgm_module_command_header_t *header);
 
 private:
+    dcgmReturn_t ProcessGetConfiguredLogFilePath(dcgm_module_command_header_t *header);
     std::optional<DcgmCacheManagerAnyPtr> m_cacheManagerPtr; // Owned elsewhere, not freed. Used to process API requests
     DcgmGroupManager *m_groupManagerPtr;                     // Owned elsewhere, not freed. Used to process API requests
 
@@ -117,7 +118,6 @@ private:
     dcgmReturn_t ProcessGetMigUtilization(dcgm_module_command_header_t *header);
     dcgmReturn_t ProcessGetMigIndicesForEntity(dcgm_module_command_header_t *header);
     dcgmReturn_t ProcessGetServiceAccount(dcgm_module_command_header_t *header);
-    dcgmReturn_t ProcessGetConfiguredLogFilePath(dcgm_module_command_header_t *header);
     dcgmReturn_t ProcessGetGpuInstanceHierarchy(dcgm_module_command_header_t *header);
     dcgmReturn_t ProcessResourceReserve(dcgm_module_command_header_t *header);
     dcgmReturn_t ProcessResourceFree(dcgm_module_command_header_t *header);
@@ -130,6 +130,8 @@ private:
     dcgmReturn_t ProcessChildProcessGetStdOutHandle(dcgm_module_command_header_t *header);
     dcgmReturn_t ProcessChildProcessGetDataChannelHandle(dcgm_module_command_header_t *header);
     dcgmReturn_t ProcessChildProcessManagerReset(dcgm_module_command_header_t *header);
+    dcgmReturn_t ProcessGetErrorThresholds(dcgm_module_command_header_t *header);
+    dcgmReturn_t ProcessGetErrorThresholdsChecksum(dcgm_module_command_header_t *header);
 };
 
 #endif

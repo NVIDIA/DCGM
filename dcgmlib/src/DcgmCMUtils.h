@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,11 +18,44 @@
 #include "dcgm_fields.h"
 #include "dcgm_nvml.h"
 #include "dcgm_structs.h"
+#include "timelib.h"
 
 #include "DcgmLogging.h"
 
+#include <vector>
+
 /*************************************************************************/
 bool DcgmFieldIsMappedToNvmlField(dcgm_field_meta_p fieldMeta, bool driver520OrNewer);
+
+/*************************************************************************/
+/**
+ * Validate that profiling/GPM fields are not watched faster than the supported minimum interval.
+ *
+ * @param[in] fieldIds Field IDs requested by the watch operation.
+ * @param[in] monitorIntervalUsec Requested watch interval in microseconds.
+ *
+ * @return DCGM_ST_OK when the interval is valid for all fields.
+ * @return DCGM_ST_WATCH_FREQUENCY when a profiling/GPM field is requested too frequently.
+ */
+[[nodiscard]] dcgmReturn_t DcgmValidateProfFieldWatchFrequency(std::vector<unsigned short> const &fieldIds,
+                                                               timelib64_t monitorIntervalUsec);
+
+/*************************************************************************/
+/**
+ * Validate that a profiling/GPM field is not watched faster than the supported minimum interval.
+ *
+ * @param[in] entityGroupId Entity group ID for the watched entity.
+ * @param[in] entityId Entity ID for the watched entity.
+ * @param[in] dcgmFieldId Field ID requested by the watch operation.
+ * @param[in] monitorIntervalUsec Requested watch interval in microseconds.
+ *
+ * @return DCGM_ST_OK when the interval is valid for the field.
+ * @return DCGM_ST_WATCH_FREQUENCY when a profiling/GPM field is requested too frequently.
+ */
+[[nodiscard]] dcgmReturn_t DcgmValidateProfFieldWatchFrequency(dcgm_field_entity_group_t entityGroupId,
+                                                               dcgm_field_eid_t entityId,
+                                                               unsigned short dcgmFieldId,
+                                                               timelib64_t monitorIntervalUsec);
 
 /*************************************************************************/
 /* Convert a NVML return code to an appropriate null value */
@@ -48,3 +81,11 @@ double NvmlErrorToDoubleValue(nvmlReturn_t nvmlReturn);
  * These fields can be queried with DCGM_FE_LINK entity type for per-link values (NVLink5+ only).
  */
 [[nodiscard]] bool DcgmFieldIsNvLinkCountField(unsigned short fieldId) noexcept;
+
+/**
+ * Map NVML GRID licensable features to DCGM_FI_DEV_VGPU_LICENSE_STATUS.
+ *
+ * @param[in] licFeat GRID licensable features returned by NVML.
+ * @return 1 when the Virtual GPU feature is currently licensed, otherwise 0.
+ */
+[[nodiscard]] long long VgpuLicenseStatusFromGridFeatures(nvmlGridLicensableFeatures_t const &licFeat) noexcept;

@@ -245,7 +245,8 @@ void MnDiagMpiMnubergemmRunner::ParseTestOutput(int fd, void *responseStruct, no
         }
     }
 
-    PopulateResponseFromParsedData(*response, parsed, nodeInfo);
+    auto aliasMap = BuildHostAliasMap(parsed.uniqueHostnames, nodeInfo);
+    PopulateResponseFromParsedData(*response, parsed, nodeInfo, aliasMap);
 
     std::unordered_set<std::string> hostsWithErrorsSet;
     for (auto const &entityKey : parsed.entityErrors)

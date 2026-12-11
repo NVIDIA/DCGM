@@ -30,6 +30,7 @@ target_link_libraries(dcgmmodulepolicy
         sdk_nvml_essentials_objects
         jsoncpp_static
         yaml-cpp::yaml-cpp
+        Boost::iostreams
 )
 target_sources(dcgmmodulepolicy
     PRIVATE
@@ -38,6 +39,7 @@ target_sources(dcgmmodulepolicy
         DcgmModulePolicy.h
         DcgmPolicyManager.cpp
         DcgmPolicyManager.h
+        DcgmPolicyUtilsCore.cpp
         DcgmPolicy.cpp
         DcgmPolicy.h
         DcgmPolicyRegistry.cpp

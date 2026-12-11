@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -38,8 +38,8 @@ typedef struct
     unsigned int gpuId;       //!< GPU ID
     unsigned int eccMode;     //!< ECC Mode  (0: Disabled, 1 : Enabled, DCGM_INT32_BLANK : Ignored)
     unsigned int computeMode; //!< Compute Mode (One of DCGM_CONFIG_COMPUTEMODE_? OR DCGM_INT32_BLANK to Ignore)
-    dcgmConfigPerfStateSettings_t perfState; //!< Performance State Settings (clocks / boost mode)
-    dcgmConfigPowerLimit_t powerLimit;       //!< Power Limits
+    dcgmConfigPerfStateSettings_v1 perfState; //!< Performance State Settings (clocks / boost mode)
+    dcgmConfigPowerLimit_t powerLimit;        //!< Power Limits
 } dcgmVgpuConfig_v1;
 
 /**

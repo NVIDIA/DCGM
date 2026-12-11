@@ -101,9 +101,9 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
                               HangDetectMonitor *monitor)
 {
     CudaOpsAnyUniquePtr cudaOps       = std::make_unique<CudaOps>();
-    CudaCommonAnyUniquePtr cudaCommon = std::make_unique<CudaCommon>(cudaOps.AsAnyPtr());
+    CudaCommonAnyUniquePtr cudaCommon = std::make_unique<CudaCommon>(cudaOps.AsAnyRef());
     auto memtestp                     = std::make_unique<MemtestPlugin>(
-        handle, std::make_unique<DcgmNs::DcgmOps>(), std::move(cudaOps), std::move(cudaCommon), nvvsCommon);
+        handle, std::make_unique<DcgmNs::DcgmOps>(), std::move(cudaOps), std::move(cudaCommon), *nvvsCommon);
 
     memtestp->SetPluginAttr(pluginAttr);
     memtestp->SetHangDetectMonitor(monitor);
@@ -112,31 +112,43 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
     return DCGM_ST_OK;
 }
 
-void RunTest(char const *testName,
-             unsigned int /* timeout */,
-             unsigned int numParameters,
-             const dcgmDiagPluginTestParameter_t *testParameters,
-             dcgmDiagPluginEntityList_v1 const *entityInfo,
-             void *userData)
+dcgmReturn_t RunTest(char const *testName,
+                     unsigned int /* timeout */,
+                     unsigned int numParameters,
+                     const dcgmDiagPluginTestParameter_t *testParameters,
+                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                     void *userData)
 {
+    auto const ret
+        = DcgmNs::Nvvs::ValidateRunTestParameters(testName, numParameters, testParameters, entityInfo, userData);
+    if (ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
     auto *memtestp = static_cast<MemtestPlugin *>(userData);
     memtestp->Go(testName, entityInfo, numParameters, testParameters);
+    return DCGM_ST_OK;
 }
 
 
-void RetrieveCustomStats(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData)
+dcgmReturn_t RetrieveCustomStats(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData)
 {
-    if (testName != nullptr && customStats != nullptr)
+    if (testName != nullptr && customStats != nullptr && userData != nullptr)
     {
         auto *memtestp = static_cast<MemtestPlugin *>(userData);
-        memtestp->PopulateCustomStats(testName, *customStats);
+        return memtestp->PopulateCustomStats(testName, *customStats);
     }
+    return DCGM_ST_BADPARAM;
 }
 
-void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
+dcgmReturn_t RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
 {
+    if (testName == nullptr || entityResults == nullptr || userData == nullptr)
+    {
+        return DCGM_ST_BADPARAM;
+    }
     auto *memtestp = static_cast<MemtestPlugin *>(userData);
-    memtestp->GetResults(testName, entityResults);
+    return memtestp->GetResults(testName, entityResults);
 }
 
 } // END extern "C"

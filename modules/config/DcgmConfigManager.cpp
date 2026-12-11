@@ -52,8 +52,9 @@ dcgmReturn_t DcgmConfigManager::GetConsistentErrorCode(DcgmConfigManagerStatusLi
     return commonError;
 }
 
-DcgmConfigManager::DcgmConfigManager(dcgmCoreCallbacks_t &dcc)
+DcgmConfigManager::DcgmConfigManager(dcgmCoreCallbacks_t &dcc, bool usingInjectionNvml)
     : mpCoreProxy(dcc)
+    , m_usingInjectionNvml(usingInjectionNvml)
 {
     mClocksConfigured = 0;
 
@@ -61,6 +62,11 @@ DcgmConfigManager::DcgmConfigManager(dcgmCoreCallbacks_t &dcc)
     memset(m_activeConfig, 0, sizeof(m_activeConfig));
     InitAliveEntities();
     m_mutex = tmpMutex.release();
+}
+
+bool DcgmConfigManager::HasRequiredPrivileges() const
+{
+    return DcgmNs::Utils::IsRunningAsRoot() || m_usingInjectionNvml;
 }
 
 /*****************************************************************************/
@@ -200,17 +206,30 @@ dcgmReturn_t DcgmConfigManager::HelperSetPowerLimit(unsigned int gpuId, dcgmConf
 dcgmReturn_t DcgmConfigManager::HelperSetPerfState(unsigned int gpuId, dcgmConfig_t *setConfig)
 {
     dcgmReturn_t dcgmRet;
-    unsigned int targetMemClock, targetSmClock;
+    long long targetMemClock, targetSmClock;
     dcgmcm_sample_t value;
 
     targetMemClock = setConfig->perfState.targetClocks.memClock;
     targetSmClock  = setConfig->perfState.targetClocks.smClock;
 
-    if (DCGM_INT32_IS_BLANK(targetMemClock) && DCGM_INT32_IS_BLANK(targetSmClock))
+    if (DCGM_INT64_IS_BLANK(targetMemClock) && DCGM_INT64_IS_BLANK(targetSmClock))
     {
         log_debug("Both memClock and smClock were blank for gpuId {}", gpuId);
         /* Ignore the clock settings if both clock values are BLANK */
         return DCGM_ST_OK;
+    }
+
+    // The cache manager's device setter still takes MHz; preserve 64-bit sentinels.
+    for (auto clock : { &targetMemClock, &targetSmClock })
+    {
+        if (!DCGM_INT64_IS_BLANK(*clock))
+        {
+            if (*clock < 0 || *clock % 1000000 != 0 || *clock / 1000000 >= DCGM_INT32_BLANK)
+            {
+                return DCGM_ST_BADPARAM;
+            }
+            *clock /= 1000000;
+        }
     }
 
     /* Update the Clock Configured to 1 */
@@ -220,8 +239,8 @@ dcgmReturn_t DcgmConfigManager::HelperSetPerfState(unsigned int gpuId, dcgmConfi
     if (targetMemClock == 0 && targetSmClock == 0)
     {
         memset(&value, 0, sizeof(value));
-        value.val.i64  = nvcmvalue_int32_to_int64(targetMemClock);
-        value.val2.i64 = nvcmvalue_int32_to_int64(targetSmClock);
+        value.val.i64  = targetMemClock;
+        value.val2.i64 = targetSmClock;
 
         /* Set the clock. 0-0 implies Reset */
         dcgmRet = mpCoreProxy.SetValue(gpuId, DCGM_FI_DEV_APP_MEM_CLOCK, &value);
@@ -272,8 +291,8 @@ dcgmReturn_t DcgmConfigManager::HelperSetPerfState(unsigned int gpuId, dcgmConfi
 
     /* Set the clock */
     memset(&value, 0, sizeof(value));
-    value.val.i64  = nvcmvalue_int32_to_int64(targetMemClock);
-    value.val2.i64 = nvcmvalue_int32_to_int64(targetSmClock);
+    value.val.i64  = targetMemClock;
+    value.val2.i64 = targetSmClock;
     dcgmRet        = mpCoreProxy.SetValue(gpuId, DCGM_FI_DEV_APP_MEM_CLOCK, &value);
     switch (dcgmRet)
     {
@@ -479,8 +498,8 @@ static void dcmBlankConfig(dcgmConfig_t *config, unsigned int gpuId)
     config->computeMode                     = DCGM_INT32_BLANK;
     config->perfState.syncBoost             = DCGM_INT32_BLANK;
     config->perfState.targetClocks.version  = dcgmClockSet_version;
-    config->perfState.targetClocks.memClock = DCGM_INT32_BLANK;
-    config->perfState.targetClocks.smClock  = DCGM_INT32_BLANK;
+    config->perfState.targetClocks.memClock = DCGM_INT64_BLANK;
+    config->perfState.targetClocks.smClock  = DCGM_INT64_BLANK;
     config->powerLimit.type                 = DCGM_CONFIG_POWER_CAP_INDIVIDUAL;
     config->powerLimit.val                  = DCGM_INT32_BLANK;
     for (unsigned int i = 0; i < DCGM_POWER_PROFILE_ARRAY_SIZE; i++)
@@ -546,12 +565,12 @@ void DcgmConfigManager::HelperMergeTargetConfiguration(unsigned int gpuId,
             break;
         }
 
-        case DCGM_FI_DEV_APP_SM_CLOCK: /* Fall-through is intentional */
-        case DCGM_FI_DEV_APP_MEM_CLOCK:
+        case DCGM_FI_DEV_SM_APP_CLOCK_HERTZ: /* Fall-through is intentional */
+        case DCGM_FI_DEV_MEMORY_APP_CLOCK_HERTZ:
         {
-            if (!DCGM_INT32_IS_BLANK(setConfig->perfState.targetClocks.memClock))
+            if (!DCGM_INT64_IS_BLANK(setConfig->perfState.targetClocks.memClock))
                 targetConfig->perfState.targetClocks.memClock = setConfig->perfState.targetClocks.memClock;
-            if (!DCGM_INT32_IS_BLANK(setConfig->perfState.targetClocks.smClock))
+            if (!DCGM_INT64_IS_BLANK(setConfig->perfState.targetClocks.smClock))
                 targetConfig->perfState.targetClocks.smClock = setConfig->perfState.targetClocks.smClock;
             break;
         }
@@ -616,7 +635,7 @@ dcgmReturn_t DcgmConfigManager::SetConfigGpu(unsigned int gpuId,
         return DCGM_ST_VER_MISMATCH;
     }
 
-    if (!DcgmNs::Utils::IsRunningAsRoot())
+    if (!HasRequiredPrivileges())
     {
         log_debug("SetConfig not supported for non-root");
         statusList->AddStatus(DCGM_INT32_BLANK, DCGM_FI_SYSTEM_FIELD_UNKNOWN, DCGM_ST_REQUIRES_ROOT);
@@ -695,7 +714,7 @@ dcgmReturn_t DcgmConfigManager::SetConfigGpu(unsigned int gpuId,
         // re-attached.
         case DCGM_ST_OK:
         case DCGM_ST_GPU_IS_LOST:
-            HelperMergeTargetConfiguration(gpuId, DCGM_FI_DEV_APP_SM_CLOCK, setConfig);
+            HelperMergeTargetConfiguration(gpuId, DCGM_FI_DEV_SM_APP_CLOCK_HERTZ, setConfig);
             break;
         default:
         {
@@ -704,7 +723,7 @@ dcgmReturn_t DcgmConfigManager::SetConfigGpu(unsigned int gpuId,
             statusList->AddStatus(gpuId, DCGM_FI_DEV_APP_MEM_CLOCK, dcgmRet);
 
             if ((dcgmRet != DCGM_ST_BADPARAM) && (dcgmRet != DCGM_ST_NOT_SUPPORTED))
-                HelperMergeTargetConfiguration(gpuId, DCGM_FI_DEV_APP_SM_CLOCK, setConfig);
+                HelperMergeTargetConfiguration(gpuId, DCGM_FI_DEV_SM_APP_CLOCK_HERTZ, setConfig);
         }
         break;
     }
@@ -794,8 +813,8 @@ dcgmReturn_t DcgmConfigManager::GetCurrentConfigGpu(unsigned int gpuId, dcgmConf
     entities.push_back(entityPair);
 
     fieldIds.push_back(DCGM_FI_DEV_ECC_MODE);
-    fieldIds.push_back(DCGM_FI_DEV_APP_MEM_CLOCK);
-    fieldIds.push_back(DCGM_FI_DEV_APP_SM_CLOCK);
+    fieldIds.push_back(DCGM_FI_DEV_MEMORY_APP_CLOCK_HERTZ);
+    fieldIds.push_back(DCGM_FI_DEV_SM_APP_CLOCK_HERTZ);
     fieldIds.push_back(DCGM_FI_DEV_BOARD_POWER_LIMIT_REQUESTED_WATTS);
     fieldIds.push_back(DCGM_FI_DEV_GPU_COMPUTE_MODE);
     fieldIds.push_back(DCGM_FI_DEV_BOARD_POWER_PROFILE_REQUESTED_MASK);
@@ -833,12 +852,12 @@ dcgmReturn_t DcgmConfigManager::GetCurrentConfigGpu(unsigned int gpuId, dcgmConf
                 config->eccMode = nvcmvalue_int64_to_int32(fv->value.i64);
                 break;
 
-            case DCGM_FI_DEV_APP_MEM_CLOCK:
-                config->perfState.targetClocks.memClock = nvcmvalue_int64_to_int32(fv->value.i64);
+            case DCGM_FI_DEV_MEMORY_APP_CLOCK_HERTZ:
+                config->perfState.targetClocks.memClock = fv->value.i64;
                 break;
 
-            case DCGM_FI_DEV_APP_SM_CLOCK:
-                config->perfState.targetClocks.smClock = nvcmvalue_int64_to_int32(fv->value.i64);
+            case DCGM_FI_DEV_SM_APP_CLOCK_HERTZ:
+                config->perfState.targetClocks.smClock = fv->value.i64;
                 break;
 
             case DCGM_FI_DEV_BOARD_POWER_LIMIT_REQUESTED_WATTS:
@@ -879,7 +898,7 @@ dcgmReturn_t DcgmConfigManager::GetCurrentConfig(unsigned int groupId,
     }
     *numConfigs = 0;
 
-    if (!DcgmNs::Utils::IsRunningAsRoot())
+    if (!HasRequiredPrivileges())
     {
         log_debug("GetCurrentConfig not supported for non-root");
         statusList->AddStatus(DCGM_INT32_BLANK, DCGM_FI_SYSTEM_FIELD_UNKNOWN, DCGM_ST_REQUIRES_ROOT);
@@ -941,7 +960,7 @@ dcgmReturn_t DcgmConfigManager::GetTargetConfig(unsigned int groupId,
     std::vector<unsigned int> gpuIds;
     dcgmReturn_t dcgmReturn;
 
-    if (!DcgmNs::Utils::IsRunningAsRoot())
+    if (!HasRequiredPrivileges())
     {
         log_debug("GetTargetConfig not supported for non-root");
         statusList->AddStatus(DCGM_INT32_BLANK, DCGM_FI_SYSTEM_FIELD_UNKNOWN, DCGM_ST_REQUIRES_ROOT);
@@ -1106,7 +1125,7 @@ dcgmReturn_t DcgmConfigManager::EnforceConfigGpu(unsigned int gpuId, DcgmConfigM
 {
     dcgmReturn_t dcgmRet;
 
-    if (!DcgmNs::Utils::IsRunningAsRoot())
+    if (!HasRequiredPrivileges())
     {
         log_debug("EnforceConfig not supported for non-root");
         statusList->AddStatus(DCGM_INT32_BLANK, DCGM_FI_SYSTEM_FIELD_UNKNOWN, DCGM_ST_REQUIRES_ROOT);
@@ -1115,7 +1134,7 @@ dcgmReturn_t DcgmConfigManager::EnforceConfigGpu(unsigned int gpuId, DcgmConfigM
 
     if (gpuId >= DCGM_MAX_NUM_DEVICES)
     {
-        DCGM_LOG_ERROR << "EnforceConfigGpu got invalid gpuId " << gpuId;
+        log_error("EnforceConfigGpu got invalid gpuId {}", gpuId);
         statusList->AddStatus(DCGM_INT32_BLANK, DCGM_FI_SYSTEM_FIELD_UNKNOWN, DCGM_ST_BADPARAM);
         return DCGM_ST_BADPARAM;
     }
@@ -1257,7 +1276,7 @@ dcgmReturn_t DcgmConfigManager::SetWorkloadPowerProfile(dcgmWorkloadPowerProfile
     std::vector<unsigned int> gpuIds;
     unsigned int index;
 
-    if (!DcgmNs::Utils::IsRunningAsRoot())
+    if (!HasRequiredPrivileges())
     {
         log_debug("SetConfig not supported for non-root");
         return DCGM_ST_REQUIRES_ROOT;
@@ -1500,6 +1519,94 @@ dcgmReturn_t DcgmConfigManager::EnforceConfigGroup(unsigned int groupId, DcgmCon
         return DCGM_ST_OK;
     else
         return DCGM_ST_GENERIC_ERROR;
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmConfigManager::ResetConfigGpu(unsigned int gpuId, DcgmConfigManagerStatusList *statusList)
+{
+    if (gpuId >= DCGM_MAX_NUM_DEVICES)
+    {
+        log_error("ResetConfigGpu got invalid gpuId {}", gpuId);
+        statusList->AddStatus(DCGM_INT32_BLANK, DCGM_FI_SYSTEM_FIELD_UNKNOWN, DCGM_ST_BADPARAM);
+        return DCGM_ST_BADPARAM;
+    }
+
+    dcgmConfig_t *configToFree = nullptr;
+
+    {
+        DcgmLockGuard lockGuard(m_mutex);
+
+        if (!m_aliveEntities.contains({ DCGM_FE_GPU, gpuId }))
+        {
+            statusList->AddStatus(gpuId, DCGM_FI_SYSTEM_FIELD_UNKNOWN, DCGM_ST_GPU_IS_LOST);
+            return DCGM_ST_GPU_IS_LOST;
+        }
+
+        configToFree          = m_activeConfig[gpuId];
+        m_activeConfig[gpuId] = nullptr;
+    }
+
+    if (configToFree != nullptr)
+    {
+        free(configToFree);
+    }
+
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmConfigManager::ResetConfig(unsigned int groupId, DcgmConfigManagerStatusList *statusList)
+{
+    dcgmReturn_t dcgmReturn;
+    std::vector<dcgmGroupEntityPair_t> entities;
+    std::vector<unsigned int> gpuIds;
+
+    /* The caller already verified and updated the groupId */
+
+    dcgmReturn = mpCoreProxy.GetGroupEntities(groupId, EntityListOption::ActiveOnly, entities);
+    if (dcgmReturn != DCGM_ST_OK)
+    {
+        log_error("Error {} from GetGroupEntities()", (int)dcgmReturn);
+        return dcgmReturn;
+    }
+
+    for (auto const &entity : entities)
+    {
+        if (entity.entityGroupId != DCGM_FE_NONE && entity.entityGroupId != DCGM_FE_GPU)
+        {
+            continue;
+        }
+
+        gpuIds.push_back(entity.entityId);
+    }
+
+    if (gpuIds.empty())
+    {
+        /* Implies group is not configured */
+        log_error("Config Reset Err: No GPUs configured for the group id : {}", groupId);
+        return DCGM_ST_NOT_CONFIGURED;
+    }
+
+    unsigned int grpRetCode = 0;
+
+    for (unsigned int gpuId : gpuIds)
+    {
+        dcgmReturn = ResetConfigGpu(gpuId, statusList);
+        if (DCGM_ST_OK != dcgmReturn)
+        {
+            log_error("GPU {} ResetConfigGpu returned {}", gpuId, dcgmReturn);
+            grpRetCode++;
+        }
+    }
+
+
+    if (0 == grpRetCode)
+    {
+        log_debug("GPU ResetConfigGpu succeeded for GPUs {}", gpuIds);
+        return DCGM_ST_OK;
+    }
+
+    return GetConsistentErrorCode(statusList);
 }
 
 // Explicit template instantiations for DCGM_POWER_PROFILE_ARRAY_SIZE

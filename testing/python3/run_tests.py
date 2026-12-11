@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import getpass
 import os
+import sys
 import re
 import dcgm_structs
 import dcgm_agent
@@ -24,6 +24,7 @@ import option_parser
 import time
 import subprocess
 import nvidia_smi_utils
+import parallel_run
 from sys import version as python_version
 from TestData import TestData
 from test_utils import TestSkipped
@@ -35,7 +36,7 @@ def log_environment_info():
     logger.info("Python version:      %s" % python_version.split(None, 1)[0])
     logger.info("Platform identifier: %s" % utils.platform_identifier)
     logger.info("Bare metal:          %s" % utils.is_bare_metal_system())
-    logger.info("Running as user:     %s" % getpass.getuser())
+    logger.info("Running as user:     %s" % utils.get_current_user_name())
 
     rawVersionInfo = dcgm_agent.dcgmVersionInfo()
     logger.info("Build info:          %s" % rawVersionInfo.rawBuildInfoString)
@@ -129,7 +130,7 @@ def run_tests():
     testDir: Subdirectory to look for tests in. For example: "tests" for NVML
 
     '''
-    with test_utils.SubTest("Main", count=False, dvssc_log=False):
+    with test_utils.SubTest("Main", count=False, dvssc_log=False, propagate_system_exit=True):
         # ----------------------------------------------
         # init the test data stats map
         testDataObj = TestData()
@@ -226,7 +227,11 @@ def run_tests():
                 # Parse the func names and add to a list.
                 # Add module and its functions to map (this is done in the
                 # called amortized decorated functions for compiled tests).
-                if run_compiled_flag:
+                #
+                # A parallel worker records only the tests it claims. Listing
+                # them all would overwrite those run by other workers when the
+                # parent merges the results.
+                if run_compiled_flag or option_parser.options.worker_shared_dir is not None:
                     testDataObj.addModuleName(module[0].__name__)
                 else:
                     nameList = []
@@ -242,7 +247,12 @@ def run_tests():
 
                 with test_utils.SubTest("module %s" % module[0].__name__, count=False, dvssc_log=False):
                     if run_compiled_flag:
-                        for f in module[1]:
+                        functions = module[1]
+                        if option_parser.options.worker_shared_dir is not None:
+                            # Run the groups of tests this worker claims.
+                            functions = parallel_run.claim_groups(functions)
+
+                        for f in functions:
                             testDataObj.addName(f.__name__)
                             testDataObj.addStartTime()
 
@@ -268,7 +278,14 @@ def run_tests():
                                 test_utils.unwrap(f)(
                                     testDataObj, test_utils.with_amortized_exception_decorators, exception=ex)
                     else:
-                        for function in module[1]:
+                        functions = module[1]
+                        if option_parser.options.worker_shared_dir is not None:
+                            # Run the tests this worker claims.
+                            functions = parallel_run.claim_groups(
+                                functions,
+                                key=lambda f: parallel_run.test_entry_name(module[0], f))
+
+                        for function in functions:
                             try:
                                 # run test
                                 test_utils.run_subtest(function, testDataObj)
@@ -303,6 +320,10 @@ def run_tests():
         finally:
             # SubTest might return KeyboardInterrupt exception. We should try to restore
             # state before closing
+            if (sys.exc_info()[0] is KeyboardInterrupt
+                    and option_parser.options.worker_slot is None):
+                parallel_run.acknowledge_interrupt(
+                    "stopping the host engine and restoring the state the tests changed")
             with test_utils.SubTest("restore state", quiet=True):
                 test_utils.RestoreDefaultEnvironment.restore()
             # dcgm_structs.dcgmShutdown()

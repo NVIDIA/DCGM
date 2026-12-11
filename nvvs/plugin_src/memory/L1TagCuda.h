@@ -18,7 +18,7 @@
 
 #include "L1CudaUtils.h"
 #include "memory_plugin.h"
-#include <CudaCommonAnyPtr.hpp>
+#include <CudaCommonAnyRef.hpp>
 #include <CudaOpsAnyUniquePtr.hpp>
 #include <cuda.h>
 #include <stdint.h>
@@ -76,8 +76,8 @@ private:
     unsigned int m_gpuIndex;
     Memory *m_plugin;
     TestParameters *m_testParameters;
-    CudaOpsAnyPtr m_cudaOps;
-    CudaCommonAnyPtr m_cudaCommon;
+    CudaOpsAnyRef m_cudaOps;
+    CudaCommonAnyRef m_cudaCommon;
 
     NvvsDevice *m_nvvsDevice;
 

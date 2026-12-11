@@ -31,7 +31,6 @@ dcgmCoreCallbacks_t MakeCallbacks()
              .poster     = nullptr,
              .loggerfunc = [](void const *) { /* do nothing */ } };
 }
-
 void PopulateIntrospectHeader(dcgm_module_command_header_t &header, unsigned int subCommand, unsigned int version)
 {
     header.moduleId   = DcgmModuleIdIntrospect;

@@ -25,15 +25,56 @@
 #include "CommandOutputController.h"
 
 #include <DcgmLogging.h>
+#include <DcgmUtilities.h>
 #include <dcgm_agent.h>
 #include <dcgm_structs.h>
+#include <nvcmvalue.h>
 
+#include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <time.h>
 #include <utility>
+
+namespace
+{
+// Preserve the CLI's existing units while PID records use base units internally.
+long long PidDisplayValue(double value, double scale)
+{
+    if (DCGM_FP64_IS_BLANK(value))
+    {
+        return nvcmvalue_double_to_int64(value);
+    }
+    value = std::nextafter(value * scale, std::numeric_limits<double>::infinity());
+    if (!std::isfinite(value) || value >= static_cast<double>(DCGM_INT64_BLANK)
+        || value < static_cast<double>(std::numeric_limits<long long>::min()))
+    {
+        log_error("PID display statistic scaled by {} is outside the int64 range: {}", scale, value);
+        return DCGM_INT64_BLANK;
+    }
+    return static_cast<long long>(value);
+}
+
+dcgmStatSummaryInt32_t PidDisplaySummary(dcgmStatSummaryInt64_t const &summary)
+{
+    auto toMHz = [](int64_t hz) {
+        return nvcmvalue_int64_to_int32(DcgmNs::Utils::ConvertHzToMHz(hz));
+    };
+    return { toMHz(summary.minValue), toMHz(summary.maxValue), toMHz(summary.average) };
+}
+
+dcgmStatSummaryInt32_t PidDisplaySummary(dcgmStatSummaryFp64_t const &summary)
+{
+    auto toPercent = [](double ratio) {
+        return nvcmvalue_int64_to_int32(DcgmNs::Utils::ConvertRatioToPercent(ratio));
+    };
+    return { toPercent(summary.minValue), toPercent(summary.maxValue), toPercent(summary.average) };
+}
+
+} // namespace
 
 /**************************************************************************************/
 
@@ -72,7 +113,7 @@ char OVERALL_HEALTH[] = "+-----  Overall Health  -------------+-----------------
 
 /*****************************************************************************************/
 
-ProcessStats::ProcessStats(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+ProcessStats::ProcessStats(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -89,7 +130,7 @@ dcgmReturn_t ProcessStats::EnableWatches(dcgmHandle_t mNvcmHandle,
 {
     dcgmReturn_t result;
 
-    result = m_dcgmOps->dcgmWatchPidFields(
+    result = m_dcgmOps.dcgmWatchPidFields(
         mNvcmHandle, groupId, 1000 * (long long)updateIntervalMs, (double)maxKeepAgeSec, 0);
 
     if (result != DCGM_ST_OK)
@@ -113,7 +154,7 @@ dcgmReturn_t ProcessStats::DisableWatches(dcgmHandle_t mNvcmHandle, dcgmGpuGrp_t
     std::unique_ptr<dcgmGroupInfo_t> stNvcmGroupInfo = std::make_unique<dcgmGroupInfo_t>();
 
     stNvcmGroupInfo->version = dcgmGroupInfo_version;
-    result                   = m_dcgmOps->dcgmGroupGetInfo(mNvcmHandle, groupId, stNvcmGroupInfo.get());
+    result                   = m_dcgmOps.dcgmGroupGetInfo(mNvcmHandle, groupId, stNvcmGroupInfo.get());
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -141,7 +182,7 @@ dcgmReturn_t ProcessStats::ViewProcessStats(dcgmHandle_t mNvcmHandle,
     pidInfo.version = dcgmPidInfo_version;
     pidInfo.pid     = pid;
 
-    result = m_dcgmOps->dcgmGetPidInfo(mNvcmHandle, groupId, &pidInfo);
+    result = m_dcgmOps.dcgmGetPidInfo(mNvcmHandle, groupId, &pidInfo);
 
     if (result == DCGM_ST_NOT_WATCHED)
     {
@@ -204,7 +245,7 @@ dcgmReturn_t ProcessStats::StartJob(dcgmHandle_t mNvcmHandle, dcgmGpuGrp_t group
         return DCGM_ST_BADPARAM;
     }
 
-    result = m_dcgmOps->dcgmJobStartStats(mNvcmHandle, groupId, (char *)jobId.c_str());
+    result = m_dcgmOps.dcgmJobStartStats(mNvcmHandle, groupId, (char *)jobId.c_str());
 
     if (result != DCGM_ST_OK)
     {
@@ -235,7 +276,7 @@ dcgmReturn_t ProcessStats::StopJob(dcgmHandle_t mNvcmHandle, std::string jobId)
         return DCGM_ST_BADPARAM;
     }
 
-    result = m_dcgmOps->dcgmJobStopStats(mNvcmHandle, (char *)jobId.c_str());
+    result = m_dcgmOps.dcgmJobStopStats(mNvcmHandle, (char *)jobId.c_str());
 
     if (result != DCGM_ST_OK)
     {
@@ -265,7 +306,7 @@ dcgmReturn_t ProcessStats::RemoveJob(dcgmHandle_t mNvcmHandle, std::string jobId
         return DCGM_ST_BADPARAM;
     }
 
-    result = m_dcgmOps->dcgmJobRemove(mNvcmHandle, (char *)jobId.c_str());
+    result = m_dcgmOps.dcgmJobRemove(mNvcmHandle, (char *)jobId.c_str());
     if (result != DCGM_ST_OK)
     {
         if (result == DCGM_ST_NO_DATA)
@@ -287,7 +328,7 @@ dcgmReturn_t ProcessStats::RemoveAllJobs(dcgmHandle_t mNvcmHandle)
 {
     dcgmReturn_t result;
 
-    result = m_dcgmOps->dcgmJobRemoveAll(mNvcmHandle);
+    result = m_dcgmOps.dcgmJobRemoveAll(mNvcmHandle);
     if (result != DCGM_ST_OK)
     {
         std::cout << "Error: Unable to remove jobs. Return: " << errorString(result) << "." << std::endl;
@@ -313,7 +354,7 @@ dcgmReturn_t ProcessStats::ViewJobStats(dcgmHandle_t mNvcmHandle, std::string jo
         return DCGM_ST_BADPARAM;
     }
 
-    result = m_dcgmOps->dcgmJobGetStats(mNvcmHandle, (char *)jobId.c_str(), &jobInfo);
+    result = m_dcgmOps.dcgmJobGetStats(mNvcmHandle, (char *)jobId.c_str(), &jobInfo);
 
     if (result != DCGM_ST_OK)
     {
@@ -606,11 +647,11 @@ void ProcessStats::HelperDisplayPidProcessUtilization(dcgmPidSingleInfo_t *pidIn
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "    Avg SM Utilization (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, (unsigned int)pidInfo->processUtilization.smUtil);
+    cmdView.addDisplayParameter(DATA_INFO_TAG, PidDisplayValue(pidInfo->processUtilization.smUtil, 100.0));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "    Avg Memory Utilization (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, (unsigned int)pidInfo->processUtilization.memUtil);
+    cmdView.addDisplayParameter(DATA_INFO_TAG, PidDisplayValue(pidInfo->processUtilization.memUtil, 100.0));
     cmdView.display();
 }
 
@@ -693,15 +734,19 @@ void ProcessStats::HelperDisplayPidExecutionStats(dcgmPidSingleInfo_t *pidInfo, 
     std::cout << STATS_EXECUTION;
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "Start Time                     *");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatTimestamp(pidInfo->startTime, true));
+    cmdView.addDisplayParameter(DATA_INFO_TAG,
+                                HelperFormatTimestamp(PidDisplayValue(pidInfo->startTime, 1000000.0), true));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "End Time                       *");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatTimestamp(pidInfo->endTime, false));
+    cmdView.addDisplayParameter(DATA_INFO_TAG,
+                                HelperFormatTimestamp(PidDisplayValue(pidInfo->endTime, 1000000.0), false));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "Total Execution Time (sec)     *");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatTimeDifference(pidInfo->startTime, pidInfo->endTime));
+    cmdView.addDisplayParameter(DATA_INFO_TAG,
+                                HelperFormatTimeDifference(PidDisplayValue(pidInfo->startTime, 1000000.0),
+                                                           PidDisplayValue(pidInfo->endTime, 1000000.0)));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "No. of Conflicting Processes   *");
@@ -737,10 +782,7 @@ void ProcessStats::HelperDisplayPidPerformanceStats(dcgmPidSingleInfo_t *pidInfo
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "Energy Consumed (Joules)");
 
-    cmdView.addDisplayParameter(DATA_INFO_TAG,
-                                DCGM_INT64_IS_BLANK(pidInfo->energyConsumed)
-                                    ? pidInfo->energyConsumed
-                                    : (pidInfo->energyConsumed / 1000)); // 1000 mWs = 1 J
+    cmdView.addDisplayParameter(DATA_INFO_TAG, PidDisplayValue(pidInfo->energyConsumed, 1.0));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "Max GPU Memory Used (bytes)    *");
@@ -750,19 +792,23 @@ void ProcessStats::HelperDisplayPidPerformanceStats(dcgmPidSingleInfo_t *pidInfo
     if (verbose)
     {
         cmdView.addDisplayParameter(DATA_NAME_TAG, "SM Clock (MHz)");
-        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(pidInfo->smClock));
+        auto smClock = PidDisplaySummary(pidInfo->smClock);
+        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(smClock));
         cmdView.display();
 
         cmdView.addDisplayParameter(DATA_NAME_TAG, "Memory Clock (MHz)");
-        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(pidInfo->memoryClock));
+        auto memoryClock = PidDisplaySummary(pidInfo->memoryClock);
+        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(memoryClock));
         cmdView.display();
 
         cmdView.addDisplayParameter(DATA_NAME_TAG, "SM Utilization (%)");
-        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(pidInfo->smUtilization));
+        auto smUtilization = PidDisplaySummary(pidInfo->smUtilization);
+        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(smUtilization));
         cmdView.display();
 
         cmdView.addDisplayParameter(DATA_NAME_TAG, "Memory Utilization (%)");
-        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(pidInfo->memoryUtilization));
+        auto memoryUtilization = PidDisplaySummary(pidInfo->memoryUtilization);
+        cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatStat32Summary(memoryUtilization));
         cmdView.display();
 
         cmdView.addDisplayParameter(DATA_NAME_TAG, "PCIe Rx Bandwidth (megabytes)");
@@ -807,7 +853,7 @@ void ProcessStats::HelperDisplayPidEventStats(dcgmPidSingleInfo_t *pidInfo, bool
     {
         for (int i = 0; i < pidInfo->numXidCriticalErrors; i++)
         {
-            buffer = ((double)(pidInfo->xidCriticalErrorsTs[i] - pidInfo->startTime) / 10000) / (double)100.0;
+            buffer = pidInfo->xidCriticalErrorsTs[i] - pidInfo->startTime;
 
             cmdView.addDisplayParameter(DATA_NAME_TAG, (!i) ? "XID (Hr:Min:Sec since start)" : "");
             cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatTotalTime(buffer));
@@ -820,7 +866,8 @@ void ProcessStats::HelperDisplayPidEventStats(dcgmPidSingleInfo_t *pidInfo, bool
 void ProcessStats::HelperDisplayPidViolationStats(dcgmPidSingleInfo_t *pidInfo, bool /*verbose*/)
 {
     CommandOutputController cmdView = CommandOutputController();
-    long long totalTime             = (pidInfo->endTime - pidInfo->startTime);
+    // Convert both durations to microseconds for the percentage calculation.
+    long long totalTime = PidDisplayValue(pidInfo->endTime - pidInfo->startTime, 1000000.0);
 
     cmdView.setDisplayStencil(STATS_DATA);
 
@@ -832,27 +879,35 @@ void ProcessStats::HelperDisplayPidViolationStats(dcgmPidSingleInfo_t *pidInfo, 
     std::cout << STATS_SLOWDOWN;
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "Due to - Power (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatPercentTime(totalTime, pidInfo->powerViolationTime));
+    cmdView.addDisplayParameter(
+        DATA_INFO_TAG, HelperFormatPercentTime(totalTime, PidDisplayValue(pidInfo->powerViolationTime, 1000000.0)));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "       - Thermal (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatPercentTime(totalTime, pidInfo->thermalViolationTime));
+    cmdView.addDisplayParameter(
+        DATA_INFO_TAG, HelperFormatPercentTime(totalTime, PidDisplayValue(pidInfo->thermalViolationTime, 1000000.0)));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "       - Reliability (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatPercentTime(totalTime, pidInfo->reliabilityViolationTime));
+    cmdView.addDisplayParameter(
+        DATA_INFO_TAG,
+        HelperFormatPercentTime(totalTime, PidDisplayValue(pidInfo->reliabilityViolationTime, 1000000.0)));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "       - Board Limit (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatPercentTime(totalTime, pidInfo->boardLimitViolationTime));
+    cmdView.addDisplayParameter(
+        DATA_INFO_TAG,
+        HelperFormatPercentTime(totalTime, PidDisplayValue(pidInfo->boardLimitViolationTime, 1000000.0)));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "       - Low Utilization (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatPercentTime(totalTime, pidInfo->lowUtilizationTime));
+    cmdView.addDisplayParameter(
+        DATA_INFO_TAG, HelperFormatPercentTime(totalTime, PidDisplayValue(pidInfo->lowUtilizationTime, 1000000.0)));
     cmdView.display();
 
     cmdView.addDisplayParameter(DATA_NAME_TAG, "       - Sync Boost (%)");
-    cmdView.addDisplayParameter(DATA_INFO_TAG, HelperFormatPercentTime(totalTime, pidInfo->syncBoostTime));
+    cmdView.addDisplayParameter(DATA_INFO_TAG,
+                                HelperFormatPercentTime(totalTime, PidDisplayValue(pidInfo->syncBoostTime, 1000000.0)));
     cmdView.display();
 }
 
@@ -1086,7 +1141,7 @@ EnableWatches::EnableWatches(std::string hostname,
                              unsigned int groupId,
                              int updateIntervalMs,
                              int maxKeepAgeSec,
-                             DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                             DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , m_processStatsObj(dcgmOps)
 {
@@ -1112,7 +1167,7 @@ dcgmReturn_t EnableWatches::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-DisableWatches::DisableWatches(std::string hostname, unsigned int groupId, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+DisableWatches::DisableWatches(std::string hostname, unsigned int groupId, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProcessStatsObj(dcgmOps)
 {
@@ -1140,7 +1195,7 @@ ViewProcessStats::ViewProcessStats(std::string hostname,
                                    unsigned int groupId,
                                    unsigned int pid,
                                    bool verbose,
-                                   DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                   DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProcessStatsObj(dcgmOps)
 {
@@ -1167,7 +1222,7 @@ dcgmReturn_t ViewProcessStats::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-StartJob::StartJob(std::string hostname, unsigned int groupId, std::string jobId, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+StartJob::StartJob(std::string hostname, unsigned int groupId, std::string jobId, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProcessStatsObj(dcgmOps)
 {
@@ -1193,7 +1248,7 @@ dcgmReturn_t StartJob::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-StopJob::StopJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+StopJob::StopJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProcessStatsObj(dcgmOps)
 {
@@ -1217,7 +1272,7 @@ dcgmReturn_t StopJob::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-RemoveJob::RemoveJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+RemoveJob::RemoveJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProcessStatsObj(dcgmOps)
 {
@@ -1241,7 +1296,7 @@ dcgmReturn_t RemoveJob::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-RemoveAllJobs::RemoveAllJobs(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+RemoveAllJobs::RemoveAllJobs(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProcessStatsObj(dcgmOps)
 {
@@ -1264,7 +1319,7 @@ dcgmReturn_t RemoveAllJobs::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-ViewJobStats::ViewJobStats(std::string hostname, std::string jobId, bool verbose, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+ViewJobStats::ViewJobStats(std::string hostname, std::string jobId, bool verbose, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProcessStatsObj(dcgmOps)
 {

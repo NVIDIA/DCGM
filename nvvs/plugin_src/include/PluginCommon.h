@@ -18,6 +18,7 @@
 
 #include "DcgmRecorder.h"
 #include "Plugin.h"
+#include <DcgmLogging.h>
 #include <expected>
 
 #define RUN_CUDA_KERNEL_REC \
@@ -58,30 +59,34 @@ bool IsSmallFrameBufferModeSet(void);
 
 /********************************************************************/
 /**
- * @brief Gets the CUDA driver major and minor versions from DCGM
+ * Gets the CUDA driver major and minor versions from DCGM.
  *
- * @param dcgmRecorder Reference to the DCGM recorder
- * @param gpuId GPU ID to query
- * @return std::expected<std::pair<unsigned int, unsigned int>, dcgmReturn_t>
- *         Pair of (major, minor) versions on success, or dcgmReturn_t error code on failure.
+ * @param[in] dcgmRecorder Recorder used to read @c DCGM_FI_CUDA_DRIVER_VERSION
+ * @param[in] gpuId GPU ID to query
+ * @return Pair of (major, minor) versions on success, or the recorder error on failure.
  *         The minor version is the human-readable value (e.g., 3 for CUDA 12.3), not scaled by 10.
  */
-std::expected<std::pair<unsigned int, unsigned int>, dcgmReturn_t> GetCudaDriverVersions(DcgmRecorder &dcgmRecorder,
+std::expected<std::pair<unsigned int, unsigned int>, dcgmReturn_t> GetCudaDriverVersions(DcgmRecorderBase &dcgmRecorder,
                                                                                          unsigned int gpuId);
 
 /********************************************************************/
 /**
- * @brief Sets the CUDA driver versions from DCGM field value
+ * Sets the CUDA driver versions from a DCGM field value.
  *
- * @param dcgmRecorder Reference to the DCGM recorder
- * @param gpuId GPU ID to query
- * @param defaultMajorVersion Default major version to use if query fails
- * @param defaultMinorVersion Default minor version to use if query fails
+ * On success, writes the parsed versions. On failure, writes the default versions
+ * and returns the recorder error.
+ *
+ * @param[in] dcgmRecorder Recorder used to read @c DCGM_FI_CUDA_DRIVER_VERSION
+ * @param[in] gpuId GPU ID to query
+ * @param[in] defaultMajorVersion Default major version to use if query fails
+ * @param[in] defaultMinorVersion Default minor version to use if query fails
  * @param[out] cudaDriverMajorVersion The major version of the CUDA driver
  * @param[out] cudaDriverMinorVersion The minor version of the CUDA driver
- * @return dcgmReturn_t DCGM_ST_OK if successful
+ * @return
+ *         - `DCGM_ST_OK` if the versions were read
+ *         - the recorder error if the field read failed
  */
-dcgmReturn_t SetCudaDriverVersions(DcgmRecorder &dcgmRecorder,
+dcgmReturn_t SetCudaDriverVersions(DcgmRecorderBase &dcgmRecorder,
                                    unsigned int gpuId,
                                    unsigned int defaultMajorVersion,
                                    unsigned int defaultMinorVersion,
@@ -90,15 +95,20 @@ dcgmReturn_t SetCudaDriverVersions(DcgmRecorder &dcgmRecorder,
 
 /********************************************************************/
 /**
- * @brief Sets the CUDA driver major version from DCGM field value
+ * Sets the CUDA driver major version from a DCGM field value.
  *
- * @param dcgmRecorder Reference to the DCGM recorder
- * @param gpuId GPU ID to query
- * @param defaultMajorVersion Default major version to use if query fails
+ * On success, writes the parsed major version. On failure, writes
+ * @p defaultMajorVersion and returns the recorder error.
+ *
+ * @param[in] dcgmRecorder Recorder used to read @c DCGM_FI_CUDA_DRIVER_VERSION
+ * @param[in] gpuId GPU ID to query
+ * @param[in] defaultMajorVersion Default major version to use if query fails
  * @param[out] cudaDriverMajorVersion The major version of the CUDA driver
- * @return dcgmReturn_t DCGM_ST_OK if successful
+ * @return
+ *         - `DCGM_ST_OK` if the version was read
+ *         - the recorder error if the field read failed
  */
-dcgmReturn_t SetCudaDriverMajorVersion(DcgmRecorder &dcgmRecorder,
+dcgmReturn_t SetCudaDriverMajorVersion(DcgmRecorderBase &dcgmRecorder,
                                        unsigned int gpuId,
                                        unsigned int defaultMajorVersion,
                                        unsigned int &cudaDriverMajorVersion);
@@ -118,6 +128,40 @@ std::expected<std::string, dcgmReturn_t> FindExecutable(std::string_view executa
  * @return std::vector<std::string> Default search paths
  */
 std::vector<std::string> GetDefaultSearchPaths(unsigned int cudaDriverMajorVersion, bool useUpdatedPath);
+
+namespace DcgmNs::Nvvs
+{
+/** Validate the common pointer requirements of the RunTest plugin entry point.
+ *
+ * @param[in] testName Test name, which must not be null.
+ * @param[in] numParameters Number of entries in testParameters.
+ * @param[in] testParameters Parameter array, which may be null only when numParameters is zero.
+ * @param[in] entityInfo Entity list, which must not be null.
+ * @param[in] userData Plugin instance, which must not be null.
+ * @return DCGM_ST_OK when the pointer requirements hold, or DCGM_ST_BADPARAM otherwise.
+ * @note Pointers are not dereferenced. Plugin-specific validation remains the caller's responsibility.
+ * @note Internal linkage keeps diagnostics in the calling plugin's locally initialized logger.
+ */
+[[nodiscard, maybe_unused]] static dcgmReturn_t ValidateRunTestParameters(
+    char const *testName,
+    unsigned int numParameters,
+    dcgmDiagPluginTestParameter_t const *testParameters,
+    dcgmDiagPluginEntityList_v1 const *entityInfo,
+    void const *userData)
+{
+    if (testName == nullptr || entityInfo == nullptr || userData == nullptr
+        || (numParameters != 0 && testParameters == nullptr))
+    {
+        log_error("The RunTest function was called with invalid parameters: {}{}{}{}",
+                  (testName == nullptr ? "[testName is null]" : ""),
+                  (entityInfo == nullptr ? "[entityInfo is null]" : ""),
+                  (userData == nullptr ? "[userData is null]" : ""),
+                  (numParameters != 0 && testParameters == nullptr ? "[testParameters is null]" : ""));
+        return DCGM_ST_BADPARAM;
+    }
+    return DCGM_ST_OK;
+}
+} // namespace DcgmNs::Nvvs
 
 /********************************************************************/
 /*

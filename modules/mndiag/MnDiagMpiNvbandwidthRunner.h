@@ -66,7 +66,20 @@ public:
      */
     dcgmReturn_t PopulateResponse(void *responseStruct, nodeInfoMap_t const &nodeInfo) override;
 
-    /** Execute the complete GPU-pair plan within the supplied overall timeout. */
+    /**
+     * Execute the complete GPU-pair plan within the supplied overall timeout.
+     *
+     * @param[in] params Diagnostic parameters, including the GPU-pair plan.
+     * @param[in] nodeInfo Per-host DCGM and driver version information.
+     * @param[out] response Response populated with pair results as execution proceeds.
+     * @param[in] timeout Overall time available for every pair launch and wait.
+     * @return Empty on successful execution of every pair.
+     * @return `DCGM_ST_BADPARAM` for invalid parameters, GPU pairs, or response state.
+     * @return `DCGM_ST_FILE_IO_ERROR` when output files cannot be prepared or read.
+     * @return `DCGM_ST_CHILD_SIGNAL_RECEIVED` when cancellation prevents or interrupts a pair launch.
+     * @return `DCGM_ST_TIMEOUT` when the overall timeout expires.
+     * @return A child-process launch, wait, or cleanup error from the affected pair.
+     */
     std::expected<void, dcgmReturn_t> RunBatch(dcgmRunMnDiag_t const &params,
                                                nodeInfoMap_t const &nodeInfo,
                                                dcgmMnDiagResponse_t &response,

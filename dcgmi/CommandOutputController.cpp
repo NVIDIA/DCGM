@@ -359,7 +359,7 @@ static char const ERROR_FOOTER[] = "+---------+---------------------------------
 
 
 /************************************************************************************/
-GPUErrorOutputController::GPUErrorOutputController(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GPUErrorOutputController::GPUErrorOutputController(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 GPUErrorOutputController::~GPUErrorOutputController()
@@ -378,7 +378,7 @@ void GPUErrorOutputController::display()
     DcgmFieldsInit();
 
     /* Look at status to get individual errors */
-    result = m_dcgmOps->dcgmStatusPopError(mErrHandle, &currentError);
+    result = m_dcgmOps.dcgmStatusPopError(mErrHandle, &currentError);
 
     if (result != DCGM_ST_NO_DATA)
     {
@@ -430,7 +430,7 @@ void GPUErrorOutputController::display()
         CommandOutputController::display();
 
         // Get next error
-        result = m_dcgmOps->dcgmStatusPopError(mErrHandle, &currentError);
+        result = m_dcgmOps.dcgmStatusPopError(mErrHandle, &currentError);
     }
 
     if (hadData)

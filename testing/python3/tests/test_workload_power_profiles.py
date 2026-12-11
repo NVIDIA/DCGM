@@ -500,6 +500,7 @@ def helper_verify_profile_merged_with_target_config(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_config_set_workload_power_profiles_with_new_nvml_api(
         handle,
         gpuIds):
@@ -518,6 +519,7 @@ def test_dcgm_config_set_workload_power_profiles_with_new_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_config_set_workload_power_profiles_with_old_nvml_api(
         handle,
         gpuIds):
@@ -536,6 +538,7 @@ def test_dcgm_config_set_workload_power_profiles_with_old_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_set_workload_power_profiles_api_with_new_nvml_api(
         handle,
         gpuIds):
@@ -554,6 +557,7 @@ def test_dcgm_set_workload_power_profiles_api_with_new_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_set_workload_power_profiles_api_with_old_nvml_api(
         handle,
         gpuIds):
@@ -572,6 +576,7 @@ def test_dcgm_set_workload_power_profiles_api_with_old_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_config_set_workload_power_profiles_error_with_old_nvml_api(
         handle,
         gpuIds):
@@ -589,6 +594,7 @@ def test_dcgm_config_set_workload_power_profiles_error_with_old_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_set_workload_power_profiles_error_with_old_nvml_api(
         handle,
         gpuIds):
@@ -606,6 +612,7 @@ def test_dcgm_set_workload_power_profiles_error_with_old_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_config_set_workload_power_profiles_error_with_new_nvml_api(
         handle,
         gpuIds):
@@ -623,6 +630,7 @@ def test_dcgm_config_set_workload_power_profiles_error_with_new_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_set_workload_power_profiles_error_with_new_nvml_api(
         handle,
         gpuIds):
@@ -640,6 +648,7 @@ def test_dcgm_set_workload_power_profiles_error_with_new_nvml_api(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_set_workload_power_profiles_with_new_nvml_api_invalid_group_id(
         handle,
         gpuIds):
@@ -662,6 +671,7 @@ def test_dcgm_set_workload_power_profiles_with_new_nvml_api_invalid_group_id(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_set_config_verify_profile_merged_with_target_config(
         handle,
         gpuIds):
@@ -679,6 +689,7 @@ def test_dcgm_set_config_verify_profile_merged_with_target_config(
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(30)
 @test_utils.run_with_nvml_injected_gpus()
+@test_utils.run_with_config_reset()
 def test_dcgm_set_workload_power_profile_verify_profile_merged_with_target_config(
         handle,
         gpuIds):

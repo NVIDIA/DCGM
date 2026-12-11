@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -50,11 +50,12 @@ private:
     /*************************************************************************/
     /* Subrequest helpers
      */
-    dcgmReturn_t ProcessGetConfig(dcgm_config_msg_get_v1 *msg);
-    dcgmReturn_t ProcessSetConfig(dcgm_config_msg_set_v1 *msg);
+    dcgmReturn_t ProcessGetConfig(dcgm_config_msg_get_t *msg);
+    dcgmReturn_t ProcessSetConfig(dcgm_config_msg_set_t *msg);
     dcgmReturn_t ProcessEnforceConfigGroup(dcgm_config_msg_enforce_group_v1 *msg);
     dcgmReturn_t ProcessEnforceConfigGpu(dcgm_config_msg_enforce_gpu_v1 *msg);
     dcgmReturn_t ProcessSetWorkloadPowerProfile(dcgm_config_msg_set_workload_power_profile_v1 *msg);
+    dcgmReturn_t ProcessResetConfig(dcgm_config_msg_reset_v1 *msg);
     dcgmReturn_t ProcessCoreMessage(dcgm_module_command_header_t *moduleCommand);
 
     /*************************************************************************/

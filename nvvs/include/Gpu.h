@@ -28,7 +28,7 @@
 #include "Device.h"
 #include "dcgm_structs.h"
 #include "dcgm_structs_internal.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <string>
 
 typedef struct
@@ -45,7 +45,7 @@ class Gpu : public Device
 {
     /***************************PUBLIC***********************************/
 public:
-    Gpu(unsigned int gpuId, DcgmNs::DcgmOpsAnyPtr dcgmOps, DcgmHandle *dcgmHandle, DcgmSystemBase *dcgmSystem);
+    Gpu(unsigned int gpuId, DcgmNs::DcgmOpsAnyRef dcgmOps, DcgmHandle &dcgmHandle, DcgmSystemBase &dcgmSystem);
     ~Gpu();
 
     enum gpuEnumMethod_enum
@@ -162,7 +162,11 @@ public:
         return m_attributes;
     }
 
-    void SetAttributes(dcgmDeviceAttributes_v3 const &attr);
+    /** Store GPU device attributes and update cached identifiers.
+     *
+     * @param[in] attr Device attributes to store.
+     */
+    void SetAttributes(dcgmDeviceAttributes_v4 const &attr);
 
     /*
      * Returns true if the MIG mode is compatible with running the diagnostic.
@@ -191,9 +195,9 @@ private:
     std::string m_serial;
     DcgmEntityStatus_t m_status;
     bool m_useSsid = false;
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
-    DcgmHandle *m_dcgmHandle;        // DCGM connection handle.
-    DcgmSystemBase *m_dcgmSystem;    // DCGM system interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
+    DcgmHandle &m_dcgmHandle;        // DCGM connection handle.
+    DcgmSystemBase &m_dcgmSystem;    // DCGM system interface.
 
     void PopulateMaxMemoryClock(void);
 

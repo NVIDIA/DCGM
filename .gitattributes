@@ -37,3 +37,4 @@ modules/mndiag/cuda12/aarch64/nvloom_cli filter=lfs diff=lfs merge=lfs -text
 modules/mndiag/cuda12/x86_64/nvloom_cli filter=lfs diff=lfs merge=lfs -text
 rust/vendor/** -whitespace conflict-marker-size=99
 licenses/cargo/** -whitespace conflict-marker-size=99
+licenses/third-party-notices/** -whitespace

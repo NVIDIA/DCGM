@@ -1,0 +1,10 @@
+spec: dcgm-error-thresholds-v1
+version: "1.0"
+common_thresholds:
+  max_retired_pages:
+    SUM_GTE:
+      value: 63
+      field_ids: [DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL, DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL]
+    metadata:
+      system: memory
+      severity: isolate

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -28,3 +28,15 @@ typedef struct
     unsigned int gpuCount;
     dcgmDiagGpuInfo_t gpus[DCGM_MAX_NUM_DEVICES];
 } dcgmDiagGpuList_t;
+
+namespace DcgmNs::Nvvs
+{
+/** Internal NVVS channel frame carrying run policy independently of public response error capacity. */
+struct RunStatus_v1
+{
+    unsigned int version;            //!< Version and size of this frame.
+    unsigned int gpuTemperatureStop; //!< Nonzero if a GPU exceeded its maximum operating temperature.
+};
+
+inline constexpr unsigned int c_runStatusVersion1 = MAKE_DCGM_VERSION(RunStatus_v1, 1);
+} // namespace DcgmNs::Nvvs

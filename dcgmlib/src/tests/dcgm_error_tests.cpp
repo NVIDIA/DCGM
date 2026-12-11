@@ -158,6 +158,7 @@ TEST_CASE("dcgm_errors: errorString maps public return codes")
             DCGM_ST_CALLER_ALREADY_STOPPED,
             DCGM_ST_DIAG_STOPPED,
             DCGM_ST_GPUS_DETACHED,
+            DCGM_ST_WATCH_FREQUENCY,
         });
 
         for (auto const code : returnCodes)
@@ -166,6 +167,14 @@ TEST_CASE("dcgm_errors: errorString maps public return codes")
             REQUIRE(errorString(code) != nullptr);
             CHECK(std::strlen(errorString(code)) > 0);
         }
+    }
+
+    SECTION("watch frequency return code has the expected public message")
+    {
+        CHECK(std::strcmp(errorString(DCGM_ST_WATCH_FREQUENCY),
+                          "Watching this field at high frequencies causes undefined behavior. See log for additional "
+                          "details.")
+              == 0);
     }
 
     SECTION("unmapped and invalid return codes produce null")
@@ -464,7 +473,7 @@ TEST_CASE("dcgm_errors: check full message")
     // gpu id, PCIe width, minimum allowed, parameter to control
     DCGM_ERROR_FORMAT_MESSAGE(
         DCGM_FR_PCIE_WIDTH, d, 0, 0, 0, "param"); // "GPU %u is running at PCI link width %dX, which is below the
-                                                  // minimum allowed link generation of %d (parameter '%s')"
+                                                  // minimum allowed link width of %d (parameter '%s')"
     WARN(d.GetMessage());
     CHECK(d.GetMessage().length() < DCGM_ERR_MSG_LENGTH);
     DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, d); // "Test was aborted early due to user signal"

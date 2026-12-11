@@ -686,6 +686,13 @@ TEST_CASE("NvsdmMock: device property getters", "[NvsdmMock]")
         CHECK(guid == expected);
     }
 
+    SECTION("nvsdmDeviceGetName")
+    {
+        char name[NVSDM_DESC_ARRAY_SIZE] = {};
+        CHECK(mock.nvsdmDeviceGetName(devHandle, name, sizeof(name)) == NVSDM_SUCCESS);
+        CHECK(std::string_view(name) == "IB-CX-171");
+    }
+
     SECTION("nvsdmDeviceGetHealthStatus")
     {
         nvsdmDeviceHealthStatus_t hs {};
@@ -715,6 +722,7 @@ TEST_CASE("NvsdmMock: device property getters", "[NvsdmMock]")
         CHECK(mock.nvsdmDeviceGetDevID(devHandle, nullptr) == NVSDM_ERROR_INVALID_ARG);
         CHECK(mock.nvsdmDeviceGetVendorID(devHandle, nullptr) == NVSDM_ERROR_INVALID_ARG);
         CHECK(mock.nvsdmDeviceGetGUID(devHandle, nullptr) == NVSDM_ERROR_INVALID_ARG);
+        CHECK(mock.nvsdmDeviceGetName(devHandle, nullptr, NVSDM_DESC_ARRAY_SIZE) == NVSDM_ERROR_INVALID_ARG);
         CHECK(mock.nvsdmDeviceGetHealthStatus(devHandle, nullptr) == NVSDM_ERROR_INVALID_ARG);
         CHECK(mock.nvsdmDeviceGetPCIInfo(devHandle, nullptr) == NVSDM_ERROR_INVALID_ARG);
         CHECK(mock.nvsdmDeviceGetFirmwareVersion(devHandle, nullptr) == NVSDM_ERROR_INVALID_ARG);

@@ -15,9 +15,9 @@
  */
 #include "Software.h"
 #include "DcgmError.h"
-#include "DcgmGPUHardwareLimits.h"
 #include "DcgmLogging.h"
 #include "NvmlHelpers.h"
+#include "NvvsCommon.h"
 #include "PluginInterface.h"
 #include "dcgm_errors.h"
 #include "dcgm_fields.h"
@@ -101,12 +101,15 @@ const std::string SW_SUBTEST_INFOROM("Inforom");
 const std::string SW_SUBTEST_FABRIC_MANAGER("Fabric Manager");
 std::string const SW_SUBTEST_GPU_RECOVERY_STATE = "GPU Recovery State";
 
+namespace Thresholds = DcgmNs::ErrorThresholds;
+
 Software::Software(dcgmHandle_t handle,
-                   DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                   NvvsCommon *nvvsCommon,
-                   DcgmSystemBase *dcgmSystem)
+                   DcgmNs::DcgmOpsAnyRef dcgmOps,
+                   NvvsCommon &nvvsCommon,
+                   DcgmSystemBase &dcgmSystem)
     : Plugin(dcgmOps)
     , m_dcgmRecorder(handle, m_dcgmOps, nvvsCommon)
+    , m_nvvsCommon(nvvsCommon)
     , m_dcgmSystem(dcgmSystem)
     , m_handle(handle)
     , m_entityInfo(std::make_unique<dcgmDiagPluginEntityList_v1>())
@@ -242,7 +245,7 @@ bool Software::checkPermissions(bool checkFileCreation, bool skipDeviceTest)
 
     // Count the number of GPUs
     std::vector<unsigned int> gpuIds;
-    dcgmReturn_t ret = m_dcgmSystem->GetAllDevices(gpuIds);
+    dcgmReturn_t ret = m_dcgmSystem.GetAllDevices(gpuIds);
     if (DCGM_ST_OK != ret)
     {
         return false;
@@ -559,7 +562,8 @@ int Software::checkForSramThreshold()
             AddInfoVerbose(GetSoftwareTestName(), info);
             continue;
         }
-        else if (thresholdExceeded.value.i64 != 0)
+        else if (static_cast<double>(thresholdExceeded.value.i64)
+                 != ErrorThresholdValue(m_nvvsCommon, Thresholds::c_sramThresholdExceeded))
         {
             DcgmError d { gpuId };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_SRAM_THRESHOLD, d, gpuId, thresholdExceeded.value.i64);
@@ -694,11 +698,15 @@ int Software::checkPageRetirement()
                              << ", value " << pendingRetirementsFieldValue.value.i64
                              << "for DCGM_FI_DEV_PAGE_RETIRED_PENDING. Skipping this check.";
         }
-        else if (pendingRetirementsFieldValue.value.i64 > 0)
+        else if (static_cast<double>(pendingRetirementsFieldValue.value.i64)
+                 > ErrorThresholdValue(m_nvvsCommon, Thresholds::c_pendingPageRetirements))
         {
             dcgmFieldValue_v2 volDbeVal = {};
             ret = m_dcgmRecorder.GetCurrentFieldValue(gpuId, DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, volDbeVal, flags);
-            if (ret == DCGM_ST_OK && (volDbeVal.value.i64 > 0 && !DCGM_INT64_IS_BLANK(volDbeVal.value.i64)))
+            if (ret == DCGM_ST_OK && volDbeVal.status == DCGM_ST_OK
+                && (static_cast<double>(volDbeVal.value.i64)
+                        > ErrorThresholdValue(m_nvvsCommon, Thresholds::c_volatileDbe)
+                    && !DCGM_INT64_IS_BLANK(volDbeVal.value.i64)))
             {
                 DcgmError d { gpuId };
                 DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_DBE_PENDING_PAGE_RETIREMENTS, d, gpuId);
@@ -762,10 +770,11 @@ int Software::checkPageRetirement()
             retiredPagesTotal += sbeFieldValue.value.i64;
         }
 
-        if (retiredPagesTotal >= DCGM_LIMIT_MAX_RETIRED_PAGES)
+        auto const maxRetiredPages = ErrorThresholdValue(m_nvvsCommon, Thresholds::c_maxRetiredPages);
+        if (static_cast<double>(retiredPagesTotal) >= maxRetiredPages)
         {
             DcgmError d { gpuId };
-            DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_RETIRED_PAGES_LIMIT, d, DCGM_LIMIT_MAX_RETIRED_PAGES, gpuId);
+            DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_RETIRED_PAGES_LIMIT, d, maxRetiredPages, gpuId);
             addError(d);
             SetResult(GetSoftwareTestName(), NVVS_RESULT_FAIL);
             continue;
@@ -816,7 +825,8 @@ int Software::checkRowRemapping()
             DCGM_LOG_INFO << "gpuId " << gpuId << " returned status " << rowRemapFailure.status << ", value "
                           << rowRemapFailure.value.i64 << "for DCGM_FI_DEV_ROW_REMAP_FAILED. Skipping this check.";
         }
-        else if (rowRemapFailure.value.i64 > 0)
+        else if (static_cast<double>(rowRemapFailure.value.i64)
+                 > ErrorThresholdValue(m_nvvsCommon, Thresholds::c_rowRemapFailure))
         {
             DcgmError d { gpuId };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ROW_REMAP_FAILURE, d, gpuId);
@@ -852,8 +862,9 @@ int Software::checkRowRemapping()
         memset(&uncRemap, 0, sizeof(uncRemap));
         ret = m_dcgmRecorder.GetCurrentFieldValue(gpuId, DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL, uncRemap, flags);
 
-        if (ret == DCGM_ST_OK && !DCGM_INT64_IS_BLANK(uncRemap.value.i64)
-            && uncRemap.value.i64 >= DCGM_LIMIT_MAX_ROW_REMAP_UNCORRECTABLE)
+        if (ret == DCGM_ST_OK && uncRemap.status == DCGM_ST_OK && !DCGM_INT64_IS_BLANK(uncRemap.value.i64)
+            && static_cast<double>(uncRemap.value.i64)
+                   >= ErrorThresholdValue(m_nvvsCommon, Thresholds::c_maxRowRemapUncorrectable))
         {
             DcgmError d { gpuId };
             DCGM_ERROR_FORMAT_MESSAGE(
@@ -866,9 +877,13 @@ int Software::checkRowRemapping()
             DCGM_LOG_INFO << "gpuId " << gpuId << " returned status " << pendingRowRemap.status << ", value "
                           << pendingRowRemap.value.i64 << "for DCGM_FI_DEV_ROW_REMAP_PENDING. Skipping this check.";
         }
-        else if (pendingRowRemap.value.i64 > 0)
+        else if (static_cast<double>(pendingRowRemap.value.i64)
+                 > ErrorThresholdValue(m_nvvsCommon, Thresholds::c_pendingRowRemap))
         {
-            if (ret == DCGM_ST_OK && (uncRemap.value.i64 > 0 && !DCGM_INT64_IS_BLANK(uncRemap.value.i64)))
+            if (ret == DCGM_ST_OK && uncRemap.status == DCGM_ST_OK
+                && (static_cast<double>(uncRemap.value.i64)
+                        > ErrorThresholdValue(m_nvvsCommon, Thresholds::c_uncorrectableRowRemap)
+                    && !DCGM_INT64_IS_BLANK(uncRemap.value.i64)))
             {
                 DcgmError d { gpuId };
                 DCGM_ERROR_FORMAT_MESSAGE(
@@ -934,7 +949,8 @@ int Software::checkInforom()
             AddInfo(GetSoftwareTestName(), info);
             continue;
         }
-        else if (inforomValidVal.value.i64 == 0)
+        else if (static_cast<double>(inforomValidVal.value.i64)
+                 == ErrorThresholdValue(m_nvvsCommon, Thresholds::c_inforomValid))
         {
             // Inforom is not valid
             DcgmError d { gpuId };
@@ -1151,7 +1167,8 @@ int Software::checkUnrepairableMemory()
                 unrepairableFlagValue.status,
                 unrepairableFlagValue.value.i64);
         }
-        else if (unrepairableFlagValue.value.i64 != 0)
+        else if (static_cast<double>(unrepairableFlagValue.value.i64)
+                 != ErrorThresholdValue(m_nvvsCommon, Thresholds::c_faultyMemory))
         {
             log_error("Unrepairable memory (DCGM_FI_DEV_MEMORY_UNREPAIRABLE) flag is set for GPU {} with value {}.",
                       gpuId,

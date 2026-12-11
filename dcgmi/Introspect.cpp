@@ -56,7 +56,7 @@ static const char ERROR_STRING[] = "Error";
 #define ATTRIBUTE_TAG      "<ATTRIBUTE"
 #define ATTRIBUTE_DATA_TAG "<ATTRIBUTE_DATA"
 
-Introspect::Introspect(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Introspect::Introspect(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -75,7 +75,7 @@ dcgmReturn_t Introspect::DisplayStats(dcgmHandle_t handle, bool forHostengine)
     heCpuInfo.version = dcgmIntrospectCpuUtil_version1;
 
     // always retrieve hostengine mem usage as a way to check if introspection is enabled
-    heMemReturn = m_dcgmOps->dcgmIntrospectGetHostengineMemoryUsage(handle, &heMemInfo, true);
+    heMemReturn = m_dcgmOps.dcgmIntrospectGetHostengineMemoryUsage(handle, &heMemInfo, true);
     if (DCGM_ST_OK != heMemReturn)
     {
         log_error("Error retrieving memory usage for hostengine. Return: {}", errorString(heMemReturn));
@@ -83,7 +83,7 @@ dcgmReturn_t Introspect::DisplayStats(dcgmHandle_t handle, bool forHostengine)
 
     if (forHostengine)
     {
-        heCpuReturn = m_dcgmOps->dcgmIntrospectGetHostengineCpuUtilization(handle, &heCpuInfo, true);
+        heCpuReturn = m_dcgmOps.dcgmIntrospectGetHostengineCpuUtilization(handle, &heCpuInfo, true);
         if (DCGM_ST_OK != heCpuReturn)
         {
             log_error("Error retrieving CPU utilization for hostengine. Return: {}", errorString(heCpuReturn));
@@ -160,7 +160,7 @@ string Introspect::readablePercent(double p)
 
 DisplayIntrospectSummary::DisplayIntrospectSummary(std::string hostname,
                                                    bool forHostengine,
-                                                   DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                   DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , introspectObj(dcgmOps)
     , forHostengine(forHostengine)

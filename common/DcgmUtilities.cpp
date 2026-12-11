@@ -27,13 +27,16 @@
 #include <fmt/core.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <nvcmvalue.h>
 
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <iterator>
+#include <limits>
 #include <linux/prctl.h>
 #include <pthread.h>
 #include <string>
@@ -135,6 +138,36 @@ std::chrono::milliseconds DcgmNs::Utils::GetMaxAge(std::chrono::milliseconds mon
 
 namespace DcgmNs::Utils
 {
+
+std::optional<int64_t> TryDoubleToNonnegativeInt64(double value) noexcept
+{
+    if (!std::isfinite(value) || value < 0.0 || value >= static_cast<double>(std::numeric_limits<int64_t>::max()))
+    {
+        return std::nullopt;
+    }
+    return static_cast<int64_t>(value);
+}
+
+int64_t ConvertHzToMHz(int64_t hz)
+{
+    return DCGM_INT64_IS_BLANK(hz) ? hz : hz / 1000000;
+}
+
+int64_t ConvertRatioToPercent(double ratio)
+{
+    if (DCGM_FP64_IS_BLANK(ratio))
+    {
+        return nvcmvalue_double_to_int64(ratio);
+    }
+    auto const percent = std::round(ratio * 100.0);
+    if (!std::isfinite(percent) || percent >= static_cast<double>(DCGM_INT64_BLANK)
+        || percent < static_cast<double>(std::numeric_limits<int64_t>::min()))
+    {
+        log_error("Cannot convert ratio {} to int64 percent: rounded value {} is out of range", ratio, percent);
+        return DCGM_INT64_BLANK;
+    }
+    return static_cast<int64_t>(percent);
+}
 
 void *LoadLibNuma()
 {

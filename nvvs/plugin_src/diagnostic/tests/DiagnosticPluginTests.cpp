@@ -29,8 +29,11 @@
 #include <ScopedAtomic.hpp>
 #include <UniquePtrUtil.h>
 
+#include <algorithm>
+#include <ranges>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 class TestGpuBurnPlugin : public GpuBurnPlugin
@@ -84,6 +87,20 @@ namespace
 {
 struct DiagnosticPluginTestFixture
 {
+    template <typename Worker = GpuBurnWorker, typename... Args>
+    static Worker MakeWorker(Args &&...args)
+    {
+        // Main added a memory percentage argument; support both constructor contracts until this branch merges.
+        if constexpr (std::is_constructible_v<Worker, Args..., double>)
+        {
+            return Worker(std::forward<Args>(args)..., 0.9);
+        }
+        else
+        {
+            return Worker(std::forward<Args>(args)...);
+        }
+    }
+
     std::unique_ptr<DcgmNs::MockDcgmOps> mockDcgmOpsUnique;
     DcgmNs::MockDcgmOps *mockDcgmOps;
     std::unique_ptr<MockCudaOps> mockCudaOpsUnique;
@@ -91,7 +108,7 @@ struct DiagnosticPluginTestFixture
     MockCudaOps *mockCudaOps;
     MockCublasOps *mockCublasOps;
     MockCudaCommon mockCudaCommon;
-    CudaCommonAnyPtr mockCudaCommonPtr { &mockCudaCommon };
+    CudaCommonAnyRef mockCudaCommonPtr { mockCudaCommon };
     NvvsCommon nvvsCommon;
     TestGpuBurnPlugin gbp;
 
@@ -107,8 +124,111 @@ struct DiagnosticPluginTestFixture
               std::move(mockCudaOpsUnique),
               std::move(mockCublasOpsUnique),
               std::make_unique<MockCudaCommon>(),
-              &nvvsCommon)
+              nvvsCommon)
     {}
+
+    static std::unique_ptr<dcgmDiagPluginEntityList_v1> GetEntityList(unsigned int gpuCount, DcgmEntityStatus_t status)
+    {
+        auto pEntityInfo                        = std::make_unique<dcgmDiagPluginEntityList_v1>();
+        dcgmDiagPluginEntityList_v1 &entityInfo = *pEntityInfo;
+
+        entityInfo.numEntities = gpuCount;
+        for (unsigned int i = 0; i < gpuCount; i++)
+        {
+            entityInfo.entities[i].entity.entityId      = i;
+            entityInfo.entities[i].entity.entityGroupId = DCGM_FE_GPU;
+            entityInfo.entities[i].auxField.gpu.status  = status;
+            entityInfo.entities[i].auxField.gpu.attributes.identifiers.pciDeviceId
+                = (status == DcgmEntityStatusOk) ? 1 : 0;
+        }
+
+        return pEntityInfo;
+    }
+
+    static dcgmDiagPluginTestParameter_t MakeDiagnosticStringParameter(std::string_view name,
+                                                                       std::string_view value,
+                                                                       dcgmPluginValue_t type = DcgmPluginParamString)
+    {
+        dcgmDiagPluginTestParameter_t param {};
+        snprintf(param.parameterName, sizeof(param.parameterName), "%.*s", static_cast<int>(name.size()), name.data());
+        snprintf(
+            param.parameterValue, sizeof(param.parameterValue), "%.*s", static_cast<int>(value.size()), value.data());
+        param.type = type;
+        return param;
+    }
+
+    void InitializeDiagPlugin(unsigned int gpuCount, DcgmEntityStatus_t status = DcgmEntityStatusOk)
+    {
+        auto entityList = GetEntityList(gpuCount, status);
+        gbp.InitializeForEntityList(gbp.GetDiagnosticTestName(), *entityList);
+    }
+
+    bool CheckPassFailWithDevices(std::vector<unsigned int> const &gpuIds,
+                                  std::vector<long long> const &errorCount,
+                                  std::vector<long long> const &nanCount)
+    {
+        auto &devices = gbp.GetDeviceList();
+        std::vector<std::unique_ptr<GpuBurnDevice>> burnDevices;
+        burnDevices.reserve(gpuIds.size());
+        for (auto gpuId : gpuIds)
+        {
+            burnDevices.push_back(std::make_unique<GpuBurnDevice>(*mockDcgmOps, *mockCudaOps, *mockCublasOps));
+            devices.push_back(burnDevices.back().get());
+            burnDevices.back()->gpuId = gpuId;
+        }
+
+        DcgmNs::Defer cleanup([&devices] { devices.clear(); });
+        return gbp.CheckPassFail(errorCount, nanCount);
+    }
+
+    static size_t OccupancyFloorBytes(unsigned int matrixDim)
+    {
+        // Matches InitBuffers: A/B, metadata, and three output allocations with their pointer arrays.
+        size_t const fp64Bytes                = sizeof(double) * matrixDim * matrixDim;
+        size_t const inputBytes               = (2 * fp64Bytes) + fp64Bytes + (fp64Bytes / 2);
+        size_t const pointerBytesPerIteration = (1 + 2 + 4) * sizeof(CUdeviceptr_v2);
+        return inputBytes + (2 * sizeof(int)) + (3 * (fp64Bytes + pointerBytesPerIteration));
+    }
+
+    struct InitBuffersSetup
+    {
+        std::unique_ptr<GpuBurnDevice> device;
+        std::unique_ptr<DcgmNs::MockDcgmOps> recorderMockDcgmOps;
+        std::unique_ptr<DcgmRecorder> recorder;
+        std::unique_ptr<GpuBurnWorker> worker;
+        int status { -1 };
+    };
+
+    InitBuffersSetup InitBuffersWithOccupancy(unsigned int matrixDim, double occupancy, size_t freeBytes)
+    {
+        InitializeDiagPlugin(1);
+
+        InitBuffersSetup setup;
+        setup.device                      = std::make_unique<GpuBurnDevice>(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
+        setup.device->gpuId               = 0;
+        setup.device->cudaDeviceIdx       = 0;
+        setup.device->cuContext           = reinterpret_cast<CUcontext>(0x1);
+        mockCudaOps->cuCtxGetCurrentValue = setup.device->cuContext;
+        mockCudaOps->cuMemGetInfoFree     = freeBytes;
+        mockCudaOps->cuMemGetInfoTotal    = freeBytes * 2;
+        mockCudaOps->cuMemAllocResult     = CUDA_SUCCESS;
+        mockCudaOps->cuMemAllocationBudget = mockCudaOps->cuMemAllocationBudget.value_or(freeBytes);
+        setup.recorderMockDcgmOps          = std::make_unique<DcgmNs::MockDcgmOps>();
+        setup.recorder                     = std::make_unique<DcgmRecorder>(
+            setup.recorderMockDcgmOps->m_handleId, *setup.recorderMockDcgmOps, nvvsCommon);
+        setup.worker = std::make_unique<GpuBurnWorker>(setup.device.get(),
+                                                       gbp,
+                                                       DIAG_SINGLE_PRECISION,
+                                                       0.0,
+                                                       matrixDim,
+                                                       *setup.recorder,
+                                                       mockCudaCommonPtr,
+                                                       false,
+                                                       1,
+                                                       occupancy);
+        setup.status = setup.worker->InitBuffers();
+        return setup;
+    }
 };
 } // namespace
 
@@ -126,65 +246,6 @@ char DcgmFieldGetType(unsigned short fieldId)
     }
 
     return ' ';
-}
-
-
-dcgmDiagPluginTestParameter_t MakeDiagnosticStringParameter(std::string_view name,
-                                                            std::string_view value,
-                                                            dcgmPluginValue_t type = DcgmPluginParamString)
-{
-    dcgmDiagPluginTestParameter_t param {};
-    snprintf(param.parameterName, sizeof(param.parameterName), "%.*s", static_cast<int>(name.size()), name.data());
-    snprintf(param.parameterValue, sizeof(param.parameterValue), "%.*s", static_cast<int>(value.size()), value.data());
-    param.type = type;
-    return param;
-}
-
-std::unique_ptr<dcgmDiagPluginEntityList_v1> GetEntityList(unsigned int gpuCount, DcgmEntityStatus_t status)
-{
-    auto pEntityInfo                        = std::make_unique<dcgmDiagPluginEntityList_v1>();
-    dcgmDiagPluginEntityList_v1 &entityInfo = *pEntityInfo;
-
-    entityInfo.numEntities = gpuCount;
-    for (unsigned int i = 0; i < gpuCount; i++)
-    {
-        entityInfo.entities[i].entity.entityId                                 = i;
-        entityInfo.entities[i].entity.entityGroupId                            = DCGM_FE_GPU;
-        entityInfo.entities[i].auxField.gpu.status                             = status;
-        entityInfo.entities[i].auxField.gpu.attributes.identifiers.pciDeviceId = (status == DcgmEntityStatusOk) ? 1 : 0;
-    }
-
-    return pEntityInfo;
-}
-
-void InitializeDiagPlugin(TestGpuBurnPlugin &gbp, unsigned int gpuCount, DcgmEntityStatus_t status)
-{
-    std::unique_ptr<dcgmDiagPluginEntityList_v1> entityList = GetEntityList(gpuCount, status);
-    gbp.InitializeForEntityList(gbp.GetDiagnosticTestName(), *entityList);
-}
-
-
-bool CheckPassFailWithDevices(TestGpuBurnPlugin &gbp,
-                              DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                              CudaOpsAnyPtr cudaOps,
-                              CublasOpsAnyPtr cublasOps,
-                              std::vector<unsigned int> const &gpuIds,
-                              std::vector<long long> const &errorCount,
-                              std::vector<long long> const &nanCount)
-{
-    auto &devices = gbp.GetDeviceList();
-    std::vector<std::unique_ptr<GpuBurnDevice>> burnDevices;
-    burnDevices.reserve(gpuIds.size());
-    for (auto gpuId : gpuIds)
-    {
-        burnDevices.push_back(std::make_unique<GpuBurnDevice>(dcgmOps, cudaOps, cublasOps));
-        devices.push_back(burnDevices.back().get());
-        burnDevices.back()->gpuId = gpuId;
-    }
-
-    DcgmNs::Defer cleanup([&devices] { devices.clear(); });
-    bool result = gbp.CheckPassFail(errorCount, nanCount);
-    return result;
 }
 
 
@@ -405,6 +466,43 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic precision parameter par
     }
 }
 
+TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: validates an explicit matrix seed")
+{
+    auto const [matrixSeed, expectedSeed]
+        = GENERATE(table<std::string_view, std::string_view>({ { "0", "0" },
+                                                               { "1", "1" },
+                                                               { "1234", "1234" },
+                                                               { "4294967294", "4294967294" },
+                                                               { "4294967295", "4294967295" },
+                                                               { "4294967296", "10" },
+                                                               { "1.5", "10" },
+                                                               { "-1", "10" } }));
+    auto const occupancy = GENERATE("0.01", "0.010000000000000002", "0.5", "0.9899999999999999", "0.99");
+    CAPTURE(matrixSeed, occupancy);
+    auto const info = gbp.GetInfoStruct();
+    REQUIRE(info.defaultTestParameters != nullptr);
+    CHECK(info.defaultTestParameters->GetString(DIAGNOSTIC_STR_MATRIX_SEED) == "10");
+
+    dcgmDiagPluginEntityList_v1 entityList {};
+    entityList.numEntities                      = 1;
+    entityList.entities[0].entity.entityGroupId = DCGM_FE_SWITCH;
+    entityList.entities[0].entity.entityId      = 7;
+    dcgmDiagPluginTestParameter_t params[]      = {
+        MakeDiagnosticStringParameter(DIAGNOSTIC_STR_IS_ALLOWED, "true", DcgmPluginParamBool),
+        MakeDiagnosticStringParameter(DIAGNOSTIC_STR_MATRIX_SEED, matrixSeed, DcgmPluginParamInt),
+        MakeDiagnosticStringParameter(DIAGNOSTIC_STR_USE_MEMORY_PCNT, occupancy, DcgmPluginParamFloat),
+    };
+
+    gbp.Go(gbp.GetDiagnosticTestName(), &entityList, std::size(params), params);
+
+    auto const &verboseInfo = gbp.GetVerboseInfo(gbp.GetDiagnosticTestName());
+    CHECK(std::find(verboseInfo.begin(), verboseInfo.end(), fmt::format("Using matrix seed {}.", expectedSeed))
+          != verboseInfo.end());
+    auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+    REQUIRE(gbp.GetResults(gbp.GetDiagnosticTestName(), results.get()) == DCGM_ST_OK);
+    CHECK(results->numErrors == 0);
+}
+
 SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic helper paths classify variation and compute capability")
 {
     GIVEN("a diagnostic plugin with tolerance parameters")
@@ -423,7 +521,7 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic helper paths classify v
         devices.clear();
         for (unsigned int gpuId : { 0U, 1U })
         {
-            burnDevices.push_back(std::make_unique<GpuBurnDevice>(mockDcgmOps, mockCudaOps, mockCublasOps));
+            burnDevices.push_back(std::make_unique<GpuBurnDevice>(*mockDcgmOps, *mockCudaOps, *mockCublasOps));
             burnDevices.back()->gpuId = gpuId;
             devices.push_back(burnDevices.back().get());
         }
@@ -447,7 +545,8 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic helper paths classify v
         WHEN("field tolerance is disabled or field metadata is unsupported")
         {
             bool const disabled = gbp.CheckToleranceForField(DCGM_FI_DEV_SM_CLOCK, 0.0, 1, 2);
-            bool const unknown = gbp.CheckToleranceForField(static_cast<unsigned short>(DCGM_FI_MAX_FIELDS), 0.2, 1, 2);
+            bool const unknown
+                = gbp.CheckToleranceForField(static_cast<unsigned short>(DCGM_FI_SYSTEM_FIELD_MAX_IDS), 0.2, 1, 2);
 
             THEN("the helper returns no variation failure for both non-actionable inputs")
             {
@@ -501,7 +600,7 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic helper paths classify v
     }
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: SetPrecisionFromString")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: SetPrecisionFromString")
 {
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityList = GetEntityList(1, DcgmEntityStatusOk);
 
@@ -553,7 +652,7 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: SetPrecisionFromStrin
     CHECK(USE_DOUBLE_PRECISION(precision) != 0);
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: GFLOPS Threshold Violation")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: GFLOPS Threshold Violation")
 {
     SECTION("Only one GPU")
     {
@@ -591,18 +690,27 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: GFLOPS Threshold Viol
     }
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: GpuBurnDevice parameters")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: GpuBurnDevice parameters")
 {
-    InitializeDiagPlugin(gbp, 1, DcgmEntityStatusOk);
+    InitializeDiagPlugin(1, DcgmEntityStatusOk);
 
-    GpuBurnDevice gbd(mockDcgmOps, mockCudaOps, mockCublasOps);
+    GpuBurnDevice gbd(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
     DcgmNs::MockDcgmOps recorderMockDcgmOps;
-    DcgmRecorder dr(recorderMockDcgmOps.m_handleId, &recorderMockDcgmOps, &nvvsCommon);
-    GpuBurnWorker gbw(&gbd, gbp, DIAG_SINGLE_PRECISION, 15.0, 2048, dr, mockCudaCommonPtr, false, 1001);
+    DcgmRecorder dr(recorderMockDcgmOps.m_handleId, recorderMockDcgmOps, nvvsCommon);
+    GpuBurnWorker gbw(&gbd,
+                      gbp,
+                      DIAG_SINGLE_PRECISION,
+                      15.0,
+                      2048,
+                      dr,
+                      mockCudaCommonPtr,
+                      false,
+                      1001,
+                      GpuBurnPlugin::DefaultUseMemoryPcnt);
     CHECK(GpuBurnWorkerTester::GetNElemsPerIter(gbw) == (2048 * 2048));
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: Calculate GFlops Multiplier")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: Calculate GFlops Multiplier")
 {
     int matrixSizes[]     = { 2048, 4096, 6144, 8192, 0 };
     double baseMultiplier = CalculateGFlopsMultiplier(matrixSizes[0]);
@@ -613,9 +721,9 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: Calculate GFlops Mult
     }
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: CheckAveragesForExcessiveVariation")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: CheckAveragesForExcessiveVariation")
 {
-    InitializeDiagPlugin(gbp, 4, DcgmEntityStatusOk);
+    InitializeDiagPlugin(4, DcgmEntityStatusOk);
 
     std::vector<unsigned long> clockAvgsGood = { 900, 900, 900, 900 };
     std::vector<unsigned long> clockAvgsBad  = { 900, 500, 900, 900 };
@@ -640,7 +748,7 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: CheckAveragesForExces
     CHECK(indices[0] == 3);
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_CUDA_UNBOUND")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_CUDA_UNBOUND")
 {
     unsigned int gpuCount { 2 };
     unsigned int unboundGpuId { 0 };
@@ -648,16 +756,25 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCG
 
     mockCudaOps->cuInitResult = CUDA_SUCCESS;
 
-    InitializeDiagPlugin(gbp, gpuCount, DcgmEntityStatusOk);
+    InitializeDiagPlugin(gpuCount, DcgmEntityStatusOk);
 
     // A synthetic GpuBurnDevice leaves cuContext as nullptr, triggering the unbound error path.
-    GpuBurnDevice gbd(mockDcgmOps, mockCudaOps, mockCublasOps);
+    GpuBurnDevice gbd(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
     gbd.gpuId         = unboundGpuId;
     gbd.cudaDeviceIdx = unboundCudaDeviceIdx;
 
     DcgmNs::MockDcgmOps recorderMockDcgmOps;
-    DcgmRecorder dr(recorderMockDcgmOps.m_handleId, &recorderMockDcgmOps, &nvvsCommon);
-    GpuBurnWorker gbw(&gbd, gbp, DIAG_SINGLE_PRECISION, 15.0, 2048, dr, mockCudaCommonPtr, false, 1001);
+    DcgmRecorder dr(recorderMockDcgmOps.m_handleId, recorderMockDcgmOps, nvvsCommon);
+    GpuBurnWorker gbw(&gbd,
+                      gbp,
+                      DIAG_SINGLE_PRECISION,
+                      15.0,
+                      2048,
+                      dr,
+                      mockCudaCommonPtr,
+                      false,
+                      1001,
+                      GpuBurnPlugin::DefaultUseMemoryPcnt);
 
     int result = gbw.Bind();
     REQUIRE(result == -1);
@@ -692,20 +809,19 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCG
     REQUIRE(count == 1);
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_FAULTY_MEMORY")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_FAULTY_MEMORY")
 {
     unsigned int gpuCount { 2 };
     unsigned int faultyGpuId { 1 };
 
-    InitializeDiagPlugin(gbp, gpuCount, DcgmEntityStatusOk);
+    InitializeDiagPlugin(gpuCount, DcgmEntityStatusOk);
 
     std::vector<unsigned int> gpuIds { 0, 1 };
     std::vector<long long> errorCount { 0, 3 };
     std::vector<long long> nanCount { 0, 0 };
 
     // GPU 1 has non-zero error count, which triggers the faulty memory error path
-    bool allPassed
-        = CheckPassFailWithDevices(gbp, mockDcgmOps, mockCudaOps, mockCublasOps, gpuIds, errorCount, nanCount);
+    bool allPassed = CheckPassFailWithDevices(gpuIds, errorCount, nanCount);
     REQUIRE(allPassed == false);
 
     // Verify the error is reported for the correct entity with the expected error code
@@ -737,7 +853,7 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCG
     REQUIRE(count == 1);
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_TEST_DISABLED")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_TEST_DISABLED")
 {
     auto entityList                                                         = GetEntityList(1, DcgmEntityStatusOk);
     entityList->entities[0].auxField.gpu.attributes.identifiers.pciDeviceId = 1;
@@ -755,7 +871,7 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCG
     CHECK(entityResults->numErrors == 0);
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_ABORTED")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCGM_FR_ABORTED")
 {
     auto entityList                                                         = GetEntityList(1, DcgmEntityStatusOk);
     entityList->entities[0].auxField.gpu.attributes.identifiers.pciDeviceId = 1;
@@ -791,7 +907,7 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic: negative test for DCG
     CHECK(sawAborted);
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic tolerance percentages are normalized")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic tolerance percentages are normalized")
 {
     GIVEN("valid tolerance percentages")
     {
@@ -833,7 +949,7 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic tolerance percentages 
     }
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic global tolerance fills unset field tolerances")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic global tolerance fills unset field tolerances")
 {
     GIVEN("an unset field-specific tolerance and a positive global tolerance")
     {
@@ -888,12 +1004,11 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic CheckPassFail records a
 {
     GIVEN("a diagnostic plugin initialized for two GPUs")
     {
-        InitializeDiagPlugin(gbp, 2, DcgmEntityStatusOk);
+        InitializeDiagPlugin(2, DcgmEntityStatusOk);
 
         WHEN("both synthetic workers report clean error and NaN counts")
         {
-            bool const allPassed
-                = CheckPassFailWithDevices(gbp, mockDcgmOps, mockCudaOps, mockCublasOps, { 0, 1 }, { 0, 0 }, { 0, 0 });
+            bool const allPassed = CheckPassFailWithDevices({ 0, 1 }, { 0, 0 }, { 0, 0 });
 
             THEN("each GPU is marked passing and no entity errors are emitted")
             {
@@ -911,7 +1026,7 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic CheckPassFail records a
 
         WHEN("pass/fail aggregation is asked to evaluate no runtime devices")
         {
-            bool const allPassed = CheckPassFailWithDevices(gbp, mockDcgmOps, mockCudaOps, mockCublasOps, {}, {}, {});
+            bool const allPassed = CheckPassFailWithDevices({}, {}, {});
 
             THEN("the empty worker set is a successful no-op")
             {
@@ -953,9 +1068,9 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic variation helpers treat
     }
 }
 
-TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic CheckPassFail reports NaN and combined failures")
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic CheckPassFail reports NaN and combined failures")
 {
-    InitializeDiagPlugin(gbp, 3, DcgmEntityStatusOk);
+    InitializeDiagPlugin(3, DcgmEntityStatusOk);
 
     GIVEN("three burn devices with clean, NaN, and faulty-memory outcomes")
     {
@@ -965,8 +1080,7 @@ TEST_CASE_METHOD(DiagnosticPluginTestFixture, "Diagnostic CheckPassFail reports 
 
         WHEN("pass/fail is evaluated")
         {
-            bool const allPassed
-                = CheckPassFailWithDevices(gbp, mockDcgmOps, mockCudaOps, mockCublasOps, gpuIds, errorCount, nanCount);
+            bool const allPassed = CheckPassFailWithDevices(gpuIds, errorCount, nanCount);
 
             THEN("only the clean GPU passes and each failure is reported on its GPU")
             {
@@ -996,13 +1110,13 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic variation reporting rec
 {
     GIVEN("a diagnostic plugin initialized for four synthetic GPUs")
     {
-        InitializeDiagPlugin(gbp, 4, DcgmEntityStatusOk);
+        InitializeDiagPlugin(4, DcgmEntityStatusOk);
         auto &devices = gbp.GetDeviceList();
         std::vector<std::unique_ptr<GpuBurnDevice>> burnDevices;
         burnDevices.reserve(4);
         for (unsigned int gpuId = 0; gpuId < 4; ++gpuId)
         {
-            burnDevices.push_back(std::make_unique<GpuBurnDevice>(mockDcgmOps, mockCudaOps, mockCublasOps));
+            burnDevices.push_back(std::make_unique<GpuBurnDevice>(*mockDcgmOps, *mockCudaOps, *mockCublasOps));
             burnDevices.back()->gpuId = gpuId;
             devices.push_back(burnDevices.back().get());
         }
@@ -1035,13 +1149,13 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
 {
     GIVEN("a diagnostic plugin initialized for three GPUs")
     {
-        InitializeDiagPlugin(gbp, 3, DcgmEntityStatusOk);
+        InitializeDiagPlugin(3, DcgmEntityStatusOk);
         auto &devices = gbp.GetDeviceList();
         std::vector<std::unique_ptr<GpuBurnDevice>> burnDevices;
         burnDevices.reserve(3);
         for (unsigned int gpuId = 0; gpuId < 3; ++gpuId)
         {
-            burnDevices.push_back(std::make_unique<GpuBurnDevice>(mockDcgmOps, mockCudaOps, mockCublasOps));
+            burnDevices.push_back(std::make_unique<GpuBurnDevice>(*mockDcgmOps, *mockCudaOps, *mockCublasOps));
             burnDevices.back()->gpuId = gpuId;
             devices.push_back(burnDevices.back().get());
         }
@@ -1149,13 +1263,52 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
         auto entityList = GetEntityList(1, DcgmEntityStatusOk);
         gbp.InitializeForEntityList(gbp.GetDiagnosticTestName(), *entityList);
 
-        GpuBurnDevice device(mockDcgmOps, mockCudaOps, mockCublasOps);
+        GpuBurnDevice device(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
         device.gpuId                      = 0;
         device.cudaDeviceIdx              = 0;
         device.cuContext                  = reinterpret_cast<CUcontext>(0x1);
         mockCudaOps->cuCtxGetCurrentValue = device.cuContext;
         DcgmNs::MockDcgmOps recorderMockDcgmOps;
-        DcgmRecorder recorder(recorderMockDcgmOps.m_handleId, &recorderMockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(recorderMockDcgmOps.m_handleId, recorderMockDcgmOps, nvvsCommon);
+
+        WHEN("the GPU is already above its maximum operating temperature")
+        {
+            ScopedAtomic stopGuard(main_should_stop, 0);
+            dcgmGroupEntityPair_t const entity { DCGM_FE_GPU, device.gpuId };
+            DcgmNs::MockDcgmEntity gpu(entity);
+            dcgmFieldValue_v2 currentTemperature {};
+            currentTemperature.fieldId       = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
+            currentTemperature.fieldType     = DCGM_FT_INT64;
+            currentTemperature.status        = DCGM_ST_OK;
+            currentTemperature.entityGroupId = DCGM_FE_GPU;
+            currentTemperature.entityId      = device.gpuId;
+            currentTemperature.value.i64     = 86;
+            gpu.InjectFieldValue(currentTemperature.fieldId, currentTemperature);
+
+            dcgmFieldValue_v2 maxTemperature = currentTemperature;
+            maxTemperature.fieldId           = DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS;
+            maxTemperature.value.i64         = 85;
+            gpu.InjectFieldValue(maxTemperature.fieldId, maxTemperature);
+            recorderMockDcgmOps.AddMockedEntity(gpu);
+
+            auto worker
+                = MakeWorker(&device, gbp, DIAG_SINGLE_PRECISION, 10.0, 2, recorder, mockCudaCommonPtr, false, 1);
+
+            worker.run();
+
+            THEN("the worker stops before performing a matrix multiplication")
+            {
+                CHECK(worker.GetTotalOperations() == 0);
+                CHECK(worker.GetStopTime() > 0);
+                CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature));
+
+                auto entityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+                REQUIRE(gbp.GetResults(gbp.GetDiagnosticTestName(), entityResults.get()) == DCGM_ST_OK);
+                REQUIRE(entityResults->numErrors == 1);
+                CHECK(entityResults->errors[0].code == DCGM_FR_TEMP_VIOLATION);
+                CHECK(std::string_view(entityResults->errors[0].msg).contains("exit early to protect GPU 0"));
+            }
+        }
 
         WHEN("the worker binds and initializes small matrix buffers")
         {
@@ -1171,7 +1324,8 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
                                  recorder,
                                  mockCudaCommonPtr,
                                  false,
-                                 1);
+                                 1,
+                                 GpuBurnPlugin::DefaultUseMemoryPcnt);
 
             int bindStatus         = worker.Bind();
             int memoryStatus       = 0;
@@ -1195,7 +1349,16 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
             mockCudaOps->cuMemGetInfoTotal = 8192;
             mockCudaOps->cuMemAllocResult  = CUDA_ERROR_OUT_OF_MEMORY;
 
-            GpuBurnWorker worker(&device, gbp, DIAG_SINGLE_PRECISION, 0.0, 2, recorder, mockCudaCommonPtr, false, 1);
+            GpuBurnWorker worker(&device,
+                                 gbp,
+                                 DIAG_SINGLE_PRECISION,
+                                 0.0,
+                                 2,
+                                 recorder,
+                                 mockCudaCommonPtr,
+                                 false,
+                                 1,
+                                 GpuBurnPlugin::DefaultUseMemoryPcnt);
             int const initStatus = worker.InitBuffers();
 
             THEN("the CUDA allocation failure is returned to the caller")
@@ -1207,7 +1370,16 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
         WHEN("fail-early compare observes synthetic faulty and NaN counts")
         {
             mockCudaOps->cuMemcpyDtoHValue = 1;
-            GpuBurnWorker worker(&device, gbp, DIAG_SINGLE_PRECISION, 0.0, 2, recorder, mockCudaCommonPtr, true, 1);
+            GpuBurnWorker worker(&device,
+                                 gbp,
+                                 DIAG_SINGLE_PRECISION,
+                                 0.0,
+                                 2,
+                                 recorder,
+                                 mockCudaCommonPtr,
+                                 true,
+                                 1,
+                                 GpuBurnPlugin::DefaultUseMemoryPcnt);
             int const compareStatus = worker.Compare(DIAG_SINGLE_PRECISION);
 
             THEN("the comparison requests early termination")
@@ -1219,17 +1391,26 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
 
     GIVEN("a diagnostic worker whose runtime context is not bound")
     {
-        InitializeDiagPlugin(gbp, 1, DcgmEntityStatusOk);
-        GpuBurnDevice device(mockDcgmOps, mockCudaOps, mockCublasOps);
+        InitializeDiagPlugin(1, DcgmEntityStatusOk);
+        GpuBurnDevice device(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
         device.gpuId         = 3;
         device.cudaDeviceIdx = 3;
         device.cuContext     = nullptr;
         DcgmNs::MockDcgmOps recorderMockDcgmOps;
-        DcgmRecorder recorder(recorderMockDcgmOps.m_handleId, &recorderMockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(recorderMockDcgmOps.m_handleId, recorderMockDcgmOps, nvvsCommon);
 
         WHEN("Bind is called")
         {
-            GpuBurnWorker worker(&device, gbp, DIAG_SINGLE_PRECISION, 0.0, 2, recorder, mockCudaCommonPtr, false, 1);
+            GpuBurnWorker worker(&device,
+                                 gbp,
+                                 DIAG_SINGLE_PRECISION,
+                                 0.0,
+                                 2,
+                                 recorder,
+                                 mockCudaCommonPtr,
+                                 false,
+                                 1,
+                                 GpuBurnPlugin::DefaultUseMemoryPcnt);
             int const bindStatus = worker.Bind();
 
             THEN("the unbound CUDA context is reported as a worker initialization failure")
@@ -1247,18 +1428,27 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic worker reports CUDA com
         auto entityList = GetEntityList(1, DcgmEntityStatusOk);
         gbp.InitializeForEntityList(gbp.GetDiagnosticTestName(), *entityList);
 
-        GpuBurnDevice device(mockDcgmOps, mockCudaOps, mockCublasOps);
+        GpuBurnDevice device(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
         device.gpuId                      = 0;
         device.cudaDeviceIdx              = 0;
         device.cuContext                  = reinterpret_cast<CUcontext>(0x1);
         mockCudaOps->cuCtxGetCurrentValue = device.cuContext;
         DcgmNs::MockDcgmOps recorderMockDcgmOps;
-        DcgmRecorder recorder(recorderMockDcgmOps.m_handleId, &recorderMockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(recorderMockDcgmOps.m_handleId, recorderMockDcgmOps, nvvsCommon);
 
         WHEN("the CUDA module cannot be loaded")
         {
             mockCudaOps->cuModuleLoadDataResult = CUDA_ERROR_OUT_OF_MEMORY;
-            GpuBurnWorker worker(&device, gbp, DIAG_SINGLE_PRECISION, 0.0, 2, recorder, mockCudaCommonPtr, false, 1);
+            GpuBurnWorker worker(&device,
+                                 gbp,
+                                 DIAG_SINGLE_PRECISION,
+                                 0.0,
+                                 2,
+                                 recorder,
+                                 mockCudaCommonPtr,
+                                 false,
+                                 1,
+                                 GpuBurnPlugin::DefaultUseMemoryPcnt);
 
             THEN("InitCompareKernel reports a worker setup failure")
             {
@@ -1269,7 +1459,16 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic worker reports CUDA com
         WHEN("a compare function cannot be looked up")
         {
             mockCudaOps->cuModuleGetFunctionResult = CUDA_ERROR_OUT_OF_MEMORY;
-            GpuBurnWorker worker(&device, gbp, DIAG_SINGLE_PRECISION, 0.0, 2, recorder, mockCudaCommonPtr, false, 1);
+            GpuBurnWorker worker(&device,
+                                 gbp,
+                                 DIAG_SINGLE_PRECISION,
+                                 0.0,
+                                 2,
+                                 recorder,
+                                 mockCudaCommonPtr,
+                                 false,
+                                 1,
+                                 GpuBurnPlugin::DefaultUseMemoryPcnt);
 
             THEN("InitCompareKernel reports a worker setup failure")
             {
@@ -1280,7 +1479,16 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic worker reports CUDA com
         WHEN("kernel launch fails during compare")
         {
             mockCudaOps->cuLaunchKernelResult = CUDA_ERROR_OUT_OF_MEMORY;
-            GpuBurnWorker worker(&device, gbp, DIAG_SINGLE_PRECISION, 0.0, 2, recorder, mockCudaCommonPtr, false, 1);
+            GpuBurnWorker worker(&device,
+                                 gbp,
+                                 DIAG_SINGLE_PRECISION,
+                                 0.0,
+                                 2,
+                                 recorder,
+                                 mockCudaCommonPtr,
+                                 false,
+                                 1,
+                                 GpuBurnPlugin::DefaultUseMemoryPcnt);
 
             THEN("Compare returns the CUDA failure")
             {
@@ -1296,7 +1504,7 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
 {
     GIVEN("CUDA driver initialization is configured to fail through the test stub")
     {
-        InitializeDiagPlugin(gbp, 9, DcgmEntityStatusOk);
+        InitializeDiagPlugin(9, DcgmEntityStatusOk);
         DcgmNs::MockDcgmOps deviceDcgmOps;
         deviceDcgmOps.m_entitiesGetLatestValuesState.handler = [](dcgmHandle_t,
                                                                   dcgmGroupEntityPair_t *,
@@ -1323,10 +1531,10 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
                                               7U,
                                               "0000:07:00.0",
                                               &gbp,
-                                              &deviceDcgmOps,
+                                              deviceDcgmOps,
                                               deviceDcgmOps.m_handleId,
-                                              mockCudaOps,
-                                              mockCublasOps,
+                                              *mockCudaOps,
+                                              *mockCublasOps,
                                               mockCudaCommonPtr),
                                 DcgmError);
             }
@@ -1342,10 +1550,10 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture,
                                               8U,
                                               "0000:08:00.0",
                                               &gbp,
-                                              &deviceDcgmOps,
+                                              deviceDcgmOps,
                                               deviceDcgmOps.m_handleId,
-                                              mockCudaOps,
-                                              mockCublasOps,
+                                              *mockCudaOps,
+                                              *mockCublasOps,
                                               mockCudaCommonPtr),
                                 DcgmError);
             }
@@ -1427,13 +1635,13 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic field tolerance checks 
 {
     GIVEN("a diagnostic plugin initialized for two synthetic GPUs")
     {
-        InitializeDiagPlugin(gbp, 2, DcgmEntityStatusOk);
+        InitializeDiagPlugin(2, DcgmEntityStatusOk);
         std::vector<std::unique_ptr<GpuBurnDevice>> burnDevices;
         auto &devices = gbp.GetDeviceList();
         devices.clear();
         for (unsigned int gpuId = 0; gpuId < 2; ++gpuId)
         {
-            burnDevices.push_back(std::make_unique<GpuBurnDevice>(mockDcgmOps, mockCudaOps, mockCublasOps));
+            burnDevices.push_back(std::make_unique<GpuBurnDevice>(*mockDcgmOps, *mockCudaOps, *mockCublasOps));
             burnDevices.back()->gpuId = gpuId;
             devices.push_back(burnDevices.back().get());
         }
@@ -1453,6 +1661,150 @@ SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic field tolerance checks 
                 REQUIRE(gbp.GetResults(gbp.GetDiagnosticTestName(), pEntityResults.get()) == DCGM_ST_OK);
                 CHECK(pEntityResults->numErrors == 0);
             }
+        }
+    }
+}
+
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: Go rejects occupancy fractions outside [0.01, 0.99]")
+{
+    STATIC_REQUIRE(GpuBurnPlugin::DefaultUseMemoryPcnt == 0.9);
+
+    GIVEN("a diagnostic plugin and one GPU entity")
+    {
+        auto entityList      = GetEntityList(1, DcgmEntityStatusOk);
+        auto const occupancy = GENERATE("0.0", "1.0", "1.1", "-0.1", "0.009999999999999998", "0.9900000000000001");
+        CAPTURE(occupancy);
+
+        WHEN("Go is called with that occupancy")
+        {
+            dcgmDiagPluginTestParameter_t params[] = {
+                MakeDiagnosticStringParameter(DIAGNOSTIC_STR_IS_ALLOWED, "true", DcgmPluginParamBool),
+                MakeDiagnosticStringParameter(DIAGNOSTIC_STR_USE_MEMORY_PCNT, occupancy, DcgmPluginParamFloat),
+            };
+            gbp.Go(gbp.GetDiagnosticTestName(), entityList.get(), std::size(params), params);
+
+            THEN("the plugin fails with a bad-parameter error")
+            {
+                CHECK(gbp.GetResult(gbp.GetDiagnosticTestName()) == NVVS_RESULT_FAIL);
+                auto pEntityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+                REQUIRE(gbp.GetResults(gbp.GetDiagnosticTestName(), pEntityResults.get()) == DCGM_ST_OK);
+                REQUIRE(pEntityResults->numErrors == 1);
+                CHECK(pEntityResults->errors[0].code == DCGM_FR_BAD_PARAMETER);
+                std::string const msg { pEntityResults->errors[0].msg };
+                CAPTURE(msg);
+                CHECK_THAT(msg, Catch::Matchers::ContainsSubstring("Set a valid use_memory_pcnt"));
+                CHECK_THAT(msg, !Catch::Matchers::ContainsSubstring("nvidia-bug-report"));
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: Go rejects nonfinite occupancy during parameter parsing")
+{
+    auto entityList      = GetEntityList(1, DcgmEntityStatusOk);
+    auto const occupancy = GENERATE("nan", "inf", "-inf");
+    CAPTURE(occupancy);
+    dcgmDiagPluginTestParameter_t params[] = {
+        MakeDiagnosticStringParameter(DIAGNOSTIC_STR_IS_ALLOWED, "true", DcgmPluginParamBool),
+        MakeDiagnosticStringParameter(DIAGNOSTIC_STR_USE_MEMORY_PCNT, occupancy, DcgmPluginParamFloat),
+    };
+
+    THEN("the conversion exception reaches the caller before plugin error reporting")
+    {
+        CHECK_THROWS_AS(gbp.Go(gbp.GetDiagnosticTestName(), entityList.get(), std::size(params), params),
+                        std::invalid_argument);
+        auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+        REQUIRE(gbp.GetResults(gbp.GetDiagnosticTestName(), results.get()) == DCGM_ST_OK);
+        CHECK(results->numErrors == 0);
+    }
+}
+
+SCENARIO_METHOD(DiagnosticPluginTestFixture, "Diagnostic: worker InitBuffers enforces the occupancy floor")
+{
+    unsigned int const matrixDim = 2;
+    size_t const minBytes        = OccupancyFloorBytes(matrixDim);
+    size_t const ampleFree       = 4096;
+
+    WHEN("occupancy cannot hold the conservative floor")
+    {
+        auto const [caseName, occupancy, freeBytes] = GENERATE_COPY(table<char const *, double, size_t>({
+            { "zero occupancy", 0.0, ampleFree },
+            { "just below floor", static_cast<double>(minBytes - 1) / static_cast<double>(ampleFree), ampleFree },
+        }));
+        CAPTURE(caseName, occupancy, freeBytes);
+
+        auto const setup = InitBuffersWithOccupancy(matrixDim, occupancy, freeBytes);
+
+        THEN("buffer setup fails and records a bad-parameter occupancy error")
+        {
+            CHECK(setup.status == -1);
+            CHECK(mockCudaOps->cuMemAllocations.empty());
+            CHECK(mockCudaOps->cuMemAllocationBudget == freeBytes);
+            auto pEntityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+            REQUIRE(gbp.GetResults(gbp.GetDiagnosticTestName(), pEntityResults.get()) == DCGM_ST_OK);
+            REQUIRE(pEntityResults->numErrors == 1);
+            CHECK(pEntityResults->errors[0].code == DCGM_FR_BAD_PARAMETER);
+            std::string const msg { pEntityResults->errors[0].msg };
+            CAPTURE(msg);
+            auto const useBytes = static_cast<size_t>(freeBytes * occupancy);
+            CHECK_THAT(msg, Catch::Matchers::ContainsSubstring("Increase use_memory_pcnt"));
+            CHECK_THAT(msg, Catch::Matchers::ContainsSubstring(std::to_string(useBytes) + " bytes requested"));
+            CHECK_THAT(msg, Catch::Matchers::ContainsSubstring(std::to_string(minBytes) + " bytes required"));
+            CHECK_THAT(msg, !Catch::Matchers::ContainsSubstring("nvidia-bug-report"));
+        }
+    }
+
+    WHEN("occupancy can hold the conservative floor")
+    {
+        auto const [caseName, occupancy, freeBytes, iterations]
+            = GENERATE_COPY(table<char const *, double, size_t, size_t>({
+                { "exact floor", 1.0, minBytes, 3 },
+                { "one byte above floor", 1.0, minBytes + 1, 3 },
+                { "97 percent of ample", 0.97, ampleFree, 43 },
+                { "100 percent of ample", 1.0, ampleFree, 45 },
+            }));
+        CAPTURE(caseName, occupancy, freeBytes);
+
+        auto setup                    = InitBuffersWithOccupancy(matrixDim, occupancy, freeBytes);
+        size_t const expectedUseBytes = static_cast<size_t>(static_cast<double>(freeBytes) * occupancy);
+
+        THEN("buffer setup occupies the requested fill")
+        {
+            CHECK(setup.status == 0);
+            auto pEntityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+            REQUIRE(gbp.GetResults(gbp.GetDiagnosticTestName(), pEntityResults.get()) == DCGM_ST_OK);
+            CHECK(pEntityResults->numErrors == 0);
+            auto const &verbose = gbp.GetGpuVerboseInfo(gbp.GetDiagnosticTestName()).at(0);
+            REQUIRE_FALSE(verbose.empty());
+            CHECK(verbose.back().find(std::to_string(expectedUseBytes)) != std::string::npos);
+            size_t const pointerBytes = iterations * sizeof(CUdeviceptr_v2);
+            std::vector<size_t> expectedSizes {
+                32, 32, 16, 16, 8, 8, sizeof(int), sizeof(int), pointerBytes, 2 * pointerBytes, 4 * pointerBytes
+            };
+            expectedSizes.insert(expectedSizes.end(), iterations, 32);
+            CHECK(std::ranges::is_permutation(mockCudaOps->cuMemAllocations | std::views::values, expectedSizes));
+            CHECK(freeBytes - *mockCudaOps->cuMemAllocationBudget <= expectedUseBytes);
+            setup.worker.reset();
+            CHECK(mockCudaOps->cuMemAllocations.empty());
+            CHECK(mockCudaOps->cuMemFreeCount == expectedSizes.size());
+            CHECK(mockCudaOps->cuMemAllocationBudget == freeBytes);
+        }
+    }
+
+    WHEN("device memory runs out after some allocations succeed")
+    {
+        auto const budget                  = GENERATE_COPY(size_t { 160 }, minBytes - 1);
+        mockCudaOps->cuMemAllocationBudget = budget;
+        auto setup                         = InitBuffersWithOccupancy(matrixDim, 1.0, minBytes);
+        THEN("setup fails and destroying the worker releases the partial allocation")
+        {
+            CHECK(setup.status == -1);
+            REQUIRE_FALSE(mockCudaOps->cuMemAllocations.empty());
+            auto const allocations = mockCudaOps->cuMemAllocations.size();
+            setup.worker.reset();
+            CHECK(mockCudaOps->cuMemAllocations.empty());
+            CHECK(mockCudaOps->cuMemFreeCount == allocations);
+            CHECK(mockCudaOps->cuMemAllocationBudget == budget);
         }
     }
 }

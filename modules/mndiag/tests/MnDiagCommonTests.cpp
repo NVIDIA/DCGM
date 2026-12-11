@@ -266,6 +266,52 @@ TEST_CASE("GetTestBinaryPath for mnnvbandwidth")
     }
 }
 
+TEST_CASE("GetTestBinaryPath with empty cudaPathPrefix for ubergemm2")
+{
+    SECTION("Empty prefix places binary directly under cuda directory")
+    {
+        int cudaVersion = ToCudaDriverVersion(MaxSupportedCudaVersion());
+
+        auto result = GetTestBinaryPath("bin/ubergemm2", cudaVersion, "");
+
+        REQUIRE(result.has_value());
+        CHECK(result.value().find(CudaDirectory(MaxSupportedCudaVersion()) + "/bin/ubergemm2") != std::string::npos);
+        CHECK(result.value().find("/plugins/") == std::string::npos);
+    }
+
+    SECTION("Empty prefix with minimum supported CUDA version")
+    {
+        int cudaVersion = ToCudaDriverVersion(MinSupportedCudaVersion());
+
+        auto result = GetTestBinaryPath("bin/ubergemm2", cudaVersion, "");
+
+        REQUIRE(result.has_value());
+        CHECK(result.value().find(CudaDirectory(MinSupportedCudaVersion()) + "/bin/ubergemm2") != std::string::npos);
+        CHECK(result.value().find("/plugins/") == std::string::npos);
+    }
+
+    SECTION("Empty prefix with unsupported CUDA version is rejected")
+    {
+        int cudaVersion = ToCudaDriverVersion(MinSupportedCudaVersion() - 1);
+
+        auto result = GetTestBinaryPath("bin/ubergemm2", cudaVersion, "");
+
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().code().value() == ENOENT);
+    }
+
+    SECTION("Default plugins prefix still works for existing binaries")
+    {
+        int cudaVersion = ToCudaDriverVersion(MaxSupportedCudaVersion());
+
+        auto result = GetTestBinaryPath(MnDiagConstants::DEFAULT_MNUBERGEMM_BIN, cudaVersion);
+
+        REQUIRE(result.has_value());
+        CHECK(result.value().find("/plugins/") != std::string::npos);
+        CHECK(result.value().find("mnubergemm") != std::string::npos);
+    }
+}
+
 TEST_CASE("InferTestDefaultPath")
 {
     SECTION("Valid CUDA version")
@@ -288,6 +334,17 @@ TEST_CASE("InferTestDefaultPath")
 
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error() == DCGM_ST_NO_DATA);
+    }
+
+    SECTION("Empty prefix passes through to GetTestBinaryPath")
+    {
+        int cudaVersion = ToCudaDriverVersion(MinSupportedCudaVersion());
+
+        auto result = InferTestDefaultPath("ubergemm2", "bin/ubergemm2", cudaVersion, "");
+
+        REQUIRE(result.has_value());
+        CHECK(result->find(CudaDirectory(MinSupportedCudaVersion()) + "/bin/ubergemm2") != std::string::npos);
+        CHECK(result->find("/plugins/") == std::string::npos);
     }
 }
 

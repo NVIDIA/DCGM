@@ -15,7 +15,7 @@
  */
 #pragma once
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <Plugin.h>
 #include <PluginCommon.h>
@@ -33,7 +33,7 @@ namespace DcgmNs::Nvvs::Plugins::NcclTests
 class NcclTestsPlugin : public Plugin
 {
 public:
-    NcclTestsPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon *nvvsCommon);
+    NcclTestsPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon &nvvsCommon);
     ~NcclTestsPlugin();
 
     /*************************************************************************/

@@ -100,3 +100,19 @@ def test_nvswitch_monitoring_standalone():
 
 def test_dcgm_field_values_since_agent():
     trampoline()
+
+
+def test_dcgm_entities_get_latest_values_v3_reports_insufficient_size_at_dispatch_limit():
+    trampoline()
+
+
+def test_dcgm_field_by_id():
+    trampoline()
+
+
+def test_dcgm_field_by_tag():
+    trampoline()
+
+
+def test_cx_monitoring_mocked():
+    trampoline()

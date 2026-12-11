@@ -19,7 +19,7 @@
 #include "PluginStrings.h"
 #include "dcgm_fields.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <utility>
 
@@ -27,7 +27,7 @@ ContextCreatePlugin::ContextCreatePlugin(dcgmHandle_t handle,
                                          DcgmNs::DcgmOpsAnyUniquePtr dcgmOps,
                                          CudaOpsAnyUniquePtr cudaOps,
                                          CudaCommonAnyUniquePtr cudaCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+    : Plugin(dcgmOps.AsAnyRef())
     , m_dcgmOpsUnique(std::move(dcgmOps))
     , m_cudaOps(std::move(cudaOps))
     , m_cudaCommon(std::move(cudaCommon))
@@ -89,7 +89,7 @@ void ContextCreatePlugin::Go(std::string const &testName,
     {
         ParseIgnoreErrorCodesParam(testName, testParameters.GetString(PS_IGNORE_ERROR_CODES));
 
-        ContextCreate cc(&testParameters, this, m_handle, m_dcgmOps, m_cudaOps.AsAnyPtr(), m_cudaCommon.AsAnyPtr());
+        ContextCreate cc(&testParameters, this, m_handle, m_dcgmOps, m_cudaOps.AsAnyRef(), m_cudaCommon.AsAnyRef());
 
         int st = cc.Run(*entityInfo);
         if (!st)

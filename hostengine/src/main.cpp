@@ -261,6 +261,20 @@ int main(int argc, char **argv)
         setenv(DCGM_HOME_DIR_VAR_NAME, diagHomeDir.c_str(), 1);
     }
 
+    /* NVVS connects back to the host engine that starts it. Tell it where we listen, as it is not necessarily the
+       default address. Clear any address inherited from our own parent, as it names some other host engine. Set
+       before any threads are started. */
+    auto const clientAddress = GetLocalClientAddress(
+        cmdLine.GetConnectionType(), cmdLine.GetPort(), cmdLine.GetBindInterface(), cmdLine.GetUnixSocketPath());
+    if (clientAddress.has_value())
+    {
+        setenv(DCGM_PARENT_HOSTENGINE_ADDRESS_VAR_NAME, clientAddress->c_str(), 1);
+    }
+    else
+    {
+        unsetenv(DCGM_PARENT_HOSTENGINE_ADDRESS_VAR_NAME);
+    }
+
     TryCreateDcgmHomeDir(serviceAccount);
     ret = dcgmStartEmbedded_v2((dcgmStartEmbeddedV2Params_v1 *)&params);
 

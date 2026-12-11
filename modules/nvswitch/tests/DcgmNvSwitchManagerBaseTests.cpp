@@ -15,12 +15,14 @@
  */
 
 #include "DcgmNvSwitchManagerBase.h"
+#include <DcgmFvBuffer.h>
 #include <ScopedDcgmFields.hpp>
 #include <catch2/catch_all.hpp>
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
 
-extern dcgmReturn_t CustomPost(dcgm_module_command_header_t *req, void *poster);
+#include <cstring>
+#include <map>
 
 using namespace DcgmNs;
 
@@ -129,6 +131,37 @@ public:
 private:
     ConnectionStatus m_mockConnectionStatus;
 };
+
+namespace
+{
+dcgmReturn_t PostWatchedFieldValues(dcgm_module_command_header_t *req, void *poster)
+{
+    switch (req->subCommand)
+    {
+        case DcgmCoreReqIdCMAppendSamples:
+        {
+            dcgmCoreAppendSamples_t as;
+            memcpy(&as, req, sizeof(as));
+            DcgmFvBuffer fvbuf;
+            fvbuf.SetFromBuffer(as.request.buffer, as.request.bufferSize);
+            dcgmFieldValue_v1 values[128];
+            size_t numStored = 0;
+            fvbuf.GetAllAsFv1(values, 128, &numStored);
+
+            auto *posted = static_cast<std::map<unsigned short, dcgmFieldValue_v1> *>(poster);
+            for (size_t i = 0; i < numStored; i++)
+            {
+                (*posted)[values[i].fieldId] = values[i];
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    return DCGM_ST_OK;
+}
+} // namespace
 
 TEST_CASE("GetConnectionStatusMessage returns correct messages")
 {
@@ -242,15 +275,15 @@ TEST_CASE("UpdateFields returns blank values when disconnected or paused")
 {
     auto const connectionStatus = GENERATE(TestDcgmNvSwitchManagerBase::GetDisconnectedStatus(),
                                            TestDcgmNvSwitchManagerBase::GetPausedStatus());
+    CAPTURE(static_cast<int>(connectionStatus));
 
     // Initialize fields for access to fields metadata
     ScopedDcgmFields dcgmFields;
 
-    // CustomPost callback helps to verify that the fields are blank when disconnected
-    std::set<unsigned short> fieldIdsFromCustomPost;
+    std::map<unsigned short, dcgmFieldValue_v1> posted;
     dcgmCoreCallbacks_t dcc = { .version    = dcgmCoreCallbacks_version,
-                                .postfunc   = CustomPost,
-                                .poster     = &fieldIdsFromCustomPost,
+                                .postfunc   = PostWatchedFieldValues,
+                                .poster     = &posted,
                                 .loggerfunc = [](void const *) { /* do nothing */ } };
 
     TestDcgmNvSwitchManagerBase manager(&dcc);
@@ -260,10 +293,11 @@ TEST_CASE("UpdateFields returns blank values when disconnected or paused")
     auto ret = manager.CreateFakeSwitches(fakeCount, fakeSwitchIds);
     REQUIRE(ret == DCGM_ST_OK);
 
-    // Set up watch parameters on NvSwitch fields. INT64 and STRING cover every NvSwitch field type
-    // currently defined, so one of each is included to exercise the full blanking-helper surface.
-    std::array<unsigned short, 2> constexpr fieldIds
-        = { DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT, DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION };
+    // Set up watch parameters on NvSwitch fields. INT64, STRING, and DOUBLE cover every NvSwitch
+    // field type currently defined, so one of each is included to exercise the full blanking-helper surface.
+    std::array<unsigned short, 3> constexpr fieldIds = { DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT,
+                                                         DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION,
+                                                         DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS };
     timelib64_t constexpr watchIntervalUsec
         = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::seconds(1)).count();
     DcgmWatcher watcher;
@@ -278,20 +312,24 @@ TEST_CASE("UpdateFields returns blank values when disconnected or paused")
     REQUIRE(ret == DCGM_ST_OK);
 
     // Let's set the manager to disconnected or paused and call UpdateFields. Expectation is that the field values are
-    // blank when manager is disconnected or paused. We have a custom .postfunc callback (CustomPost) to verify that the
-    // fields are blank when disconnected or paused.
+    // blank when manager is disconnected or paused.
     manager.SetMockConnectionStatus(connectionStatus);
     timelib64_t nextUpdateTimeUsec;
     timelib64_t now = timelib_usecSince1970();
     ret             = manager.DcgmNvSwitchManagerBase::UpdateFields(nextUpdateTimeUsec, now);
     REQUIRE(ret == DCGM_ST_OK);
 
-    // Verify that all expected fields were observed at CustomPost callback.
-    // fieldIdsFromCustomPost is populated by the CustomPost callback.
-    for (auto const &fieldId : fieldIds)
-    {
-        REQUIRE(fieldIdsFromCustomPost.contains(fieldId));
-    }
+    REQUIRE(posted.contains(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT));
+    CHECK(posted.at(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT).fieldType == DCGM_FT_INT64);
+    CHECK(posted.at(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT).value.i64 == DCGM_INT64_BLANK);
+
+    REQUIRE(posted.contains(DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION));
+    CHECK(posted.at(DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION).fieldType == DCGM_FT_STRING);
+    CHECK(DCGM_STR_IS_BLANK(posted.at(DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION).value.str));
+
+    REQUIRE(posted.contains(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS));
+    CHECK(posted.at(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS).fieldType == DCGM_FT_DOUBLE);
+    CHECK(posted.at(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS).value.dbl == DCGM_FP64_BLANK);
 }
 
 SCENARIO("DcgmNvSwitchManagerBase fake switch creation and listing handles capacity boundaries")

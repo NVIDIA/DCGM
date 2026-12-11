@@ -52,8 +52,6 @@ def helper_dcgm_reader_default(handle, gpuIds):
             assert dcgm_fields.DcgmFieldGetById(fieldId) is not None
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(20)
 @test_utils.run_only_with_live_gpus()
 def test_dcgm_reader_default(handle, gpuIds):
@@ -135,7 +133,7 @@ def test_reading_pid_fields(handle, gpuIds, cudaApp):
     """
     Verifies that we can decode PID structs
     """
-    fieldTag = dcgm_fields_internal.DCGM_FI_DEV_COMPUTE_PIDS
+    fieldTag = dcgm_fields_internal.DCGM_FI_DEV_GPU_COMPUTE_PIDS
     pids = []
     updateFrequencyUsec = 200000  # 200ms
     # Convert to seconds and sleep twice as long; ensures fresh sample
@@ -266,7 +264,7 @@ def helper_mig_init_field_values(handle, ciIds, fieldIds, fieldValues):
     field = dcgm_structs_internal.c_dcgmInjectFieldValue_v1()
     field.version = dcgm_structs_internal.dcgmInjectFieldValue_version1
     field.status = 0
-    field.ts = int((time.time()) * 1000000.0)  # now
+    field.ts = test_utils.get_usec_since_1970()  # now
 
     # Insert MIC CI data into MIG GPUs
 

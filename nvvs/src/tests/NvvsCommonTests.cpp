@@ -15,6 +15,8 @@
  */
 
 #include <NvvsCommon.h>
+#include <ScopedAtomic.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -83,4 +85,41 @@ SCENARIO("FormatTestEndMessage: reports the readable result, duration, and confi
             }
         }
     }
+}
+
+extern "C" int32_t nvvs_main_should_stop_load();
+extern "C" int32_t nvvs_cpu_sdc_should_stop_load();
+
+SCENARIO("NVVS stop requests: thermal exemptions preserve external cancellation")
+{
+    using namespace DcgmNs::Nvvs;
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    bool const cancelFirst = GENERATE(false, true);
+    CHECK_FALSE(ShouldStopTest("cpu_eud"));
+    CHECK_FALSE(ShouldStopTest("eud"));
+    if (cancelFirst)
+    {
+        RequestStop(StopReason::ExternalCancellation);
+    }
+    RequestStop(StopReason::GpuTemperature);
+    CHECK(HasStopReason(StopReason::GpuTemperature));
+    CHECK(ShouldStopTest("eud"));
+    CHECK(ShouldStopTest("other_cpu_test"));
+    CHECK(ShouldStopTest("diagnostic"));
+    CHECK(ShouldStopTest(""));
+    for (auto const name : { "cpu_eud", "nic_eud", "cpu_sdc" })
+    {
+        CHECK(CanRunAfterGpuTemperatureStop(name));
+        CHECK(ShouldStopTest(name) == cancelFirst);
+    }
+    CHECK(nvvs_main_should_stop_load() != 0);
+    CHECK((nvvs_cpu_sdc_should_stop_load() != 0) == cancelFirst);
+    RequestStop(StopReason::ExternalCancellation);
+    CHECK(HasStopReason(StopReason::GpuTemperature));
+    CHECK(HasStopReason(StopReason::ExternalCancellation));
+    for (auto const name : { "cpu_eud", "nic_eud", "cpu_sdc" })
+    {
+        CHECK(ShouldStopTest(name));
+    }
+    CHECK(nvvs_cpu_sdc_should_stop_load() != 0);
 }
