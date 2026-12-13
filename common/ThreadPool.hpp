@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <DcgmLogging.h>
 #include <DcgmThread.h>
 #include <HangDetectMonitor.h>
 #include <TaskRunner.hpp>
@@ -22,7 +23,7 @@
 #include <atomic>
 #include <cstddef>
 #include <iostream>
-#include <sstream>
+#include <string>
 #include <sys/syscall.h>
 #include <vector>
 
@@ -51,14 +52,10 @@ public:
 
     void Init(std::size_t numOfWorkers)
     {
-        std::stringstream ss;
-        ss << "Worker of a ThreadPool at 0x" << std::hex << this;
-        const std::string threadName = ss.str();
-
         m_threads.reserve(numOfWorkers);
         for (std::size_t i = 0; i < numOfWorkers; ++i)
         {
-            m_threads.emplace_back(threadName, *this);
+            m_threads.emplace_back("dcgm-tp-" + std::to_string(i), *this);
         }
     }
 
@@ -121,13 +118,18 @@ private:
     class WorkingThread
     {
     public:
-        explicit WorkingThread(std::string const &name, ThreadPool &owner)
+        explicit WorkingThread(std::string name, ThreadPool &owner)
             : m_owner(owner)
             , m_stop(false)
             , m_joinedAlready(false)
         {
-            m_thread = std::thread([this]() mutable { Run(); });
-            pthread_setname_np(m_thread.native_handle(), name.c_str());
+            m_thread = std::thread([this, name = std::move(name)] {
+                if (auto const status = pthread_setname_np(pthread_self(), name.c_str()); status != 0)
+                {
+                    log_warning("Failed to name ThreadPool worker {}: pthread_setname_np returned {}", name, status);
+                }
+                Run();
+            });
         }
 
         WorkingThread(WorkingThread &&r) noexcept
