@@ -17,9 +17,11 @@
 
 #include <Task.hpp>
 #include <TaskRunner.hpp>
+#include <ThreadPool.hpp>
 
 #include <ScopedEnvVars.hpp>
 
+#include <array>
 #include <unordered_set>
 
 
@@ -34,6 +36,22 @@ public:
         SetRunInterval(std::chrono::milliseconds(10));
     }
 };
+
+TEST_CASE("ThreadPool names its worker before executing tasks")
+{
+    ThreadPool pool(1);
+    auto const future = pool.Enqueue([] {
+        std::array<char, 16> name {};
+        auto const status = pthread_getname_np(pthread_self(), name.data(), name.size());
+        return std::pair { status, std::string(name.data()) };
+    });
+
+    REQUIRE(future.has_value());
+    REQUIRE(future->wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    auto const &[status, name] = future->get();
+    CHECK(status == 0);
+    CHECK(name == "dcgm-tp-0");
+}
 
 TEST_CASE("TaskRunner: Single Thread")
 {
