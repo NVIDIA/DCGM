@@ -15,6 +15,98 @@
  */
 #include "DcgmCMUtils.h"
 
+#include "dcgm_fields_internal.hpp"
+
+#include <algorithm>
+
+namespace
+{
+
+[[nodiscard]] bool ShouldRejectProfFieldWatchFrequency(unsigned short dcgmFieldId,
+                                                       timelib64_t monitorIntervalUsec) noexcept
+{
+    return monitorIntervalUsec > 0 && monitorIntervalUsec < DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS
+           && (dcgmFieldId < DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_FIRST_ID
+               || dcgmFieldId > DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_LAST_ID)
+           && DCGM_FIELD_ID_IS_PROF_FIELD(dcgmFieldId);
+}
+
+#define LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY_FOR_FIELD(dcgmFieldId, monitorIntervalUsec)                \
+    do                                                                                                     \
+    {                                                                                                      \
+        auto const rejectedDcgmFieldId       = (dcgmFieldId);                                              \
+        auto const rejectedMonitorIntervalUs = (monitorIntervalUsec);                                      \
+        log_error("Rejecting watch for GPM field {} at interval {} usec ({:.2f} Hz); minimum interval is " \
+                  "{} usec.",                                                                              \
+                  static_cast<unsigned int>(rejectedDcgmFieldId),                                          \
+                  static_cast<long long>(rejectedMonitorIntervalUs),                                       \
+                  1000000.0 / static_cast<double>(rejectedMonitorIntervalUs),                              \
+                  DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS);                                               \
+    } while (0)
+
+#define LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY_FOR_ENTITY(entityGroupId, entityId, dcgmFieldId, monitorIntervalUsec) \
+    do                                                                                                                \
+    {                                                                                                                 \
+        auto const rejectedEntityGroupId     = (entityGroupId);                                                       \
+        auto const rejectedEntityId          = (entityId);                                                            \
+        auto const rejectedDcgmFieldId       = (dcgmFieldId);                                                         \
+        auto const rejectedMonitorIntervalUs = (monitorIntervalUsec);                                                 \
+        log_error("Rejecting watch for GPM field {} on eg {} eid {} at interval {} usec ({:.2f} Hz); "                \
+                  "minimum interval is {} usec.",                                                                     \
+                  static_cast<unsigned int>(rejectedDcgmFieldId),                                                     \
+                  static_cast<unsigned int>(rejectedEntityGroupId),                                                   \
+                  static_cast<unsigned int>(rejectedEntityId),                                                        \
+                  static_cast<long long>(rejectedMonitorIntervalUs),                                                  \
+                  1000000.0 / static_cast<double>(rejectedMonitorIntervalUs),                                         \
+                  DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS);                                                          \
+    } while (0)
+
+#define SELECT_LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY(_1, _2, _3, _4, NAME, ...) NAME
+#define LogRejectedProfFieldWatchFrequency(...)                                                            \
+    SELECT_LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY(__VA_ARGS__,                                            \
+                                                   LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY_FOR_ENTITY,     \
+                                                   LogRejectedProfFieldWatchFrequencyInvalidArgumentCount, \
+                                                   LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY_FOR_FIELD)      \
+    (__VA_ARGS__)
+
+} // namespace
+
+/*****************************************************************************/
+dcgmReturn_t DcgmValidateProfFieldWatchFrequency(std::vector<unsigned short> const &fieldIds,
+                                                 timelib64_t monitorIntervalUsec)
+{
+    for (auto const fieldId : fieldIds)
+    {
+        if (ShouldRejectProfFieldWatchFrequency(fieldId, monitorIntervalUsec))
+        {
+            LogRejectedProfFieldWatchFrequency(fieldId, monitorIntervalUsec);
+            return DCGM_ST_WATCH_FREQUENCY;
+        }
+    }
+
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmValidateProfFieldWatchFrequency(dcgm_field_entity_group_t entityGroupId,
+                                                 dcgm_field_eid_t entityId,
+                                                 unsigned short dcgmFieldId,
+                                                 timelib64_t monitorIntervalUsec)
+{
+    if (!ShouldRejectProfFieldWatchFrequency(dcgmFieldId, monitorIntervalUsec))
+    {
+        return DCGM_ST_OK;
+    }
+
+    LogRejectedProfFieldWatchFrequency(entityGroupId, entityId, dcgmFieldId, monitorIntervalUsec);
+    return DCGM_ST_WATCH_FREQUENCY;
+}
+
+#undef LogRejectedProfFieldWatchFrequency
+#undef SELECT_LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY
+#undef LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY_FOR_ENTITY
+#undef LOG_REJECTED_PROF_FIELD_WATCH_FREQUENCY_FOR_FIELD
+
 /*****************************************************************************/
 bool DcgmFieldIsMappedToNvmlField(dcgm_field_meta_p fieldMeta, bool driver520OrNewer)
 {
@@ -288,4 +380,26 @@ bool DcgmFieldIsNvLinkCountField(unsigned short fieldId) noexcept
     // NVLink5 FEC history fields: 1404-1419
     return (fieldId >= DCGM_FI_DEV_NVLINK_TX_PACKET_TOTAL && fieldId <= DCGM_FI_DEV_NVLINK_EFFECTIVE_ERROR_TOTAL)
            || (fieldId >= DCGM_FI_DEV_NVLINK_FEC_HISTORY_0_TOTAL && fieldId <= DCGM_FI_DEV_NVLINK_FEC_HISTORY_15_TOTAL);
+}
+
+/*****************************************************************************/
+long long VgpuLicenseStatusFromGridFeatures(nvmlGridLicensableFeatures_t const &licFeat) noexcept
+{
+    if (licFeat.isGridLicenseSupported == 0)
+    {
+        return 0;
+    }
+
+    unsigned int const featureCount
+        = std::min(licFeat.licensableFeaturesCount, static_cast<unsigned int>(NVML_GRID_LICENSE_FEATURE_MAX_COUNT));
+
+    for (unsigned int i = 0; i < featureCount; ++i)
+    {
+        if (licFeat.gridLicensableFeatures[i].featureCode == NVML_GRID_LICENSE_FEATURE_CODE_VGPU)
+        {
+            return licFeat.gridLicensableFeatures[i].featureState > 0 ? 1 : 0;
+        }
+    }
+
+    return 0;
 }

@@ -16,6 +16,7 @@
 #include <stdexcept>
 
 #include "Allowlist.h"
+#include "KnownPlugins.hpp"
 #include "ParsingUtility.h"
 #include "PluginStrings.h"
 #include <dcgm_fields.h>
@@ -24,7 +25,7 @@
 using namespace DcgmNs::Nvvs;
 
 /*****************************************************************************/
-Allowlist::Allowlist(NvvsCommon *nvvsCommon, const ConfigFileParser_v2 &configFileParser)
+Allowlist::Allowlist(NvvsCommon &nvvsCommon, const ConfigFileParser_v2 &configFileParser)
     : m_nvvsCommon(nvvsCommon)
     , m_configFileParser(configFileParser)
 {
@@ -183,6 +184,12 @@ static bool IsStringParam(std::string const &param)
 }
 
 /*****************************************************************************/
+static bool IsKnownPlugin(std::string const &name)
+{
+    return KnownPluginNames().contains(name);
+}
+
+/*****************************************************************************/
 void Allowlist::FillMap()
 {
     std::string id;
@@ -201,10 +208,17 @@ void Allowlist::FillMap()
 
             for (auto pluginIt = sku.begin(); pluginIt != sku.end(); pluginIt++)
             {
-                tp                           = new TestParameters();
                 const std::string pluginName = pluginIt->first.Scalar();
-                auto plugin                  = pluginIt->second;
-                bool isAllowed               = true;
+
+                if (!IsKnownPlugin(pluginName))
+                {
+                    log_debug("SKU {}: skipping unrecognized key '{}'", id, pluginName);
+                    continue;
+                }
+
+                tp             = new TestParameters();
+                auto plugin    = pluginIt->second;
+                bool isAllowed = true;
 
                 for (auto testIt = plugin.begin(); testIt != plugin.end(); testIt++)
                 {
@@ -278,29 +292,29 @@ void Allowlist::UpdateGlobalsForDeviceId(const std::string &deviceId)
     if (deviceId == "102d" || deviceId == "1eb8" || deviceId == "1e78")
     {
         // K80 expects some clocks event issues - see bug2454355/DCGM-865 for details
-        if (m_nvvsCommon->clocksEventIgnoreMask == DCGM_INT64_BLANK)
+        if (m_nvvsCommon.clocksEventIgnoreMask == DCGM_INT64_BLANK)
         {
             // Override the clocks event mask only if the user has not specified a mask
-            m_nvvsCommon->clocksEventIgnoreMask = MAX_CLOCKS_EVENT_IGNORE_MASK_VALUE;
+            m_nvvsCommon.clocksEventIgnoreMask = MAX_CLOCKS_EVENT_IGNORE_MASK_VALUE;
         }
         return;
     }
     // V100S experiences SW clocks event
     else if (deviceId == "1df6")
     {
-        if (m_nvvsCommon->clocksEventIgnoreMask == DCGM_INT64_BLANK)
+        if (m_nvvsCommon.clocksEventIgnoreMask == DCGM_INT64_BLANK)
         {
-            m_nvvsCommon->clocksEventIgnoreMask = DCGM_CLOCKS_EVENT_REASON_SW_THERMAL;
+            m_nvvsCommon.clocksEventIgnoreMask = DCGM_CLOCKS_EVENT_REASON_SW_THERMAL;
         }
     }
     // RTX 6000 experiences HW clocks event
     else if (deviceId == "1e30")
     {
-        if (m_nvvsCommon->clocksEventIgnoreMask == DCGM_INT64_BLANK)
+        if (m_nvvsCommon.clocksEventIgnoreMask == DCGM_INT64_BLANK)
         {
-            m_nvvsCommon->clocksEventIgnoreMask = DCGM_CLOCKS_EVENT_REASON_HW_SLOWDOWN
-                                                  | DCGM_CLOCKS_EVENT_REASON_HW_THERMAL
-                                                  | DCGM_CLOCKS_EVENT_REASON_SW_THERMAL;
+            m_nvvsCommon.clocksEventIgnoreMask = DCGM_CLOCKS_EVENT_REASON_HW_SLOWDOWN
+                                                 | DCGM_CLOCKS_EVENT_REASON_HW_THERMAL
+                                                 | DCGM_CLOCKS_EVENT_REASON_SW_THERMAL;
         }
     }
 }

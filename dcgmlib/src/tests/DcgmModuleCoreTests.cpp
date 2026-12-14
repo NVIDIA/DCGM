@@ -55,6 +55,38 @@ public:
 
 } // namespace
 
+SCENARIO("DcgmModuleCore: distinguishes nested MIG profile version failures from envelope failures")
+{
+    DcgmModuleCore module;
+    dcgm_core_msg_get_full_gpu_mig_profile_names_v1 message {};
+    message.header.length     = sizeof(message);
+    message.header.moduleId   = DcgmModuleIdCore;
+    message.header.subCommand = DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES;
+    message.header.version    = dcgm_core_msg_get_full_gpu_mig_profile_names_version1;
+    message.profiles.version  = 0;
+    message.cmdRet            = DCGM_ST_GENERIC_ERROR;
+
+    WHEN("the nested result version is invalid")
+    {
+        auto const result = module.ProcessMessage(&message.header);
+        THEN("the handled request reports version mismatch in its command result")
+        {
+            CHECK(result == DCGM_ST_OK);
+            CHECK(message.cmdRet == DCGM_ST_VER_MISMATCH);
+        }
+    }
+    WHEN("the envelope version is invalid")
+    {
+        message.header.version = 0;
+        auto const result      = module.ProcessMessage(&message.header);
+        THEN("dispatch rejects the envelope without replacing the command result")
+        {
+            CHECK(result == DCGM_ST_VER_MISMATCH);
+            CHECK(message.cmdRet == DCGM_ST_GENERIC_ERROR);
+        }
+    }
+}
+
 TEST_CASE("DcgmModuleCore rejects invalid message headers")
 {
     DcgmModuleCore module;
@@ -241,6 +273,14 @@ TEST_CASE("DcgmModuleCore handles lightweight valid core messages")
             hierarchy, DCGM_CORE_SR_GET_GPU_INSTANCE_HIERARCHY, dcgm_core_msg_get_gpu_instance_hierarchy_version);
         hierarchy.info.data.version = dcgmMigHierarchy_version2;
 
+        dcgm_core_msg_get_full_gpu_mig_profile_names_v1 migProfiles {};
+        InitCoreMessage(migProfiles,
+                        DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES,
+                        dcgm_core_msg_get_full_gpu_mig_profile_names_version1);
+        migProfiles.gpuId             = gpuId;
+        migProfiles.fullGpuSliceCount = 7;
+        migProfiles.profiles.version  = dcgmMigProfileNameList_version1;
+
         dcgm_core_msg_set_entity_nvlink_state_t linkState {};
         InitCoreMessage(linkState, DCGM_CORE_SR_SET_ENTITY_LINK_STATE, dcgm_core_msg_set_entity_nvlink_state_version);
         linkState.state.version       = dcgmSetNvLinkLinkState_version1;
@@ -251,12 +291,13 @@ TEST_CASE("DcgmModuleCore handles lightweight valid core messages")
 
         WHEN("cache-backed core messages are processed")
         {
-            auto emptyCacheResult = module.ProcessMessage(&emptyCache.header);
-            auto fieldInfoResult  = module.ProcessMessage(&fieldInfo.header);
-            auto archResult       = module.ProcessMessage(&arch.header);
-            auto profilesResult   = module.ProcessMessage(&profiles.header);
-            auto hierarchyResult  = module.ProcessMessage(&hierarchy.header);
-            auto linkStateResult  = module.ProcessMessage(&linkState.header);
+            auto emptyCacheResult  = module.ProcessMessage(&emptyCache.header);
+            auto fieldInfoResult   = module.ProcessMessage(&fieldInfo.header);
+            auto archResult        = module.ProcessMessage(&arch.header);
+            auto profilesResult    = module.ProcessMessage(&profiles.header);
+            auto hierarchyResult   = module.ProcessMessage(&hierarchy.header);
+            auto migProfilesResult = module.ProcessMessage(&migProfiles.header);
+            auto linkStateResult   = module.ProcessMessage(&linkState.header);
 
             THEN("command results are stored")
             {
@@ -276,6 +317,9 @@ TEST_CASE("DcgmModuleCore handles lightweight valid core messages")
 
                 REQUIRE(hierarchyResult == DCGM_ST_OK);
                 CHECK(static_cast<dcgmReturn_t>(hierarchy.info.cmdRet) == DCGM_ST_NVML_NOT_LOADED);
+
+                REQUIRE(migProfilesResult == DCGM_ST_OK);
+                CHECK(migProfiles.cmdRet == DCGM_ST_NVML_NOT_LOADED);
 
                 REQUIRE(linkStateResult == DCGM_ST_OK);
                 CHECK(static_cast<dcgmReturn_t>(linkState.cmdRet) == DCGM_ST_OK);
@@ -374,7 +418,7 @@ TEST_CASE("DcgmModuleCore handles lightweight valid core messages")
     }
 }
 
-TEST_CASE("DcgmModuleCore advertises canonical and 4.7-compatible NVLink profiling fields")
+TEST_CASE("DcgmModuleCore advertises canonical and compatibility GPM fields")
 {
     ScopedDcgmFields fields;
     DcgmModuleCore module;
@@ -397,11 +441,11 @@ TEST_CASE("DcgmModuleCore advertises canonical and 4.7-compatible NVLink profili
 
     auto const &firstGroup  = msg.metricGroups.metricGroups[0];
     auto const &secondGroup = msg.metricGroups.metricGroups[1];
-    CHECK(contains(firstGroup, DCGM_FI_PROF_NVLINK_TX_BYTES));
-    CHECK(contains(firstGroup, DCGM_FI_PROF_NVLINK_RX_BYTES));
+    CHECK(contains(firstGroup, DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND));
+    CHECK(contains(firstGroup, DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND));
 
-    for (unsigned short fieldId = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST;
-         fieldId <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST;
+    for (unsigned short fieldId = DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID;
+         fieldId <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID;
          ++fieldId)
     {
         CAPTURE(fieldId);
@@ -409,6 +453,10 @@ TEST_CASE("DcgmModuleCore advertises canonical and 4.7-compatible NVLink profili
     }
     CHECK(contains(secondGroup, DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID));
     CHECK(contains(secondGroup, DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID));
+    CHECK(contains(secondGroup, DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO));
+    CHECK(contains(secondGroup, DCGM_FI_PROF_HOSTMEM_CACHE_MISS_RATIO));
+    CHECK(contains(secondGroup, DCGM_FI_PROF_PEERMEM_CACHE_HIT_RATIO));
+    CHECK(contains(secondGroup, DCGM_FI_PROF_PEERMEM_CACHE_MISS_RATIO));
 }
 
 TEST_CASE("DcgmModuleCore handles hostengine environment variable requests")
@@ -529,9 +577,9 @@ TEST_CASE("DcgmModuleCore rejects known subcommands with version mismatches")
         DCGM_CORE_SR_FIELDGROUP_GET_ALL,
         DCGM_CORE_SR_GET_GPU_CHIP_ARCHITECTURE,
         DCGM_CORE_SR_GET_GPU_INSTANCE_HIERARCHY,
+        DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES,
         DCGM_CORE_SR_PROF_GET_METRIC_GROUPS,
         DCGM_CORE_SR_NVML_INJECT_FIELD_VALUE,
-        DCGM_CORE_SR_NVML_CREATE_FAKE_ENTITY,
         DCGM_CORE_SR_PAUSE_RESUME,
         DCGM_CORE_SR_GET_WORKLOAD_POWER_PROFILES_STATUS,
         DCGM_CORE_SR_HOSTENGINE_ENV_VAR_INFO,

@@ -19,18 +19,18 @@
 #include "DcgmiOutput.h"
 #include "dcgm_structs.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 class DcgmiProfile
 {
 public:
-    explicit DcgmiProfile(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit DcgmiProfile(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~DcgmiProfile() = default;
     dcgmReturn_t RunProfileList(dcgmHandle_t dcgmHandle, unsigned int gpuId, bool outputAsJson);
     dcgmReturn_t RunProfileSetPause(dcgmHandle_t dcgmHandle, bool pause);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
 };
 
 class DcgmiProfileList : public Command
@@ -40,7 +40,7 @@ public:
                      std::string gpuIdsStr,
                      std::string groupIdStr,
                      bool outputAsJson,
-                     DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                     DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -59,7 +59,7 @@ private:
 class DcgmiProfileSetPause : public Command
 {
 public:
-    DcgmiProfileSetPause(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    DcgmiProfileSetPause(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

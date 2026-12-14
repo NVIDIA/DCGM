@@ -463,8 +463,6 @@ def test_nvvs_plugins_required_symbols():
     assert numErrors == 0, "Some plugins were missing symbols. See errors above."
 
 
-# NO HARDWARE
-
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_only_with_nvml()
 @test_utils.run_with_current_system_injection_nvml(
@@ -637,8 +635,6 @@ def assert_gpu_result(response, gpuId, testId, expectedResult):
         f"Actual result is {gpuResult.result}")
 
 
-# NO HARDWARE
-
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus(2)
 def test_nvvs_plugin_skip_memtest_if_pre_defined_errors_present(
@@ -701,8 +697,6 @@ def test_nvvs_plugin_skip_memtest_if_pre_defined_errors_present(
         inject_value(handle, gpuIds[0], fieldId, 0,
                      10, True, repeatCount=10)  # reset the value
 
-
-# NO HARDWARE
 
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
@@ -773,8 +767,6 @@ def test_nvvs_executes_directly(handle, gpuIds):
     assert retValue == 0, f"Actual ret: [{retValue}]"
 
 
-# NO HARDWARE
-
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_only_with_nvml()
 @test_utils.run_with_current_system_injection_nvml(
@@ -834,8 +826,6 @@ def _run_software_diag_and_assert_pass(handle, gpuIds):
             "Baseline software test did not pass; skipping GPU recovery failure test.")
     return response
 
-
-# NO HARDWARE
 
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_injection_nvml_using_specific_sku('T400.yaml')

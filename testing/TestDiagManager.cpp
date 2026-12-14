@@ -21,19 +21,46 @@
 #include <DcgmDiagManager.h>
 #include <DcgmDiagResponseWrapper.h>
 #include <DcgmError.h>
+#include <DcgmStringHelpers.h>
 #include <UniquePtrUtil.h>
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <dcgm_structs.h>
 #include <fstream>
 #include <iostream>
+#include <span>
 #include <stddef.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
 dcgmCoreCallbacks_t g_coreCallbacks;
+
+namespace
+{
+constexpr char const *c_testThresholdsChecksum = "0123456789abcdef0123456789abcdef";
+
+dcgmReturn_t PostRequestWithThresholdsChecksum(dcgm_module_command_header_t *header, void *poster)
+{
+    if (header->subCommand == DcgmCoreReqIdGetConfiguredLogFilePath)
+    {
+        auto *msg = reinterpret_cast<dcgmCoreGetConfiguredLogFilePath_v1 *>(header);
+        SafeCopyTo(msg->logFile, DCGM_LOGGING_CONSTANT_HYPHEN);
+        return DCGM_ST_OK;
+    }
+    if (header->subCommand != DcgmCoreReqIdGetErrorThresholdsChecksum)
+    {
+        return PostRequestToCore(header, poster);
+    }
+
+    auto *msg = reinterpret_cast<dcgmCoreGetErrorThresholdsChecksum_t *>(header);
+    SafeCopyTo(msg->response.checksum, c_testThresholdsChecksum);
+    return DCGM_ST_OK;
+}
+} // namespace
 
 TestDiagManager::TestDiagManager()
 {}
@@ -135,6 +162,14 @@ bool TestDiagManager::CreateDummyScript()
     dummyScript.open("dummy_script");
     dummyScript << "#!/bin/bash" << std::endl;
     dummyScript << "echo \"Dummy script successfully executed with args $1 $2 $3\"" << std::endl;
+    // A successful diagnostic must send a length-prefixed response on its data channel.
+    std::array<unsigned int, 2> const frameHeader { sizeof(dcgmDiagResponse_v12), dcgmDiagResponse_version12 };
+    dummyScript << "printf '%b' '";
+    for (auto byte : std::as_bytes(std::span(frameHeader)))
+    {
+        dummyScript << fmt::format("\\{:03o}", std::to_integer<unsigned int>(byte));
+    }
+    dummyScript << "' >&3\nhead -c " << sizeof(dcgmDiagResponse_v12) - sizeof(unsigned int) << " /dev/zero >&3\n";
     dummyScript.close();
     if (chmod("dummy_script", 0755) != 0)
     {
@@ -192,7 +227,15 @@ int TestDiagManager::TestPositiveDummyExecutable()
     result = am->PerformDummyTestExecute(&stdoutStr, &stderrStr);
 
     if (result != DCGM_ST_OK)
+    {
+        fprintf(stderr,
+                "PerformDummyTestExecute failed: %s (%d)\nstdout: %s\nstderr: %s\n",
+                errorString(result),
+                result,
+                stdoutStr.c_str(),
+                stderrStr.c_str());
         return -1;
+    }
 
     DCGM_LOG_DEBUG << stdoutStr;
     return 0;
@@ -248,8 +291,10 @@ int TestDiagManager::TestCreateNvvsCommand()
     dcgmReturn_t result;
     std::string command;
     std::vector<std::string> cmdArgs;
-    dcgmRunDiag_v10 drd = {};
-    DcgmDiagManager am(g_coreCallbacks);
+    dcgmRunDiag_v12 drd               = {};
+    dcgmCoreCallbacks_t coreCallbacks = g_coreCallbacks;
+    coreCallbacks.postfunc            = PostRequestWithThresholdsChecksum;
+    DcgmDiagManager am(coreCallbacks);
 
     std::string nvvsBinPath;
     DcgmDiagManager::ConfigFileGuard configFileGuard;
@@ -262,13 +307,16 @@ int TestDiagManager::TestCreateNvvsCommand()
         nvvsBinPath = "/usr/libexec/datacenter-gpu-manager-4/nvvs";
 
     std::string diagResponseVersionArg = fmt::format("--response-version {}", dcgmDiagResponse_version12);
+    std::string checksumArg            = std::string(" --error-thresholds-checksum ") + c_testThresholdsChecksum;
     expected.push_back(nvvsBinPath + " --channel-fd 3 " + diagResponseVersionArg
-                       + " --specifiedtest long --configless -d NONE");
+                       + " --specifiedtest long --matrix-seed 10 --configless -d NONE" + checksumArg);
     expected.push_back(nvvsBinPath + " --channel-fd 3 " + diagResponseVersionArg
-                       + " --specifiedtest \"memory bandwidth,sm stress,targeted stress\" --configless -d WARN");
+                       + " --specifiedtest \"memory bandwidth,sm stress,targeted stress\" --configless -d WARN"
+                       + checksumArg);
     expected.push_back(
         nvvsBinPath + " --channel-fd 3 " + diagResponseVersionArg
-        + " --specifiedtest \"memory bandwidth,sm stress,targeted stress\" --parameters \"memory bandwidth.minimum_bandwidth=5000;sm perf.target_stress=8500;targeted stress.test_duration=600\" --configless -d DEBUG");
+        + " --specifiedtest \"memory bandwidth,sm stress,targeted stress\" --parameters \"memory bandwidth.minimum_bandwidth=5000;sm perf.target_stress=8500;targeted stress.test_duration=600\" --configless -d DEBUG"
+        + checksumArg);
 
     // When no test names are specified, none isn't valid
     drd.validate = DCGM_POLICY_VALID_NONE;
@@ -336,9 +384,9 @@ int TestDiagManager::TestCreateNvvsCommand()
 int TestDiagManager::TestPopulateRunDiag()
 {
     dcgmReturn_t result = DCGM_ST_OK;
-    dcgmRunDiag_v10 drd = {};
+    dcgmRunDiag_v12 drd = {};
 
-    drd.version = dcgmRunDiag_version10;
+    drd.version = dcgmRunDiag_version12;
 
     std::string error;
     unsigned int const defaultFrequency = 5000000;
@@ -396,9 +444,9 @@ int TestDiagManager::TestPopulateRunDiag()
         fprintf(stderr, "The debug log file shouldn't be set, but found '%s'.\n", drd.debugLogFile);
         return -1;
     }
-    else if (strlen(drd.statsPath) > 0)
+    else if (strlen(drd.statsPrefix) > 0)
     {
-        fprintf(stderr, "The stats path shouldn't be set, but found '%s'.\n", drd.statsPath);
+        fprintf(stderr, "The stats prefix shouldn't be set, but found '%s'.\n", drd.statsPrefix);
         return -1;
     }
     else if (drd.debugLevel != 0)
@@ -479,10 +527,10 @@ int TestDiagManager::TestPopulateRunDiag()
     const char *tn1[] = { "pcie", "targeted power" };
     const char *tp1[] = { "pcie.test_pinned=false", "pcie.min_bandwidth=25000", "targeted power.temperature_max=82" };
     std::string debugFileName("kaladin");
-    std::string statsPath("/home/aimian/");
+    std::string statsPrefix("session_stats");
     std::string clocksEventMask("HW_SLOWDOWN");
-    drd         = dcgmRunDiag_v10(); // Need to reset the struct
-    drd.version = dcgmRunDiag_version10;
+    drd         = dcgmRunDiag_v12(); // Need to reset the struct
+    drd.version = dcgmRunDiag_version12;
     result      = dcgm_diag_common_populate_run_diag(
         drd,
         "pcie,targeted power",
@@ -493,7 +541,7 @@ int TestDiagManager::TestPopulateRunDiag()
         true,
         true,
         debugFileName,
-        statsPath,
+        statsPrefix,
         3,
         clocksEventMask,
         0,
@@ -555,9 +603,10 @@ int TestDiagManager::TestPopulateRunDiag()
         return -1;
     }
 
-    if (statsPath != drd.statsPath)
+    if (statsPrefix != drd.statsPrefix)
     {
-        fprintf(stderr, "Expected the stats path to be '%s', but found '%s'.\n", statsPath.c_str(), drd.statsPath);
+        fprintf(
+            stderr, "Expected the stats prefix to be '%s', but found '%s'.\n", statsPrefix.c_str(), drd.statsPrefix);
         return -1;
     }
 
@@ -617,7 +666,7 @@ int TestDiagManager::TestPopulateRunDiag()
                                                 true,
                                                 true,
                                                 debugFileName,
-                                                statsPath,
+                                                statsPrefix,
                                                 3,
                                                 "",
                                                 0,
@@ -653,7 +702,7 @@ int TestDiagManager::TestPopulateRunDiag()
         true,
         true,
         debugFileName,
-        statsPath,
+        statsPrefix,
         3,
         clocksEventMask,
         0,
@@ -685,7 +734,7 @@ int TestDiagManager::TestPopulateRunDiag()
         true,
         true,
         debugFileName,
-        statsPath,
+        statsPrefix,
         3,
         clocksEventMask,
         0,
@@ -717,7 +766,7 @@ int TestDiagManager::TestPopulateRunDiag()
         true,
         true,
         debugFileName,
-        statsPath,
+        statsPrefix,
         3,
         clocksEventMask,
         0,
@@ -749,7 +798,7 @@ int TestDiagManager::TestPopulateRunDiag()
         true,
         true,
         debugFileName,
-        statsPath,
+        statsPrefix,
         3,
         clocksEventMask,
         DCGM_GROUP_ALL_ENTITIES,

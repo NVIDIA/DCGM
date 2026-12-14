@@ -32,6 +32,7 @@ target_link_libraries(plugincommontests
         mock_cublas_ops
         mock_common
         mock_dcgm_ops
+        mock_nvvs
         yaml-cpp::yaml-cpp
         rt
 )

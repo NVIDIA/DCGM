@@ -30,7 +30,7 @@ class PluginDeviceTestPlugin : public Plugin
 {
 public:
     explicit PluginDeviceTestPlugin(DcgmNs::DcgmOpsAnyUniquePtr dcgmOps)
-        : Plugin(dcgmOps.AsAnyPtr())
+        : Plugin(dcgmOps.AsAnyRef())
         , m_dcgmOpsUnique(std::move(dcgmOps))
     {}
 
@@ -59,13 +59,13 @@ struct PluginDeviceTestFixture
     PluginDeviceTestFixture()
         : mockDcgmOpsUnique(std::make_unique<DcgmNs::MockDcgmOps>())
         , mockDcgmOps(mockDcgmOpsUnique.get())
-        , dcgmOps(mockDcgmOps)
+        , dcgmOps(*mockDcgmOps)
         , plugin(std::move(mockDcgmOpsUnique))
     {}
 
     std::unique_ptr<DcgmNs::MockDcgmOps> mockDcgmOpsUnique;
     DcgmNs::MockDcgmOps *mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
     MockCudaOps mockCudaOps;
     PluginDeviceTestPlugin plugin;
 };
@@ -95,7 +95,7 @@ TEST_CASE_METHOD(PluginDeviceTestFixture, "PluginDevice: negative test for DCGM_
     plugin.InitializeForEntityList(testName, entityList);
 
     REQUIRE_THROWS_MATCHES(
-        PluginDevice(testName, gpuId, nullptr, &plugin, dcgmOps, mockDcgmOps->m_handleId, &mockCudaOps),
+        PluginDevice(testName, gpuId, nullptr, &plugin, dcgmOps, mockDcgmOps->m_handleId, mockCudaOps),
         DcgmError,
         Catch::Matchers::Predicate<DcgmError>([gpuId](DcgmError const &error) {
             return error.GetCode() == DCGM_FR_BAD_PARAMETER && error.GetEntity().entityGroupId == DCGM_FE_GPU

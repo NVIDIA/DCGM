@@ -480,6 +480,7 @@ def normaliseAllFolders():
     for dir in cuDir:
         cuFileName = ""
         buildPresent = 0
+        pythonAdded = 0
         generatedPaths = {
             "ptx": "",
             "header": ""

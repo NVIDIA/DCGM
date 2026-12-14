@@ -17,8 +17,8 @@
 
 #include "FieldWorkers.hpp"
 
-#include <CublasOpsAnyPtr.hpp>
-#include <CudaOpsAnyPtr.hpp>
+#include <CublasOpsAnyRef.hpp>
+#include <CudaOpsAnyRef.hpp>
 
 #include <memory>
 #include <string>
@@ -26,7 +26,13 @@
 class FieldWorkerFactory
 {
 public:
-    FieldWorkerFactory(CudaOpsAnyPtr cudaOps, CublasOpsAnyPtr cublasOps);
+    /**
+     * Construct a field-worker factory.
+     *
+     * @param[in] cudaOps CUDA API interface used by created workers.
+     * @param[in] cublasOps cuBLAS API interface used by created workers.
+     */
+    FieldWorkerFactory(CudaOpsAnyRef cudaOps, CublasOpsAnyRef cublasOps);
 
     /**
      * Create a worker for a profiling field.
@@ -37,6 +43,7 @@ public:
      * @param[in] preferCublas Whether to prefer a cuBLAS-backed worker when supported.
      * @return A unique worker, or nullptr when fieldId is zero or unsupported.
      * @throws std::bad_alloc If worker allocation fails.
+     * @throws std::runtime_error If a worker cannot initialize its CUDA or cuBLAS resources.
      */
     [[nodiscard]] std::unique_ptr<FieldWorkerBase> Create(CudaWorkerDevice_t const &cudaDevice,
                                                           std::string const &cudaPeerBusId,
@@ -44,6 +51,6 @@ public:
                                                           bool preferCublas) const;
 
 private:
-    CudaOpsAnyPtr m_cudaOps;
-    CublasOpsAnyPtr m_cublasOps;
+    CudaOpsAnyRef m_cudaOps;
+    CublasOpsAnyRef m_cublasOps;
 };

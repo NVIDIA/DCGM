@@ -28,23 +28,25 @@ class MockFieldWorkerFactory
 public:
     struct CreateCall
     {
+        std::string cudaPeerBusId;
         unsigned int fieldId {};
         bool preferCublas {};
     };
 
-    explicit MockFieldWorkerFactory(CudaOpsAnyPtr cudaOps)
+    explicit MockFieldWorkerFactory(CudaOpsAnyRef cudaOps)
         : m_cudaOps(cudaOps)
     {}
 
     std::unique_ptr<FieldWorkerBase> Create(CudaWorkerDevice_t const &cudaDevice,
-                                            [[maybe_unused]] std::string const &cudaPeerBusId,
+                                            std::string const &cudaPeerBusId,
                                             unsigned int fieldId,
                                             bool preferCublas) const
     {
         // Create runs on the CUDA worker thread. Callers must use
         // blockOnCompletion=true before reading GetCreateCalls() so the push
         // is visible without additional synchronization.
-        m_createCalls.push_back(CreateCall { .fieldId = fieldId, .preferCublas = preferCublas });
+        m_createCalls.push_back(
+            CreateCall { .cudaPeerBusId = cudaPeerBusId, .fieldId = fieldId, .preferCublas = preferCublas });
 
         if (fieldId == 0 || !IsSupportedField(fieldId))
         {
@@ -72,11 +74,11 @@ private:
             case DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO:
             case DCGM_FI_PROF_SM_UTIL_RATIO:
             case DCGM_FI_PROF_SM_OCCUPANCY_RATIO:
-            case DCGM_FI_PROF_PCIE_RX_BYTES:
-            case DCGM_FI_PROF_PCIE_TX_BYTES:
+            case DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
+            case DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
             case DCGM_FI_PROF_DRAM_UTIL_RATIO:
-            case DCGM_FI_PROF_NVLINK_RX_BYTES:
-            case DCGM_FI_PROF_NVLINK_TX_BYTES:
+            case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
+            case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
             case DCGM_FI_PROF_FP16_UTIL_RATIO:
             case DCGM_FI_PROF_FP32_UTIL_RATIO:
             case DCGM_FI_PROF_FP64_UTIL_RATIO:
@@ -87,5 +89,5 @@ private:
         }
     }
 
-    CudaOpsAnyPtr m_cudaOps;
+    CudaOpsAnyRef m_cudaOps;
 };

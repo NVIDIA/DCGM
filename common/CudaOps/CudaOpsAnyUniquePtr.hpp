@@ -25,7 +25,7 @@
 #else
 #error "Could not find CudaOps header"
 #endif
-#include "CudaOpsAnyPtr.hpp"
+#include "CudaOpsAnyRef.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -477,10 +477,11 @@ public:
                     auto *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> CudaOpsAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> CudaOpsAnyRef {
                     auto const *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
-                    return CudaOpsAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return CudaOpsAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -909,10 +910,11 @@ public:
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> CudaOpsAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> CudaOpsAnyRef {
                     auto const *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
-                    return CudaOpsAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return CudaOpsAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -977,10 +979,10 @@ public:
         return this;
     }
 
-    // Convert to CudaOpsAnyPtr
-    CudaOpsAnyPtr AsAnyPtr() const
+    // Convert to CudaOpsAnyRef
+    CudaOpsAnyRef AsAnyRef() const
     {
-        return m_pVTable->CudaOpsAsAnyPtr(this->m_storage);
+        return m_pVTable->CudaOpsAsAnyRef(this->m_storage);
     }
 
     // Declare type's functions
@@ -1381,7 +1383,7 @@ private:
         void (*CudaOpsReset)(void *);
         bool (*CudaOpsCompare)(void const *, void const *);
         bool (*CudaOpsEmpty)(void const *);
-        CudaOpsAnyPtr (*CudaOpsAsAnyPtr)(void const *);
+        CudaOpsAnyRef (*CudaOpsAsAnyRef)(void const *);
     };
 
     VTable const *m_pVTable;

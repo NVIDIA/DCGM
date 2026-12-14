@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from functools import wraps
 
 
 MOCKED_SDC_PATH = os.path.abspath("tests/mocked_cpu_sdc")
@@ -25,6 +26,25 @@ _RESULT_FILES = {
     "system_pass_no_version": "system_pass_no_version.jsonl",
     "system_fail_then_pass": "system_fail_then_pass.jsonl",
 }
+
+
+def with_clean_sdc_logs(home_dir):
+    """Remove cpu_sdc logs left in home_dir by earlier runs.
+
+    The child process rejects existing log files with permissions beyond 0640, such as ones
+    left behind by an earlier build or run under a different umask or user.
+    """
+    def decorator(function):
+        @wraps(function)
+        def wrapper(*args, **kwds):
+            for name in ("dcgm_sdc_stdout.log", "dcgm_sdc_stderr.log"):
+                try:
+                    os.unlink(os.path.join(home_dir, name))
+                except FileNotFoundError:
+                    pass
+            return function(*args, **kwds)
+        return wrapper
+    return decorator
 
 
 def result_file_path(result_name):

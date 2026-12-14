@@ -217,6 +217,100 @@ public:
 };
 
 template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::Uint64Data;
+    using nscqFieldType = nscq_link_throughput_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_throughput_counters;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::Uint64Data;
+    using nscqFieldType = nscq_link_throughput_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_throughput_counters;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+/**
+ * Publish NvSwitch Tx as cumulative bytes.
+ *
+ * NSCQ reports Mibits (2^20 bits). Bytes = Mibits * 2^20 / 8 = Mibits << 17
+ * (multiply by 2^17 directly to avoid an intermediate * 2^20 that overflows sooner).
+ * Values above INT64_MAX >> 17 are rejected before construction.
+ */
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(in.tx << 17)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+/**
+ * Publish NvSwitch Rx as cumulative bytes.
+ *
+ * NSCQ reports Mibits (2^20 bits). Bytes = Mibits * 2^20 / 8 = Mibits << 17
+ * (multiply by 2^17 directly to avoid an intermediate * 2^20 that overflows sooner).
+ * Values above INT64_MAX >> 17 are rejected before construction.
+ */
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(in.rx << 17)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+template <>
 class FieldIdControlType<DCGM_FI_DEV_SXID_FATAL_ERROR> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
 {
     static constexpr unsigned short fieldId = DCGM_FI_DEV_SXID_FATAL_ERROR;
@@ -504,6 +598,102 @@ public:
 
     FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
         : FieldIdControlType<fieldId>::dcgmFieldType(in.rx)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL>
+    : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::Uint64Data;
+    using nscqFieldType = nscq_link_throughput_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_port_throughput_counters;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateLinkScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL>
+    : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::Uint64Data;
+    using nscqFieldType = nscq_link_throughput_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_port_throughput_counters;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateLinkScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+/**
+ * Publish NvSwitch link Tx as cumulative bytes.
+ *
+ * NSCQ reports Mibits (2^20 bits). Bytes = Mibits * 2^20 / 8 = Mibits << 17
+ * (multiply by 2^17 directly to avoid an intermediate * 2^20 that overflows sooner).
+ * Values above INT64_MAX >> 17 are rejected before construction.
+ */
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(in.tx << 17)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+/**
+ * Publish NvSwitch link Rx as cumulative bytes.
+ *
+ * NSCQ reports Mibits (2^20 bits). Bytes = Mibits * 2^20 / 8 = Mibits << 17
+ * (multiply by 2^17 directly to avoid an intermediate * 2^20 that overflows sooner).
+ * Values above INT64_MAX >> 17 are rejected before construction.
+ */
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(in.rx << 17)
     {}
 
     ~FieldIdStorageType() = default;
@@ -806,6 +996,28 @@ public:
 };
 
 template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::DoubleData;
+    using nscqFieldType = nscq_nvlink_voltage_info_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_voltage_info;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+template <>
 class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
 {
     static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ;
@@ -926,6 +1138,72 @@ class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_DVDD>
 
 public:
     using dcgmFieldType = NvSwitch::Data::Uint64Data;
+    using nscqFieldType = nscq_nvlink_current_info_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_current_info;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::DoubleData;
+    using nscqFieldType = nscq_nvlink_current_info_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_current_info;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::DoubleData;
+    using nscqFieldType = nscq_nvlink_current_info_t;
+
+    SELF_REF
+
+    const char *NscqPath(void) const override
+    {
+        return nscq_nvswitch_nvlink_current_info;
+    }
+
+    UpdateFuncType UpdateFunc(void) const override
+    {
+        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
+    }
+};
+
+template <>
+class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
+{
+    static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS;
+
+public:
+    using dcgmFieldType = NvSwitch::Data::DoubleData;
     using nscqFieldType = nscq_nvlink_current_info_t;
 
     SELF_REF
@@ -1423,6 +1701,29 @@ public:
 };
 
 /**
+ * Publish NVSwitch voltage in floating-point volts.
+ *
+ * NSCQ reports voltage_mvolt in millivolts.
+ */
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(static_cast<double>(in.voltage_mvolt) / 1000.0)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+/**
  * Here we define 3 storage types to extract returned NSCQ current callback data.
  */
 template <>
@@ -1474,6 +1775,65 @@ public:
 
     FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
         : FieldIdControlType<fieldId>::dcgmFieldType(in.iddq_dvdd)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+/**
+ * Publish NvSwitch IDDQ current in floating-point amperes.
+ *
+ * NSCQ reports iddq values in milliamps.
+ */
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(static_cast<double>(in.iddq) / 1000.0)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(static_cast<double>(in.iddq_rev) / 1000.0)
+    {}
+
+    ~FieldIdStorageType() = default;
+};
+
+template <>
+class FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS>
+    : public FieldIdControlType<DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS>::dcgmFieldType
+{
+    constexpr static unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS;
+
+public:
+    FieldIdStorageType(void)
+        : FieldIdControlType<fieldId>::dcgmFieldType()
+    {}
+
+    FieldIdStorageType(const FieldIdControlType<fieldId>::nscqFieldType &in)
+        : FieldIdControlType<fieldId>::dcgmFieldType(static_cast<double>(in.iddq_dvdd) / 1000.0)
     {}
 
     ~FieldIdStorageType() = default;
@@ -1977,28 +2337,6 @@ public:
 };
 
 template <>
-class FieldIdControlType<DCGM_FI_DEV_GPU_UUID> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
-{
-    static constexpr unsigned short fieldId = DCGM_FI_DEV_GPU_UUID;
-
-public:
-    using dcgmFieldType = NvSwitch::Data::UuidData;
-    using nscqFieldType = nscq_uuid_t;
-
-    SELF_REF
-
-    const char *NscqPath(void) const override
-    {
-        return nscq_nvswitch_uuid;
-    }
-
-    UpdateFuncType UpdateFunc(void) const override
-    {
-        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
-    }
-};
-
-template <>
 class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_PHYSICAL_ID> : public FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN>
 {
     static constexpr unsigned short fieldId = DCGM_FI_DEV_NVSWITCH_PHYSICAL_ID;
@@ -2254,18 +2592,18 @@ class FieldIdControlType<DCGM_FI_DEV_NVSWITCH_UUID> : public FieldIdControlType<
 
 public:
     using dcgmFieldType = NvSwitch::Data::UuidData;
-    using nscqFieldType = nscq_uuid_t;
+    using nscqFieldType = nscq_uuid_t const *;
 
     SELF_REF
 
     const char *NscqPath(void) const override
     {
-        return nscq_nvswitch_port_remote_device_uuid;
+        return nscq_nvswitch_uuid;
     }
 
     UpdateFuncType UpdateFunc(void) const override
     {
-        return UpdateLinkScalarFieldType<fieldId>::updateFunc;
+        return UpdateNvSwitchScalarFieldType<fieldId>::updateFunc;
     }
 };
 

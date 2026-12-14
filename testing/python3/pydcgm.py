@@ -18,9 +18,9 @@ import sys
 
 def _python_version_check():
     python_version = sys.version.split(None, 1)[0]
-    if python_version < '3':
+    if sys.version_info < (3, 6):
         print(
-            '[ERROR] Detected Python version {}. These bindings are for Python 3.5+.'.format(python_version))
+            '[ERROR] Detected Python version {}. These bindings are for Python 3.6+.'.format(python_version))
         sys.exit(1)
 
 
@@ -33,6 +33,7 @@ from DcgmStatus import *  # noqa: E402
 from DcgmSystem import *  # noqa: E402
 from DcgmFieldGroup import *  # noqa: E402
 from DcgmLogging import *  # noqa: E402
+
 
 if '__DCGM_TESTING_FRAMEWORK_ACTIVE' in os.environ and \
         os.environ['__DCGM_TESTING_FRAMEWORK_ACTIVE'] == '1':

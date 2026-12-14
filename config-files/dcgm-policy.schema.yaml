@@ -1,0 +1,245 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+$schema: https://json-schema.org/draft/2020-12/schema
+title: DCGM field policy configuration
+description: |
+  Schema for files accepted by dcgmi policy --import. Schema version 2.0 stores
+  stable GPU UUIDs rather than runtime entity IDs. Readers reject versions
+  newer than they support. Files without schema_version are interpreted as
+  version 2.0 by current readers.
+type: object
+additionalProperties: false
+required:
+  - policies
+properties:
+  schema_version:
+    description: DCGM policy YAML schema version.
+    type: object
+    additionalProperties: false
+    required:
+      - major
+      - minor
+    properties:
+      major:
+        type: integer
+        const: 2
+      minor:
+        type: integer
+        const: 0
+    default:
+      major: 2
+      minor: 0
+  violation_file:
+    description: |
+      Settings for the FILE notification channel. Every setting is optional and
+      environment overrides take precedence.
+    type: object
+    additionalProperties: false
+    properties:
+      path:
+        description: Path of the JSON Lines violation log.
+        type: string
+        minLength: 1
+        default: /var/log/nvidia-dcgm/policy-violations.jsonl
+      max_size_bytes:
+        description: Size at which the log is rotated. 0 selects the default.
+        type: integer
+        minimum: 0
+        default: 10485760
+      max_backups:
+        description: Number of rotated log files to keep. Values above 100 are clamped to 100.
+        type: integer
+        minimum: 0
+        default: 5
+  policies:
+    description: Field policies to import.
+    type: array
+    minItems: 1
+    maxItems: 1525
+    items:
+      $ref: "#/$defs/policy"
+
+$defs:
+  policy:
+    type: object
+    additionalProperties: false
+    required:
+      - fieldId
+      - name
+      - operator
+      - channels
+    properties:
+      fieldId:
+        description: Numeric DCGM field identifier.
+        type: integer
+        minimum: 0
+        maximum: 65535
+      name:
+        description: Human-readable policy name.
+        type: string
+        minLength: 1
+        maxLength: 256
+      operator:
+        description: |
+          Operation applied to the current field value. Comparison operators use
+          threshold. CHANGED compares the current sample with the previous sample
+          for the same field and entity; the first sample establishes the baseline.
+        type: string
+        enum:
+          - EQUAL
+          - NOT_EQUAL
+          - GREATER_THAN
+          - LESS_THAN
+          - GREATER_THAN_OR_EQUAL
+          - LESS_THAN_OR_EQUAL
+          - CHANGED
+      threshold:
+        description: Numeric comparison threshold. Ignored when operator is CHANGED.
+        type: number
+      entities:
+        description: |
+          GPU targets grouped by entity type. Use all: true for every active
+          GPU or componentUuids for selected GPUs. The legacy flat sequence is
+          accepted for compatibility with earlier schema version 2 files.
+        oneOf:
+          - $ref: "#/$defs/groupedEntities"
+          - $ref: "#/$defs/legacyEntities"
+      channels:
+        description: One or more notification destinations.
+        type: array
+        minItems: 1
+        uniqueItems: true
+        items:
+          type: string
+          enum:
+            - CONSOLE
+            - FILE
+            - CALLBACK
+      status:
+        description: Initial policy state. Defaults to ENABLED when omitted.
+        type: string
+        enum:
+          - ENABLED
+          - DISABLED
+        default: ENABLED
+      rateLimitSeconds:
+        description: Minimum seconds between notifications for the policy.
+        type: integer
+        minimum: 0
+        maximum: 4294967295
+        default: 60
+    allOf:
+      - if:
+          properties:
+            operator:
+              const: CHANGED
+          required:
+            - operator
+        else:
+          required:
+            - threshold
+
+  groupedEntities:
+    type: object
+    additionalProperties: false
+    required:
+      - GPU
+    properties:
+      GPU:
+        $ref: "#/$defs/gpuSelector"
+
+  gpuSelector:
+    description: Select all active GPUs or a non-empty set of stable GPU UUIDs.
+    oneOf:
+      - type: object
+        additionalProperties: false
+        required:
+          - all
+        properties:
+          all:
+            type: boolean
+            const: true
+      - type: object
+        additionalProperties: false
+        required:
+          - componentUuids
+        properties:
+          componentUuids:
+            type: array
+            minItems: 1
+            maxItems: 32
+            uniqueItems: true
+            items:
+              $ref: "#/$defs/gpuUuid"
+
+  gpuUuid:
+    description: Stable GPU UUID, for example GPU-01234567-89ab-cdef-0123-456789abcdef.
+    type: string
+    minLength: 1
+    maxLength: 95
+    pattern: "^GPU-.+"
+
+  legacyEntities:
+    description: Legacy flat schema version 2 GPU targets.
+    deprecated: true
+    type: array
+    maxItems: 32
+    uniqueItems: true
+    items:
+      $ref: "#/$defs/legacyGpuEntity"
+
+  legacyGpuEntity:
+    description: Legacy stable identity for one GPU policy target.
+    type: object
+    additionalProperties: false
+    required:
+      - entityGroupId
+      - componentUuid
+    properties:
+      entityGroupId:
+        description: DCGM_FE_GPU.
+        type: integer
+        const: 1
+      componentUuid:
+        $ref: "#/$defs/gpuUuid"
+
+examples:
+  - schema_version:
+      major: 2
+      minor: 0
+    policies:
+      - fieldId: 150
+        name: GPU temperature warning
+        operator: GREATER_THAN
+        threshold: 85.0
+        entities:
+          GPU:
+            componentUuids:
+              - GPU-01234567-89ab-cdef-0123-456789abcdef
+        channels:
+          - CONSOLE
+          - FILE
+        status: ENABLED
+        rateLimitSeconds: 60
+      - fieldId: 155
+        name: All-GPU power warning
+        operator: GREATER_THAN
+        threshold: 300.0
+        entities:
+          GPU:
+            all: true
+        channels:
+          - CONSOLE
+        status: ENABLED

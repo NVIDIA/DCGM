@@ -38,6 +38,13 @@ std::vector<dcgm_policy_violation_t> EvaluateAndGetViolations(DcgmPolicyEvaluato
     return violations;
 }
 
+DcgmPolicyEntity MakeGpuEntity(dcgm_field_eid_t entityId)
+{
+    DcgmPolicyEntity entity { DCGM_FE_GPU, entityId, {} };
+    std::ranges::copy("GPU-" + std::to_string(entityId), entity.componentUuid.begin());
+    return entity;
+}
+
 /**
  * Test data structure for operator tests
  */
@@ -72,7 +79,7 @@ TEST_CASE("DcgmPolicyEvaluator: Basic Operations")
                                  0.0,
                                  80.0,
                                  DCGM_POLICY_OP_GT,
-                                 std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } },
+                                 std::vector<DcgmPolicyEntity> { MakeGpuEntity(0) },
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_DISABLED,
                                  60);
@@ -132,7 +139,7 @@ TEST_CASE("DcgmPolicyEvaluator: Comparison Operators")
                                          0.0,
                                          testCase.threshold,
                                          testCase.op,
-                                         std::vector<dcgmGroupEntityPair_t> {},
+                                         std::vector<DcgmPolicyEntity> {},
                                          DCGM_POLICY_CHANNEL_CONSOLE,
                                          DCGM_POLICY_STATE_ENABLED,
                                          60);
@@ -187,7 +194,7 @@ TEST_CASE("DcgmPolicyEvaluator: CHANGED Operator")
                                          0.0,
                                          0.0,
                                          DCGM_POLICY_OP_CHANGED,
-                                         std::vector<dcgmGroupEntityPair_t> {},
+                                         std::vector<DcgmPolicyEntity> {},
                                          DCGM_POLICY_CHANNEL_CONSOLE,
                                          DCGM_POLICY_STATE_ENABLED,
                                          60);
@@ -222,7 +229,7 @@ TEST_CASE("DcgmPolicyEvaluator: CHANGED Operator")
                                   0.0,
                                   0.0,
                                   DCGM_POLICY_OP_CHANGED,
-                                  std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                                  std::vector<DcgmPolicyEntity> { MakeGpuEntity(0), MakeGpuEntity(1) },
                                   DCGM_POLICY_CHANNEL_CONSOLE,
                                   DCGM_POLICY_STATE_ENABLED,
                                   60);
@@ -231,7 +238,7 @@ TEST_CASE("DcgmPolicyEvaluator: CHANGED Operator")
                                   0.0,
                                   0.0,
                                   DCGM_POLICY_OP_CHANGED,
-                                  std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                                  std::vector<DcgmPolicyEntity> { MakeGpuEntity(0), MakeGpuEntity(1) },
                                   DCGM_POLICY_CHANNEL_CONSOLE,
                                   DCGM_POLICY_STATE_ENABLED,
                                   60);
@@ -275,16 +282,15 @@ TEST_CASE("DcgmPolicyEvaluator: GPU Handling")
     SECTION("Multiple GPU IDs - each GPU evaluated separately")
     {
         DcgmPolicyRegistry registry;
-        auto policy = DcgmPolicy(
-            150,
-            "multi_gpu",
-            0.0,
-            80.0,
-            DCGM_POLICY_OP_GT,
-            std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 }, { DCGM_FE_GPU, 2 } },
-            DCGM_POLICY_CHANNEL_CONSOLE,
-            DCGM_POLICY_STATE_ENABLED,
-            60);
+        auto policy = DcgmPolicy(150,
+                                 "multi_gpu",
+                                 0.0,
+                                 80.0,
+                                 DCGM_POLICY_OP_GT,
+                                 std::vector<DcgmPolicyEntity> { MakeGpuEntity(0), MakeGpuEntity(1), MakeGpuEntity(2) },
+                                 DCGM_POLICY_CHANNEL_CONSOLE,
+                                 DCGM_POLICY_STATE_ENABLED,
+                                 60);
         registry.AddPolicy(policy);
 
         DcgmPolicyEvaluator evaluator(registry);
@@ -313,7 +319,7 @@ TEST_CASE("DcgmPolicyEvaluator: GPU Handling")
                                  0.0,
                                  80.0,
                                  DCGM_POLICY_OP_GT,
-                                 std::vector<dcgmGroupEntityPair_t> {},
+                                 std::vector<DcgmPolicyEntity> {},
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_ENABLED,
                                  60);
@@ -339,7 +345,7 @@ TEST_CASE("DcgmPolicyEvaluator: GPU Handling")
                                  0.0,
                                  80.0,
                                  DCGM_POLICY_OP_GT,
-                                 std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                                 std::vector<DcgmPolicyEntity> { MakeGpuEntity(0), MakeGpuEntity(1) },
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_ENABLED,
                                  60);
@@ -368,7 +374,7 @@ TEST_CASE("DcgmPolicyEvaluator: Multiple Policies")
                                   0.0,
                                   80.0,
                                   DCGM_POLICY_OP_GT,
-                                  std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } },
+                                  std::vector<DcgmPolicyEntity> { MakeGpuEntity(0) },
                                   DCGM_POLICY_CHANNEL_CONSOLE,
                                   DCGM_POLICY_STATE_ENABLED,
                                   60);
@@ -377,7 +383,7 @@ TEST_CASE("DcgmPolicyEvaluator: Multiple Policies")
                                   0.0,
                                   250.0,
                                   DCGM_POLICY_OP_LT,
-                                  std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 1 } },
+                                  std::vector<DcgmPolicyEntity> { MakeGpuEntity(1) },
                                   DCGM_POLICY_CHANNEL_CONSOLE,
                                   DCGM_POLICY_STATE_ENABLED,
                                   60);
@@ -386,7 +392,7 @@ TEST_CASE("DcgmPolicyEvaluator: Multiple Policies")
                                   0.0,
                                   100.0,
                                   DCGM_POLICY_OP_EQ,
-                                  std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 2 } },
+                                  std::vector<DcgmPolicyEntity> { MakeGpuEntity(2) },
                                   DCGM_POLICY_CHANNEL_CONSOLE,
                                   DCGM_POLICY_STATE_ENABLED,
                                   60);
@@ -420,7 +426,7 @@ TEST_CASE("DcgmPolicyEvaluator: Violation Structure")
                           0.0,
                           80.0,
                           DCGM_POLICY_OP_GT,
-                          std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 5 } },
+                          std::vector<DcgmPolicyEntity> { MakeGpuEntity(5) },
                           DCGM_POLICY_CHANNEL_CONSOLE | DCGM_POLICY_CHANNEL_FILE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -468,7 +474,7 @@ TEST_CASE("DcgmPolicyEvaluator: Return Values")
                                          0.0,
                                          50.0,
                                          DCGM_POLICY_OP_GT,
-                                         std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } },
+                                         std::vector<DcgmPolicyEntity> { MakeGpuEntity(0) },
                                          DCGM_POLICY_CHANNEL_CONSOLE,
                                          DCGM_POLICY_STATE_DISABLED,
                                          60);
@@ -491,7 +497,7 @@ TEST_CASE("DcgmPolicyEvaluator: Return Values")
                                             0.0,
                                             100.0,
                                             DCGM_POLICY_OP_GT,
-                                            std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } },
+                                            std::vector<DcgmPolicyEntity> { MakeGpuEntity(0) },
                                             DCGM_POLICY_CHANNEL_CONSOLE,
                                             DCGM_POLICY_STATE_ENABLED,
                                             60);
@@ -515,7 +521,7 @@ TEST_CASE("DcgmPolicyEvaluator: Return Values")
                                  0.0,
                                  80.0,
                                  DCGM_POLICY_OP_GT,
-                                 std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                                 std::vector<DcgmPolicyEntity> { MakeGpuEntity(0), MakeGpuEntity(1) },
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_ENABLED,
                                  60);
@@ -539,7 +545,7 @@ TEST_CASE("DcgmPolicyEvaluator: Return Values")
                                  0.0,
                                  80.0,
                                  DCGM_POLICY_OP_GT,
-                                 std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } },
+                                 std::vector<DcgmPolicyEntity> { MakeGpuEntity(0) },
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_ENABLED,
                                  60);
@@ -565,7 +571,7 @@ TEST_CASE("DcgmPolicyEvaluator: ClearFieldState")
                                  0.0,
                                  0.0,
                                  DCGM_POLICY_OP_CHANGED,
-                                 std::vector<dcgmGroupEntityPair_t> {},
+                                 std::vector<DcgmPolicyEntity> {},
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_ENABLED,
                                  60);
@@ -596,6 +602,30 @@ TEST_CASE("DcgmPolicyEvaluator: ClearFieldState")
         violations = EvaluateAndGetViolations(evaluator, 150, 0, 90.0);
         REQUIRE(violations.size() == 1);
     }
+
+    SECTION("ClearEntityState preserves other entity baselines")
+    {
+        DcgmPolicyRegistry registry;
+        auto policy = DcgmPolicy(150,
+                                 "changed_policy",
+                                 0.0,
+                                 0.0,
+                                 DCGM_POLICY_OP_CHANGED,
+                                 std::vector<DcgmPolicyEntity> {},
+                                 DCGM_POLICY_CHANNEL_CONSOLE,
+                                 DCGM_POLICY_STATE_ENABLED,
+                                 60);
+        REQUIRE(registry.AddPolicy(policy) == DCGM_ST_OK);
+
+        DcgmPolicyEvaluator evaluator(registry);
+        REQUIRE(EvaluateAndGetViolations(evaluator, 150, 0, 75.0).empty());
+        REQUIRE(EvaluateAndGetViolations(evaluator, 150, 1, 80.0).empty());
+
+        evaluator.ClearEntityState(150, { DCGM_FE_GPU, 0 });
+
+        CHECK(EvaluateAndGetViolations(evaluator, 150, 0, 76.0).empty());
+        CHECK(EvaluateAndGetViolations(evaluator, 150, 1, 81.0).size() == 1);
+    }
 }
 
 TEST_CASE("DcgmPolicyEvaluator: No Rate Limiting or Duplicate Suppression")
@@ -611,7 +641,7 @@ TEST_CASE("DcgmPolicyEvaluator: No Rate Limiting or Duplicate Suppression")
                                  0.0,
                                  80.0,
                                  DCGM_POLICY_OP_GT,
-                                 std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } },
+                                 std::vector<DcgmPolicyEntity> { MakeGpuEntity(0) },
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_ENABLED,
                                  60);
@@ -637,7 +667,7 @@ TEST_CASE("DcgmPolicyEvaluator: No Rate Limiting or Duplicate Suppression")
                                  0.0,
                                  80.0,
                                  DCGM_POLICY_OP_GT,
-                                 std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } },
+                                 std::vector<DcgmPolicyEntity> { MakeGpuEntity(0) },
                                  DCGM_POLICY_CHANNEL_CONSOLE,
                                  DCGM_POLICY_STATE_ENABLED,
                                  60);

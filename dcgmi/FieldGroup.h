@@ -18,14 +18,14 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <vector>
 
 class FieldGroup
 {
 public:
-    explicit FieldGroup(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit FieldGroup(DcgmNs::DcgmOpsAnyRef dcgmOps);
     FieldGroup(FieldGroup const &)            = default;
     FieldGroup(FieldGroup &&)                 = default;
     FieldGroup &operator=(FieldGroup const &) = default;
@@ -66,7 +66,7 @@ public:
     void SetFieldIdsString(std::string fieldIdsStr);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 
     /*****************************************************************************
      * helper method to take a string of form x,y,z... and
@@ -90,7 +90,7 @@ private:
 class FieldGroupListAll : public Command
 {
 public:
-    FieldGroupListAll(std::string hostname, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    FieldGroupListAll(std::string hostname, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -105,7 +105,7 @@ private:
 class FieldGroupCreate : public Command
 {
 public:
-    FieldGroupCreate(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    FieldGroupCreate(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -120,7 +120,7 @@ private:
 class FieldGroupDestroy : public Command
 {
 public:
-    FieldGroupDestroy(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    FieldGroupDestroy(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -135,7 +135,7 @@ private:
 class FieldGroupInfo : public Command
 {
 public:
-    FieldGroupInfo(std::string hostname, FieldGroup &obj, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    FieldGroupInfo(std::string hostname, FieldGroup &obj, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

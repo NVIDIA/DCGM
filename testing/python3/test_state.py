@@ -22,15 +22,13 @@ import ast
 import os
 import sys
 from pathlib import Path
+from typing import List, Tuple
 
 
 def _is_trampoline_only(func_def: ast.FunctionDef) -> bool:
     body = func_def.body
     # Skip an optional leading docstring.
-    if (body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)):
+    if ast.get_docstring(func_def) is not None:
         body = body[1:]
     if len(body) != 1 or not isinstance(body[0], ast.Expr):
         return False
@@ -42,15 +40,14 @@ def _is_trampoline_only(func_def: ast.FunctionDef) -> bool:
     )
 
 
-def _parse_tests(directory: str, mocked_label: str, hardwareless_label: str) -> list[tuple[str, str]]:
+def _parse_tests(directory: str, mocked_label: str, hardwareless_label: str) -> List[Tuple[str, str]]:
     """Return (qualified_name, label) pairs for all top-level test_* functions."""
     dir_path = Path(directory)
     entries = []
     for py_file in sorted(dir_path.rglob('test*.py')):
         prefix = (
-            str(py_file.relative_to(dir_path))
-            .replace(os.sep, '.')
-            .removesuffix('.py') + '.'
+            str(py_file.relative_to(dir_path).with_suffix(''))
+            .replace(os.sep, '.') + '.'
         )
         try:
             tree = ast.parse(py_file.read_text(

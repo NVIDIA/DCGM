@@ -19,7 +19,7 @@
 #include "FieldWorkerFactory.hpp"
 #include "FieldWorkerFactoryAnyUniquePtr.hpp"
 
-CudaWorkerThreadFactory::CudaWorkerThreadFactory(CudaOpsAnyPtr cudaOps, CublasOpsAnyPtr cublasOps)
+CudaWorkerThreadFactory::CudaWorkerThreadFactory(CudaOpsAnyRef cudaOps, CublasOpsAnyRef cublasOps)
     : m_cudaOps(cudaOps)
     , m_cublasOps(cublasOps)
 {}

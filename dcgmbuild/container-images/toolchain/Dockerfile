@@ -17,9 +17,8 @@
 
 ARG ARCHITECTURE=x86_64
 
-FROM scratch AS downloads
+FROM base_image AS crosstool-ng
 
-ARG CORROSION_URL
 ARG CROSSTOOL_URL
 ARG CROSSTOOL_BINUTILS_URL
 ARG CROSSTOOL_GCC_URL
@@ -30,15 +29,13 @@ ARG CROSSTOOL_GMP_URL
 ARG CROSSTOOL_ISL_URL
 ARG CROSSTOOL_LIBICONV_URL
 ARG CROSSTOOL_LINUX_URL
+ARG CROSSTOOL_MAKE_URL
 ARG CROSSTOOL_MOLD_URL
 ARG CROSSTOOL_MPC_URL
 ARG CROSSTOOL_MPFR_URL
 ARG CROSSTOOL_NCURSES_URL
 ARG CROSSTOOL_ZLIB_URL
 ARG CROSSTOOL_ZSTD_URL
-ARG RUST_URL
-
-ARG CORROSION_SHA256SUM
 ARG CROSSTOOL_SHA256SUM
 ARG CROSSTOOL_BINUTILS_SHA256SUM
 ARG CROSSTOOL_GCC_SHA256SUM
@@ -49,71 +46,34 @@ ARG CROSSTOOL_GMP_SHA256SUM
 ARG CROSSTOOL_ISL_SHA256SUM
 ARG CROSSTOOL_LIBICONV_SHA256SUM
 ARG CROSSTOOL_LINUX_SHA256SUM
+ARG CROSSTOOL_MAKE_SHA256SUM
 ARG CROSSTOOL_MOLD_SHA256SUM
 ARG CROSSTOOL_MPC_SHA256SUM
 ARG CROSSTOOL_MPFR_SHA256SUM
 ARG CROSSTOOL_NCURSES_SHA256SUM
 ARG CROSSTOOL_ZLIB_SHA256SUM
 ARG CROSSTOOL_ZSTD_SHA256SUM
-ARG RUST_SHA256SUM
-
-ADD --checksum=${CORROSION_SHA256SUM}                  ${CORROSION_URL}                  /corrosion.tar.gz
-ADD --checksum=${CROSSTOOL_SHA256SUM}                  ${CROSSTOOL_URL}                  /crosstool-ng.tar.gz
-ADD --checksum=${CROSSTOOL_BINUTILS_SHA256SUM}         ${CROSSTOOL_BINUTILS_URL}         /crosstool-ng/binutils-2.42.tar.xz
-ADD --checksum=${CROSSTOOL_GCC_SHA256SUM}              ${CROSSTOOL_GCC_URL}              /crosstool-ng/gcc-14.3.0.tar.xz
-ADD --checksum=${CROSSTOOL_GDB_SHA256SUM}              ${CROSSTOOL_GDB_URL}              /crosstool-ng/gdb-14.2.tar.xz
-ADD --checksum=${CROSSTOOL_GETTEXT_SHA256SUM}          ${CROSSTOOL_GETTEXT_URL}          /crosstool-ng/gettext-0.22.5.tar.xz
-ADD --checksum=${CROSSTOOL_GLIBC_SHA256SUM}            ${CROSSTOOL_GLIBC_URL}            /crosstool-ng/glibc-2.27.tar.xz
-ADD --checksum=${CROSSTOOL_GMP_SHA256SUM}              ${CROSSTOOL_GMP_URL}              /crosstool-ng/gmp-6.2.1.tar.xz
-ADD --checksum=${CROSSTOOL_ISL_SHA256SUM}              ${CROSSTOOL_ISL_URL}              /crosstool-ng/isl-0.26.tar.xz
-ADD --checksum=${CROSSTOOL_LIBICONV_SHA256SUM}         ${CROSSTOOL_LIBICONV_URL}         /crosstool-ng/libiconv-1.16.tar.gz
-ADD --checksum=${CROSSTOOL_LINUX_SHA256SUM}            ${CROSSTOOL_LINUX_URL}            /crosstool-ng/linux-4.20.17.tar.xz
-ADD --checksum=${CROSSTOOL_MOLD_SHA256SUM}             ${CROSSTOOL_MOLD_URL}             /crosstool-ng/v2.40.4.tar.gz
-ADD --checksum=${CROSSTOOL_MPC_SHA256SUM}              ${CROSSTOOL_MPC_URL}              /crosstool-ng/mpc-1.3.1.tar.gz
-ADD --checksum=${CROSSTOOL_MPFR_SHA256SUM}             ${CROSSTOOL_MPFR_URL}             /crosstool-ng/mpfr-4.2.2.tar.xz
-ADD --checksum=${CROSSTOOL_NCURSES_SHA256SUM}          ${CROSSTOOL_NCURSES_URL}          /crosstool-ng/ncurses-6.4.tar.gz
-ADD --checksum=${CROSSTOOL_ZLIB_SHA256SUM}             ${CROSSTOOL_ZLIB_URL}             /crosstool-ng/zlib-1.3.1.tar.xz
-ADD --checksum=${CROSSTOOL_ZSTD_SHA256SUM}             ${CROSSTOOL_ZSTD_URL}             /crosstool-ng/zstd-1.5.5.tar.gz
-ADD --checksum=${RUST_SHA256SUM}                       ${RUST_URL}                       /rust.tar.xz
-
-FROM scratch AS cuda-downloads
-
-ARG CUDA11_AARCH64_LINUX_GNU_URL
-ARG CUDA11_CROSS_AARCH64_LINUX_GNU_URL
-ARG CUDA11_X86_64_LINUX_GNU_URL
-ARG CUDA12_AARCH64_LINUX_GNU_URL
-ARG CUDA12_CROSS_AARCH64_LINUX_GNU_URL
-ARG CUDA12_X86_64_LINUX_GNU_URL
-ARG CUDA13_AARCH64_LINUX_GNU_URL
-ARG CUDA13_CROSS_AARCH64_LINUX_GNU_URL
-ARG CUDA13_X86_64_LINUX_GNU_URL
-
-ARG CUDA11_AARCH64_LINUX_GNU_SHA256SUM
-ARG CUDA11_CROSS_AARCH64_LINUX_GNU_SHA256SUM
-ARG CUDA11_X86_64_LINUX_GNU_SHA256SUM
-ARG CUDA12_AARCH64_LINUX_GNU_SHA256SUM
-ARG CUDA12_CROSS_AARCH64_LINUX_GNU_SHA256SUM
-ARG CUDA12_X86_64_LINUX_GNU_SHA256SUM
-ARG CUDA13_AARCH64_LINUX_GNU_SHA256SUM
-ARG CUDA13_CROSS_AARCH64_LINUX_GNU_SHA256SUM
-ARG CUDA13_X86_64_LINUX_GNU_SHA256SUM
-
-ADD --checksum=${CUDA11_AARCH64_LINUX_GNU_SHA256SUM}       ${CUDA11_AARCH64_LINUX_GNU_URL}       /cuda11-aarch64.deb
-ADD --checksum=${CUDA11_CROSS_AARCH64_LINUX_GNU_SHA256SUM} ${CUDA11_CROSS_AARCH64_LINUX_GNU_URL} /cuda11-cross-aarch64.deb
-ADD --checksum=${CUDA11_X86_64_LINUX_GNU_SHA256SUM}        ${CUDA11_X86_64_LINUX_GNU_URL}        /cuda11-x86_64.deb
-ADD --checksum=${CUDA12_AARCH64_LINUX_GNU_SHA256SUM}       ${CUDA12_AARCH64_LINUX_GNU_URL}       /cuda12-aarch64.deb
-ADD --checksum=${CUDA12_CROSS_AARCH64_LINUX_GNU_SHA256SUM} ${CUDA12_CROSS_AARCH64_LINUX_GNU_URL} /cuda12-cross-aarch64.deb
-ADD --checksum=${CUDA12_X86_64_LINUX_GNU_SHA256SUM}        ${CUDA12_X86_64_LINUX_GNU_URL}        /cuda12-x86_64.deb
-ADD --checksum=${CUDA13_AARCH64_LINUX_GNU_SHA256SUM}       ${CUDA13_AARCH64_LINUX_GNU_URL}       /cuda13-aarch64.deb
-ADD --checksum=${CUDA13_CROSS_AARCH64_LINUX_GNU_SHA256SUM} ${CUDA13_CROSS_AARCH64_LINUX_GNU_URL} /cuda13-cross-aarch64.deb
-ADD --checksum=${CUDA13_X86_64_LINUX_GNU_SHA256SUM}        ${CUDA13_X86_64_LINUX_GNU_URL}        /cuda13-x86_64.deb
-
-FROM base_image AS crosstool-ng
+ADD --link --checksum=${CROSSTOOL_SHA256SUM}          ${CROSSTOOL_URL}          /downloads/crosstool-ng.tar.xz
+ADD --link --checksum=${CROSSTOOL_BINUTILS_SHA256SUM} ${CROSSTOOL_BINUTILS_URL} /downloads/crosstool-ng/binutils-2.45.tar.xz
+ADD --link --checksum=${CROSSTOOL_GCC_SHA256SUM}      ${CROSSTOOL_GCC_URL}      /downloads/crosstool-ng/gcc-14.3.0.tar.xz
+ADD --link --checksum=${CROSSTOOL_GDB_SHA256SUM}      ${CROSSTOOL_GDB_URL}      /downloads/crosstool-ng/gdb-14.2.tar.xz
+ADD --link --checksum=${CROSSTOOL_GETTEXT_SHA256SUM}  ${CROSSTOOL_GETTEXT_URL}  /downloads/crosstool-ng/gettext-0.22.5.tar.xz
+ADD --link --checksum=${CROSSTOOL_GLIBC_SHA256SUM}    ${CROSSTOOL_GLIBC_URL}    /downloads/crosstool-ng/glibc-2.27.tar.xz
+ADD --link --checksum=${CROSSTOOL_GMP_SHA256SUM}      ${CROSSTOOL_GMP_URL}      /downloads/crosstool-ng/gmp-6.2.1.tar.xz
+ADD --link --checksum=${CROSSTOOL_ISL_SHA256SUM}      ${CROSSTOOL_ISL_URL}      /downloads/crosstool-ng/isl-0.26.tar.xz
+ADD --link --checksum=${CROSSTOOL_LIBICONV_SHA256SUM} ${CROSSTOOL_LIBICONV_URL} /downloads/crosstool-ng/libiconv-1.16.tar.gz
+ADD --link --checksum=${CROSSTOOL_LINUX_SHA256SUM}    ${CROSSTOOL_LINUX_URL}    /downloads/crosstool-ng/linux-4.20.17.tar.xz
+ADD --link --checksum=${CROSSTOOL_MAKE_SHA256SUM}     ${CROSSTOOL_MAKE_URL}     /downloads/crosstool-ng/make-4.3.tar.gz
+ADD --link --checksum=${CROSSTOOL_MOLD_SHA256SUM}     ${CROSSTOOL_MOLD_URL}     /downloads/crosstool-ng/v2.40.4.tar.gz
+ADD --link --checksum=${CROSSTOOL_MPC_SHA256SUM}      ${CROSSTOOL_MPC_URL}      /downloads/crosstool-ng/mpc-1.3.1.tar.gz
+ADD --link --checksum=${CROSSTOOL_MPFR_SHA256SUM}     ${CROSSTOOL_MPFR_URL}     /downloads/crosstool-ng/mpfr-4.2.2.tar.xz
+ADD --link --checksum=${CROSSTOOL_NCURSES_SHA256SUM}  ${CROSSTOOL_NCURSES_URL}  /downloads/crosstool-ng/ncurses-6.4.tar.gz
+ADD --link --checksum=${CROSSTOOL_ZLIB_SHA256SUM}     ${CROSSTOOL_ZLIB_URL}     /downloads/crosstool-ng/zlib-1.3.1.tar.xz
+ADD --link --checksum=${CROSSTOOL_ZSTD_SHA256SUM}     ${CROSSTOOL_ZSTD_URL}     /downloads/crosstool-ng/zstd-1.5.5.tar.gz
 
 ARG ARCHITECTURE
 
-RUN set -ex; \
-    export DEBIAN_FRONTEND=noninteractive; \
+RUN set -eux; \
     apt update; \
     apt full-upgrade --quiet --assume-yes; \
     apt install --quiet --assume-yes --no-install-recommends \
@@ -147,26 +107,29 @@ RUN set -ex; \
 
 WORKDIR /root
 
-RUN --mount=type=bind,from=downloads,source=/,target=/tmp/downloads \
-    set -ex; \
+# JOBS is also used in crosstool-ng configs
+ARG JOBS
+ENV MAKEFLAGS="--jobs=${JOBS}"
+ENV CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}"
+
+RUN set -eux; \
     mkdir -p crosstool-ng; \
-    tar xf /tmp/downloads/crosstool-ng.tar.gz -C crosstool-ng --strip-components=1; \
+    tar xf /downloads/crosstool-ng.tar.xz -C crosstool-ng --strip-components=1; \
     cd crosstool-ng; \
     ./bootstrap; \
     ./configure --prefix=/opt/crosstool-ng; \
-    make -j "$(nproc)"; \
+    make; \
     make install; \
     rm -rf /root/crosstool-ng
 
 COPY crosstool-ng/$ARCHITECTURE.config /root/$ARCHITECTURE/.config
 WORKDIR /root/$ARCHITECTURE
 
-RUN --mount=type=bind,from=downloads,source=/,target=/tmp/downloads \
-    set -ex; \
+RUN set -eux; \
     CT_PREFIX=/opt/cross /opt/crosstool-ng/bin/ct-ng build; \
     rm -rf .build build.log
 
-FROM common-host-software
+FROM common-host-software AS toolchain-base
 
 ARG ARCHITECTURE
 ENV ARCHITECTURE=$ARCHITECTURE
@@ -356,48 +319,127 @@ cpp_ld = 'mold'
 cpp_link_args = ['-static-libstdc++'] + linker_paths
 EOF
 
-RUN --mount=type=bind,from=cuda-downloads,source=/,target=/tmp/downloads \
-    --mount=type=bind,source=scripts/cuda,target=/tmp/scripts/cuda \
-    set -ex; \
-    /tmp/scripts/cuda/cuda.sh
+FROM toolchain-base AS builder
 
-ENV RUST_INSTALL_PREFIX=/usr/local
+ARG JOBS
+ENV MAKEFLAGS="--jobs=${JOBS}"
+ENV CMAKE_BUILD_PARALLEL_LEVEL="${JOBS}"
 
-RUN --mount=type=bind,from=downloads,source=/,target=/tmp/downloads \
-    --mount=type=bind,source=scripts/rust,target=/tmp/scripts/rust \
- set -ex \
- && export DEBIAN_FRONTEND=noninteractive \
- && apt update \
- && apt install --quiet --assume-yes --no-install-recommends build-essential \
- && export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/clang \
- && /tmp/scripts/rust/rust.sh \
- && RUST_MIN_STACK=33554432 CC=/usr/bin/clang CXX=/usr/bin/clang++ cargo install --force \
-                  --locked \
-                  --root=$RUST_INSTALL_PREFIX \
-                  cargo-audit@0.22.2 \
-                  cargo-auditable@0.7.5 \
-                  cargo-deny@0.20.2 \
-                  cargo-make@0.37.24 \
-                  cargo-vet@0.10.2 \
-                  bindgen-cli@0.72.1 \
-                  cargo-llvm-cov@0.8.7 \
-                  bacon@3.24.0 \
- && CC=/usr/bin/clang CXX=/usr/bin/clang++ cargo install --force \
-                  --locked \
-                  --root=$RUST_INSTALL_PREFIX \
-                  --features=cli \
-                  cargo-about@0.9.1 \
- && CC=/usr/bin/clang CXX=/usr/bin/clang++ cargo install --force \
-                  --locked \
-                  --root=$RUST_INSTALL_PREFIX \
-                  --git=https://github.com/coreos/cargo-vendor-filterer \
-                  --rev=26e53809accc52a628d028fe485670cdfecf8c65 \
-                  cargo-vendor-filterer \
- && rm -rf $HOME/.cargo \
- && /tmp/scripts/rust/corrosion.sh \
- && apt remove --quiet --assume-yes build-essential \
- && apt autoremove --purge --quiet --assume-yes \
- && apt clean --quiet --assume-yes \
- && rm -rf /var/lib/apt/lists/*
+FROM builder AS builder-cuda
+ARG CUDA11_AARCH64_LINUX_GNU_URL
+ARG CUDA11_CROSS_AARCH64_LINUX_GNU_URL
+ARG CUDA11_X86_64_LINUX_GNU_URL
+ARG CUDA12_AARCH64_LINUX_GNU_URL
+ARG CUDA12_CROSS_AARCH64_LINUX_GNU_URL
+ARG CUDA12_X86_64_LINUX_GNU_URL
+ARG CUDA13_AARCH64_LINUX_GNU_URL
+ARG CUDA13_CROSS_AARCH64_LINUX_GNU_URL
+ARG CUDA13_X86_64_LINUX_GNU_URL
+ARG CUDA11_AARCH64_LINUX_GNU_SHA256SUM
+ARG CUDA11_CROSS_AARCH64_LINUX_GNU_SHA256SUM
+ARG CUDA11_X86_64_LINUX_GNU_SHA256SUM
+ARG CUDA12_AARCH64_LINUX_GNU_SHA256SUM
+ARG CUDA12_CROSS_AARCH64_LINUX_GNU_SHA256SUM
+ARG CUDA12_X86_64_LINUX_GNU_SHA256SUM
+ARG CUDA13_AARCH64_LINUX_GNU_SHA256SUM
+ARG CUDA13_CROSS_AARCH64_LINUX_GNU_SHA256SUM
+ARG CUDA13_X86_64_LINUX_GNU_SHA256SUM
+ADD --link --checksum=${CUDA11_AARCH64_LINUX_GNU_SHA256SUM}       ${CUDA11_AARCH64_LINUX_GNU_URL}       /downloads/cuda11-aarch64.deb
+ADD --link --checksum=${CUDA11_CROSS_AARCH64_LINUX_GNU_SHA256SUM} ${CUDA11_CROSS_AARCH64_LINUX_GNU_URL} /downloads/cuda11-cross-aarch64.deb
+ADD --link --checksum=${CUDA11_X86_64_LINUX_GNU_SHA256SUM}        ${CUDA11_X86_64_LINUX_GNU_URL}        /downloads/cuda11-x86_64.deb
+ADD --link --checksum=${CUDA12_AARCH64_LINUX_GNU_SHA256SUM}       ${CUDA12_AARCH64_LINUX_GNU_URL}       /downloads/cuda12-aarch64.deb
+ADD --link --checksum=${CUDA12_CROSS_AARCH64_LINUX_GNU_SHA256SUM} ${CUDA12_CROSS_AARCH64_LINUX_GNU_URL} /downloads/cuda12-cross-aarch64.deb
+ADD --link --checksum=${CUDA12_X86_64_LINUX_GNU_SHA256SUM}        ${CUDA12_X86_64_LINUX_GNU_URL}        /downloads/cuda12-x86_64.deb
+ADD --link --checksum=${CUDA13_AARCH64_LINUX_GNU_SHA256SUM}       ${CUDA13_AARCH64_LINUX_GNU_URL}       /downloads/cuda13-aarch64.deb
+ADD --link --checksum=${CUDA13_CROSS_AARCH64_LINUX_GNU_SHA256SUM} ${CUDA13_CROSS_AARCH64_LINUX_GNU_URL} /downloads/cuda13-cross-aarch64.deb
+ADD --link --checksum=${CUDA13_X86_64_LINUX_GNU_SHA256SUM}        ${CUDA13_X86_64_LINUX_GNU_URL}        /downloads/cuda13-x86_64.deb
+RUN --mount=type=bind,source=scripts/cuda/cuda.sh,target=/tmp/scripts/cuda.sh \
+    set -eux; \
+    /tmp/scripts/cuda.sh
+
+FROM builder AS builder-rust
+ARG RUST_URL
+ARG RUST_SHA256SUM
+ADD --link --checksum=${RUST_SHA256SUM} ${RUST_URL} /downloads/rust.tar.xz
+ENV RUST_INSTALL_PREFIX=/opt/install
+ENV CARGO_HOME=/opt/install/.cargo
+ENV PATH="${RUST_INSTALL_PREFIX}/bin:${PATH}"
+RUN --mount=type=bind,source=scripts/rust/rust.sh,target=/tmp/scripts/rust.sh <<'EOF'
+#!/usr/bin/env bash
+set -eux
+
+apt update
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/clang
+/tmp/scripts/rust.sh
+rm -rf "$RUST_INSTALL_PREFIX/share/doc/docs"
+RUST_MIN_STACK=33554432 CC=/usr/bin/clang CXX=/usr/bin/clang++ cargo install --force \
+    --locked \
+    --root=$RUST_INSTALL_PREFIX \
+    cargo-audit@0.22.2 \
+    cargo-auditable@0.7.5 \
+    cargo-deny@0.20.2 \
+    cargo-make@0.37.24 \
+    cargo-vet@0.10.2 \
+    bindgen-cli@0.72.1 \
+    cargo-llvm-cov@0.8.7 \
+    bacon@3.24.0
+CC=/usr/bin/clang CXX=/usr/bin/clang++ cargo install --force \
+    --locked \
+    --root=$RUST_INSTALL_PREFIX \
+    --features=cli \
+    cargo-about@0.9.1
+CC=/usr/bin/clang CXX=/usr/bin/clang++ cargo install --force \
+    --locked \
+    --root=$RUST_INSTALL_PREFIX \
+    --git=https://github.com/coreos/cargo-vendor-filterer \
+    --rev=26e53809accc52a628d028fe485670cdfecf8c65 \
+    cargo-vendor-filterer
+rm -rf "$CARGO_HOME/registry" "$CARGO_HOME/git"
+apt clean --quiet --assume-yes
+rm -rf /var/lib/apt/lists/*
+EOF
+
+FROM builder-rust AS builder-corrosion
+ARG CORROSION_URL
+ARG CORROSION_SHA256SUM
+ADD --link --checksum=${CORROSION_SHA256SUM} ${CORROSION_URL} /downloads/corrosion.tar.gz
+RUN <<'EOF'
+#!/usr/bin/env bash
+set -eux
+
+mkdir corrosion
+tar xzf /downloads/corrosion.tar.gz -C corrosion --strip-components=1
+
+unset CMAKE_TOOLCHAIN_FILE
+export PATH=$RUST_INSTALL_PREFIX/bin:$PATH
+
+cmake -Scorrosion -Bcorrosion/build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/opt/install \
+      -DRust_COMPILER=$RUST_INSTALL_PREFIX/bin/rustc
+cmake --build corrosion/build
+cmake --install corrosion/build
+
+rm -rf corrosion
+EOF
+
+FROM toolchain-base
+
+RUN --mount=type=bind,from=builder-cuda,source=/,target=/tmp/stages/cuda \
+    --mount=type=bind,from=builder-rust,source=/,target=/tmp/stages/rust \
+    --mount=type=bind,from=builder-corrosion,source=/,target=/tmp/stages/corrosion \
+    set -eux; \
+    for STAGE_ROOT in /tmp/stages/rust /tmp/stages/corrosion; do \
+        cp -a ${STAGE_ROOT}/opt/install/* /usr/local/; \
+    done; \
+    (set -eux; \
+     cd /tmp/stages/cuda; \
+     cp -a --parents \
+        usr/local/cuda-* \
+        opt/cross/$TARGET/sysroot/usr/local/cuda-* \
+        /); \
+    cp -a /tmp/stages/cuda/opt/cross/$TARGET/toolchain-gcc-cuda* /opt/cross/$TARGET/; \
+    mkdir -p /root/.cargo; \
+    cp -a /tmp/stages/rust/opt/install/.cargo/config.toml /root/.cargo/config.toml
 
 ENV DCGM_BUILD_INSIDE_DOCKER=1

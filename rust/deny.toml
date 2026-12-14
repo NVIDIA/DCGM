@@ -1,0 +1,21 @@
+# This file is consumed by the
+# cargo deny check
+# command
+
+[advisories]
+disable-yank-checking = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "0BSD",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC", # Like MIT
+    "Unicode-3.0"
+]
+
+# Ignore unpublished crates
+[licenses.private]
+ignore = true

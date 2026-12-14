@@ -21,7 +21,7 @@
 #include "PluginInterface.h"
 #include "PluginStrings.h"
 #include "TestParameters.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmRecorder.h>
 #include <DcgmSystem.h>
 #include <NvvsStructs.h>
@@ -42,7 +42,7 @@ public:
      * @param[in] nvvsCommon Non-owned NVVS runtime configuration.
      * @param[in] dcgmSystem Non-owned DCGM system interface.
      */
-    Software(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon, DcgmSystemBase *dcgmSystem);
+    Software(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon, DcgmSystemBase &dcgmSystem);
     ~Software()
     {}
 
@@ -79,7 +79,8 @@ protected:
     std::string m_subtestName;
     TestParameters tp;
     DcgmRecorder m_dcgmRecorder;
-    DcgmSystemBase *m_dcgmSystem; // DCGM system interface.
+    NvvsCommon &m_nvvsCommon;     // NVVS runtime configuration.
+    DcgmSystemBase &m_dcgmSystem; // DCGM system interface.
     dcgmHandle_t m_handle;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> m_entityInfo;
 

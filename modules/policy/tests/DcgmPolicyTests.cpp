@@ -25,13 +25,13 @@
 #include <thread>
 #include <vector>
 
-static bool EntitiesEqual(std::vector<dcgmGroupEntityPair_t> const &left,
-                          std::vector<dcgmGroupEntityPair_t> const &right)
+static bool EntitiesEqual(std::vector<DcgmPolicyEntity> const &left, std::vector<DcgmPolicyEntity> const &right)
 {
     return left.size() == right.size()
            && std::equal(left.begin(), left.end(), right.begin(), [](auto const &leftEntity, auto const &rightEntity) {
                   return leftEntity.entityGroupId == rightEntity.entityGroupId
-                         && leftEntity.entityId == rightEntity.entityId;
+                         && leftEntity.entityId == rightEntity.entityId
+                         && leftEntity.componentUuid == rightEntity.componentUuid;
               });
 }
 
@@ -58,7 +58,7 @@ TEST_CASE("DcgmPolicy")
                           0.0,
                           0.0,
                           DCGM_POLICY_OP_EQ,
-                          { { DCGM_FE_GPU, 1 }, { DCGM_FE_GPU, 2 }, { DCGM_FE_GPU, 3 } },
+                          { { DCGM_FE_GPU, 1, "GPU-1" }, { DCGM_FE_GPU, 2, "GPU-2" }, { DCGM_FE_GPU, 3, "GPU-3" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -69,7 +69,9 @@ TEST_CASE("DcgmPolicy")
         REQUIRE(policy.GetValue() == 0.0f);
         REQUIRE(policy.GetThreshold() == 0.0);
         REQUIRE(policy.GetPolicyOperator() == DCGM_POLICY_OP_EQ);
-        REQUIRE(EntitiesEqual(policy.GetEntities(), { { DCGM_FE_GPU, 1 }, { DCGM_FE_GPU, 2 }, { DCGM_FE_GPU, 3 } }));
+        REQUIRE(
+            EntitiesEqual(policy.GetEntities(),
+                          { { DCGM_FE_GPU, 1, "GPU-1" }, { DCGM_FE_GPU, 2, "GPU-2" }, { DCGM_FE_GPU, 3, "GPU-3" } }));
         REQUIRE(policy.GetChannelMask() == static_cast<unsigned int>(DCGM_POLICY_CHANNEL_CONSOLE));
         REQUIRE(policy.IsEnabled() == true);
         REQUIRE(policy.GetRateLimit() == std::chrono::seconds { 10 });
@@ -85,7 +87,7 @@ TEST_CASE("DcgmPolicy")
                           0.0,
                           80.0,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
                           DCGM_POLICY_CHANNEL_FILE,
                           DCGM_POLICY_STATE_DISABLED,
                           5);
@@ -106,8 +108,10 @@ TEST_CASE("DcgmPolicy")
         REQUIRE(policies[0].GetPolicyOperator() == DCGM_POLICY_OP_LT);
 
         // UpdatePolicyEntities
-        std::vector<dcgmGroupEntityPair_t> newEntities
-            = { { DCGM_FE_GPU, 2 }, { DCGM_FE_GPU, 3 }, { DCGM_FE_GPU, 4 }, { DCGM_FE_GPU, 5 } };
+        std::vector<DcgmPolicyEntity> newEntities = { { DCGM_FE_GPU, 2, "GPU-2" },
+                                                      { DCGM_FE_GPU, 3, "GPU-3" },
+                                                      { DCGM_FE_GPU, 4, "GPU-4" },
+                                                      { DCGM_FE_GPU, 5, "GPU-5" } };
         REQUIRE(registry.UpdatePolicyEntities(fieldId, pid, newEntities) == DCGM_ST_OK);
         policies.clear();
         (void)registry.GetAllPolicies(std::back_inserter(policies));
@@ -141,7 +145,7 @@ TEST_CASE("DcgmPolicy")
                            0.0,
                            250.0,
                            DCGM_POLICY_OP_GT,
-                           { { DCGM_FE_GPU, 0 } },
+                           { { DCGM_FE_GPU, 0, "GPU-0" } },
                            DCGM_POLICY_CHANNEL_CONSOLE,
                            DCGM_POLICY_STATE_ENABLED,
                            10);
@@ -150,7 +154,7 @@ TEST_CASE("DcgmPolicy")
                            0.0,
                            250.0,
                            DCGM_POLICY_OP_GT,
-                           { { DCGM_FE_GPU, 0 } },
+                           { { DCGM_FE_GPU, 0, "GPU-0" } },
                            DCGM_POLICY_CHANNEL_CONSOLE,
                            DCGM_POLICY_STATE_ENABLED,
                            10);
@@ -159,7 +163,7 @@ TEST_CASE("DcgmPolicy")
                            0.0,
                            100.0,
                            DCGM_POLICY_OP_EQ,
-                           { { DCGM_FE_GPU, 1 }, { DCGM_FE_GPU, 2 } },
+                           { { DCGM_FE_GPU, 1, "GPU-1" }, { DCGM_FE_GPU, 2, "GPU-2" } },
                            DCGM_POLICY_CHANNEL_CALLBACK,
                            DCGM_POLICY_STATE_DISABLED,
                            5);
@@ -177,7 +181,7 @@ TEST_CASE("DcgmPolicy")
                           0.0,
                           80.0,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           0);
@@ -195,7 +199,7 @@ TEST_CASE("DcgmPolicy")
                           0.0,
                           80.0,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           0);
@@ -235,7 +239,7 @@ TEST_CASE("DcgmPolicy")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);

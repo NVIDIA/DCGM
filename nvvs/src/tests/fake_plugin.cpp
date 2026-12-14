@@ -69,12 +69,12 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t /* handle */,
     return DCGM_ST_OK;
 }
 
-void RunTest(char const * /* testName */,
-             unsigned int /* timeout */,
-             unsigned int /* numParameters */,
-             const dcgmDiagPluginTestParameter_t * /* testParameters */,
-             dcgmDiagPluginEntityList_v1 const *entityInfo,
-             void * /* userData */)
+dcgmReturn_t RunTest(char const * /* testName */,
+                     unsigned int /* timeout */,
+                     unsigned int /* numParameters */,
+                     const dcgmDiagPluginTestParameter_t * /* testParameters */,
+                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                     void * /* userData */)
 {
     g_numGpus = 0;
     for (unsigned int i = 0; i < entityInfo->numEntities; i++)
@@ -85,12 +85,19 @@ void RunTest(char const * /* testName */,
             g_numGpus += 1;
         }
     }
+    return DCGM_ST_OK;
 }
 
-void RetrieveCustomStats(char const * /* testName */, dcgmDiagCustomStats_t * /* customStats */, void * /* userData */)
-{}
+dcgmReturn_t RetrieveCustomStats(char const * /* testName */,
+                                 dcgmDiagCustomStats_t * /* customStats */,
+                                 void * /* userData */)
+{
+    return DCGM_ST_OK;
+}
 
-void RetrieveResults(char const * /* testName */, dcgmDiagEntityResults_v2 *entityResults, void * /* userData */)
+dcgmReturn_t RetrieveResults(char const * /* testName */,
+                             dcgmDiagEntityResults_v2 *entityResults,
+                             void * /* userData */)
 {
     char *result = getenv("result");
 
@@ -117,6 +124,7 @@ void RetrieveResults(char const * /* testName */, dcgmDiagEntityResults_v2 *enti
         entityResults->info[0].entity = { .entityGroupId = DCGM_FE_GPU, .entityId = g_gpuIds[0] };
         SafeCopyTo(entityResults->info[0].msg, static_cast<char const *>("capoo"));
     }
+    return DCGM_ST_OK;
 }
 
 } // END extern "C"

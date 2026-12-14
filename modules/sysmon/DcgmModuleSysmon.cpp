@@ -257,7 +257,15 @@ dcgmReturn_t DcgmModuleSysmon::ProcessMessage(dcgm_module_command_header_t *modu
         }
         else
         {
-            retSt = (*task).get();
+            try
+            {
+                retSt = (*task).get();
+            }
+            catch (DcgmNs::VersionMismatchException const &ex)
+            {
+                log_error("Rejected Sysmon message with an unsupported version: {}", ex.what());
+                retSt = DCGM_ST_VER_MISMATCH;
+            }
         }
     }
 
@@ -1464,8 +1472,13 @@ void DcgmModuleSysmon::RecordMetrics(timelib64_t now, std::vector<dcgm_field_upd
             }
 
             case DCGM_FI_DEV_CPU_CLOCK_CURRENT:
+            case DCGM_FI_DEV_CPU_CLOCK_HERTZ:
             {
                 uint64_t value = ReadCoreSpeed(fieldToUpdate.entityGroupId, fieldToUpdate.entityId);
+                if (fieldToUpdate.fieldMeta->fieldId == DCGM_FI_DEV_CPU_CLOCK_HERTZ && !DCGM_INT64_IS_BLANK(value))
+                {
+                    value *= 1000;
+                }
                 buf.AddInt64Value(fieldToUpdate.entityGroupId,
                                   fieldToUpdate.entityId,
                                   fieldToUpdate.fieldMeta->fieldId,

@@ -84,6 +84,8 @@ def helper_collectd_basic_integration(handle, gpuIds):
     gvars['config']()
 
     assert 'init' in gvars
+    dcgm_collectd_plugin.g_dcgmHostName = test_utils.hostengine_address(
+        'localhost')
     gvars['init']()
 
     assert 'read' in gvars
@@ -124,18 +126,22 @@ def helper_collectd_config(gpuIds, config, verify_fields=True):
     gvars['config'](config)
 
     assert 'init' in gvars
+    dcgm_collectd_plugin.g_dcgmHostName = test_utils.hostengine_address(
+        'localhost')
     gvars['init']()
 
     assert 'read' in gvars
     gvars['read']()
 
-    assert 'out' in gvars
-    outDict = gvars['out']
-
     assert 'shutdown' in gvars
     gvars['shutdown']()
 
     if (verify_fields):
+        # Nothing is dispatched, so 'out' is not created, unless fields are
+        # watched. Without fields, a stale 'out' from another test may exist.
+        assert 'out' in gvars
+        outDict = gvars['out']
+
         # Verify that we can read back the fields we watch.
         fieldTags = ['sm_clock', 'memory_clock', 'video_clock']
 

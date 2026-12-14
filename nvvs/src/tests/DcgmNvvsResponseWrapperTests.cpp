@@ -81,8 +81,8 @@ template <class T>
 struct DcgmNvvsResponseWrapperTestFixture
 {
     DcgmNvvsResponseWrapperTestFixture()
-        : dcgmHandle(&dcgmOps)
-        , dcgmSystem(&dcgmOps, 0)
+        : dcgmHandle(dcgmOps)
+        , dcgmSystem(dcgmOps, 0)
     {}
 
     std::vector<std::unique_ptr<EntitySet>> CreateFakeEntitySets(std::string const &driverVersion,
@@ -96,9 +96,9 @@ struct DcgmNvvsResponseWrapperTestFixture
         for (unsigned int gpuId = 0; gpuId < gpuCount; ++gpuId)
         {
             gpuSet->AddEntityId(gpuId);
-            gpuObjs.emplace_back(new Gpu(gpuId, &dcgmOps, &dcgmHandle, &dcgmSystem));
+            gpuObjs.emplace_back(new Gpu(gpuId, dcgmOps, dcgmHandle, dcgmSystem));
 
-            dcgmDeviceAttributes_v3 attr {};
+            dcgmDeviceAttributes_v4 attr {};
             attr.identifiers.pciDeviceId = 1234;
             SafeCopyTo(attr.identifiers.uuid, fmt::format("GPU-12345678-0000-0000-0000-00000000000{}", gpuId).c_str());
             SafeCopyTo(attr.identifiers.serial, fmt::format("GPU-Serial-{}", gpuId).c_str());

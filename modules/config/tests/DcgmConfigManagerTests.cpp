@@ -15,6 +15,7 @@
  */
 
 #include <DcgmConfigManager.h>
+#include <DcgmFvBuffer.h>
 #include <catch2/catch_all.hpp>
 
 static dcgmConfig_t dcmBlankConfig(unsigned int gpuId)
@@ -26,8 +27,8 @@ static dcgmConfig_t dcmBlankConfig(unsigned int gpuId)
     config.computeMode                     = DCGM_INT32_BLANK;
     config.perfState.syncBoost             = DCGM_INT32_BLANK;
     config.perfState.targetClocks.version  = dcgmClockSet_version;
-    config.perfState.targetClocks.memClock = DCGM_INT32_BLANK;
-    config.perfState.targetClocks.smClock  = DCGM_INT32_BLANK;
+    config.perfState.targetClocks.memClock = DCGM_INT64_BLANK;
+    config.perfState.targetClocks.smClock  = DCGM_INT64_BLANK;
     config.powerLimit.type                 = DCGM_CONFIG_POWER_CAP_INDIVIDUAL;
     config.powerLimit.val                  = DCGM_INT32_BLANK;
     for (unsigned int i = 0; i < DCGM_POWER_PROFILE_ARRAY_SIZE; i++)
@@ -48,8 +49,8 @@ static void checkAllConfigFieldsBlank(dcgmConfig_t const &cfg)
 {
     CHECK(DCGM_INT32_IS_BLANK(cfg.eccMode));
     CHECK(DCGM_INT32_IS_BLANK(cfg.computeMode));
-    CHECK(DCGM_INT32_IS_BLANK(cfg.perfState.targetClocks.smClock));
-    CHECK(DCGM_INT32_IS_BLANK(cfg.perfState.targetClocks.memClock));
+    CHECK(DCGM_INT64_IS_BLANK(cfg.perfState.targetClocks.smClock));
+    CHECK(DCGM_INT64_IS_BLANK(cfg.perfState.targetClocks.memClock));
     CHECK(cfg.powerLimit.type == DCGM_CONFIG_POWER_CAP_INDIVIDUAL);
     CHECK(DCGM_INT32_IS_BLANK(cfg.powerLimit.val));
     for (unsigned int i = 0; i < DCGM_POWER_PROFILE_ARRAY_SIZE; ++i)
@@ -79,6 +80,7 @@ public:
     using DcgmConfigManager::HelperSetWorkloadPowerProfileGpu;
     using DcgmConfigManager::HelperSetWorkloadPowerProfiles;
     using DcgmConfigManager::InitAliveEntities;
+    using DcgmConfigManager::ResetConfigGpu;
     using DcgmConfigManager::SetConfigGpu;
     using DcgmConfigManager::SetSyncBoost;
 };
@@ -433,6 +435,8 @@ struct MockCore
     dcgmReturn_t setValueRet                                            = DCGM_ST_OK;
     std::unordered_map<unsigned short, dcgmReturn_t> setValueRetByField = {};
 
+    std::unordered_map<unsigned short, long long> liveValues;
+    std::vector<dcgmcm_sample_t> clockWrites;
     dcgmCoreCallbacks_t ccb {};
 
     MockCore()
@@ -478,8 +482,12 @@ struct MockCore
             case DcgmCoreReqIdCMSetValue:
             {
                 auto *msg = reinterpret_cast<dcgmCoreSetValue_t *>(req);
-                auto it   = setValueRetByField.find(static_cast<unsigned short>(msg->request.fieldId));
-                msg->ret  = (it != setValueRetByField.end()) ? it->second : setValueRet;
+                if (msg->request.fieldId == DCGM_FI_DEV_APP_MEM_CLOCK)
+                {
+                    clockWrites.push_back(*msg->request.value);
+                }
+                auto it  = setValueRetByField.find(static_cast<unsigned short>(msg->request.fieldId));
+                msg->ret = (it != setValueRetByField.end()) ? it->second : setValueRet;
                 return DCGM_ST_OK;
             }
             case DcgmCoreReqIdGMVerifyAndUpdateGroupId:
@@ -525,8 +533,21 @@ struct MockCore
                 {
                     return ret(DcgmCoreReqIdCMGetMultipleLatestLiveSamples);
                 }
-                auto *msg                   = reinterpret_cast<dcgmCoreGetMultipleLatestLiveSamples_t *>(req);
-                msg->response.bufferSize    = 0;
+                auto *msg = reinterpret_cast<dcgmCoreGetMultipleLatestLiveSamples_t *>(req);
+                DcgmFvBuffer buffer;
+                for (size_t i = 0; i < msg->request.numFieldIds; ++i)
+                {
+                    auto fieldId = msg->request.fieldIds[i];
+                    if (auto it = liveValues.find(fieldId); it != liveValues.end())
+                    {
+                        buffer.AddInt64Value(DCGM_FE_GPU, gpuIds[0], fieldId, it->second, 0, DCGM_ST_OK);
+                    }
+                }
+                buffer.GetSize(&msg->response.bufferSize, nullptr);
+                if (msg->response.bufferSize != 0)
+                {
+                    std::memcpy(msg->response.buffer, buffer.GetBuffer(), msg->response.bufferSize);
+                }
                 msg->response.dataDidNotFit = 0;
                 return DCGM_ST_OK;
             }
@@ -1032,6 +1053,146 @@ TEST_CASE("DcgmConfigManager — EnforceConfigGroup")
     }
 }
 
+TEST_CASE("DcgmConfigManager — ResetConfigGpu")
+{
+    MockCore mock;
+    DcgmConfigManagerTests mgr(mock.ccb);
+    StatusListHolder sh;
+
+    constexpr unsigned int c_gpuId     = 0; // alive GPU (matches mock.gpuIds default)
+    constexpr unsigned int c_deadGpuId = 3; // not in mock.gpuIds
+    constexpr unsigned int c_groupId   = 1;
+
+    SECTION("returns BADPARAM when gpuId >= DCGM_MAX_NUM_DEVICES")
+    {
+        const unsigned int gpuId = GENERATE(DCGM_MAX_NUM_DEVICES, DCGM_MAX_NUM_DEVICES + 1);
+        CHECK(mgr.ResetConfigGpu(gpuId, &sh.list) == DCGM_ST_BADPARAM);
+        CHECK(sh.errorCount == 1);
+        CHECK(sh.statuses[0].errorCode == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("returns GPU_IS_LOST when GPU is not in alive entities")
+    {
+        CHECK(mgr.ResetConfigGpu(c_deadGpuId, &sh.list) == DCGM_ST_GPU_IS_LOST);
+        CHECK(sh.errorCount == 1);
+        CHECK(sh.statuses[0].errorCode == DCGM_ST_GPU_IS_LOST);
+    }
+
+    SECTION("returns OK for alive GPU with no prior active config")
+    {
+        CHECK(mgr.ResetConfigGpu(c_gpuId, &sh.list) == DCGM_ST_OK);
+        CHECK(sh.errorCount == 0);
+    }
+
+    SECTION("clears a previously set active config back to blank")
+    {
+        if (!DcgmNs::Utils::IsRunningAsRoot())
+        {
+            SKIP("requires root for SetConfig to populate the active config");
+        }
+
+        dcgmConfig_t cfg = dcmBlankConfig(c_gpuId);
+        cfg.computeMode  = 1;
+        StatusListHolder setCfgSh;
+        mock.groupEntities = { { DCGM_FE_GPU, c_gpuId } };
+        mock.setValueRet   = DCGM_ST_OK;
+        REQUIRE(mgr.SetConfig(c_groupId, &cfg, &setCfgSh.list) == DCGM_ST_OK);
+        REQUIRE(mgr.HelperGetTargetConfig(c_gpuId)->computeMode == 1);
+
+        CHECK(mgr.ResetConfigGpu(c_gpuId, &sh.list) == DCGM_ST_OK);
+        CHECK(sh.errorCount == 0);
+        checkAllConfigFieldsBlank(*mgr.HelperGetTargetConfig(c_gpuId));
+    }
+}
+
+TEST_CASE("DcgmConfigManager — ResetConfig")
+{
+    MockCore mock;
+    constexpr unsigned int c_gpuId     = 0;
+    constexpr unsigned int c_gpuId2    = 1;
+    constexpr unsigned int c_deadGpuId = 5; // never in mock.gpuIds
+    mock.gpuIds                        = { c_gpuId, c_gpuId2 };
+    DcgmConfigManagerTests mgr(mock.ccb);
+    StatusListHolder sh;
+
+    constexpr unsigned int c_groupId = 1;
+
+    SECTION("returns error propagated from GetGroupEntities failure")
+    {
+        mock.subCommandRet[DcgmCoreReqIdGMGetGroupEntities] = DCGM_ST_BADPARAM;
+        CHECK(mgr.ResetConfig(c_groupId, &sh.list) == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("returns NOT_CONFIGURED when all entities are non-GPU types")
+    {
+        mock.groupEntities = { { DCGM_FE_SWITCH, 0 } };
+        CHECK(mgr.ResetConfig(c_groupId, &sh.list) == DCGM_ST_NOT_CONFIGURED);
+    }
+
+    SECTION("returns NOT_CONFIGURED when entity list is empty")
+    {
+        mock.groupEntities = {};
+        CHECK(mgr.ResetConfig(c_groupId, &sh.list) == DCGM_ST_NOT_CONFIGURED);
+    }
+
+    SECTION("returns GPU_IS_LOST when the only GPU in the group is not alive")
+    {
+        mock.groupEntities = { { DCGM_FE_GPU, c_deadGpuId } };
+        CHECK(mgr.ResetConfig(c_groupId, &sh.list) == DCGM_ST_GPU_IS_LOST);
+        CHECK(sh.errorCount == 1);
+        CHECK(sh.statuses[0].errorCode == DCGM_ST_GPU_IS_LOST);
+    }
+
+    SECTION("returns consistent GPU_IS_LOST when one of several GPUs is not alive")
+    {
+        mock.groupEntities = { { DCGM_FE_GPU, c_gpuId }, { DCGM_FE_GPU, c_deadGpuId } };
+        CHECK(mgr.ResetConfig(c_groupId, &sh.list) == DCGM_ST_GPU_IS_LOST);
+        CHECK(sh.errorCount == 1);
+        CHECK(sh.statuses[0].errorCode == DCGM_ST_GPU_IS_LOST);
+    }
+
+    SECTION("returns OK and clears the target config for every alive GPU in the group")
+    {
+        if (!DcgmNs::Utils::IsRunningAsRoot())
+        {
+            SKIP("requires root for SetConfig to populate the active config");
+        }
+
+        dcgmConfig_t cfg = dcmBlankConfig(c_gpuId);
+        cfg.computeMode  = 1;
+        StatusListHolder setCfgSh;
+        mock.groupEntities = { { DCGM_FE_GPU, c_gpuId }, { DCGM_FE_GPU, c_gpuId2 } };
+        mock.setValueRet   = DCGM_ST_OK;
+        REQUIRE(mgr.SetConfig(c_groupId, &cfg, &setCfgSh.list) == DCGM_ST_OK);
+        REQUIRE(mgr.HelperGetTargetConfig(c_gpuId)->computeMode == 1);
+        REQUIRE(mgr.HelperGetTargetConfig(c_gpuId2)->computeMode == 1);
+
+        CHECK(mgr.ResetConfig(c_groupId, &sh.list) == DCGM_ST_OK);
+        CHECK(sh.errorCount == 0);
+        checkAllConfigFieldsBlank(*mgr.HelperGetTargetConfig(c_gpuId));
+        checkAllConfigFieldsBlank(*mgr.HelperGetTargetConfig(c_gpuId2));
+    }
+
+    SECTION("ignores non-GPU entities and resets only the GPU entities in a mixed group")
+    {
+        if (!DcgmNs::Utils::IsRunningAsRoot())
+        {
+            SKIP("requires root for SetConfig to populate the active config");
+        }
+
+        dcgmConfig_t cfg = dcmBlankConfig(c_gpuId);
+        cfg.computeMode  = 1;
+        StatusListHolder setCfgSh;
+        mock.groupEntities = { { DCGM_FE_GPU, c_gpuId }, { DCGM_FE_SWITCH, 0 } };
+        mock.setValueRet   = DCGM_ST_OK;
+        REQUIRE(mgr.SetConfig(c_groupId, &cfg, &setCfgSh.list) == DCGM_ST_OK);
+
+        CHECK(mgr.ResetConfig(c_groupId, &sh.list) == DCGM_ST_OK);
+        CHECK(sh.errorCount == 0);
+        checkAllConfigFieldsBlank(*mgr.HelperGetTargetConfig(c_gpuId));
+    }
+}
+
 TEST_CASE("DcgmConfigManager — SetWorkloadPowerProfile")
 {
     MockCore mock;
@@ -1303,8 +1464,8 @@ TEST_CASE("DcgmConfigManager — protected methods")
         constexpr int c_eccEnabled        = 1;
         constexpr unsigned int c_powerNew = 200;
         constexpr unsigned int c_powerOld = 150;
-        constexpr unsigned int c_memClock = 800;
-        constexpr unsigned int c_smClock  = 1200;
+        constexpr long long c_memClock    = 800LL * 1000000;
+        constexpr long long c_smClock     = 1200LL * 1000000;
         constexpr int c_syncBoostEnabled  = 1;
 
         // Allocate target config for c_gpuId and keep a pointer for assertions
@@ -1346,7 +1507,7 @@ TEST_CASE("DcgmConfigManager — protected methods")
         {
             setCfg.perfState.targetClocks.memClock = c_memClock;
             setCfg.perfState.targetClocks.smClock  = c_smClock;
-            mgr.HelperMergeTargetConfiguration(c_gpuId, DCGM_FI_DEV_APP_MEM_CLOCK, &setCfg);
+            mgr.HelperMergeTargetConfiguration(c_gpuId, DCGM_FI_DEV_MEMORY_APP_CLOCK_HERTZ, &setCfg);
             CHECK(targetCfg->perfState.targetClocks.memClock == c_memClock);
             CHECK(targetCfg->perfState.targetClocks.smClock == c_smClock);
         }
@@ -1476,9 +1637,9 @@ TEST_CASE("DcgmConfigManager — protected methods")
 
     SECTION("HelperSetPerfState")
     {
-        constexpr unsigned int c_memClock = 800;
-        constexpr unsigned int c_smClock  = 1200;
-        dcgmConfig_t setCfg               = dcmBlankConfig(c_gpuId);
+        constexpr long long c_memClock = 800LL * 1000000;
+        constexpr long long c_smClock  = 1200LL * 1000000;
+        dcgmConfig_t setCfg            = dcmBlankConfig(c_gpuId);
 
         SECTION("both clocks BLANK — returns OK, no SetValue")
         {
@@ -1530,6 +1691,31 @@ TEST_CASE("DcgmConfigManager — protected methods")
             mock.setValueRetByField[DCGM_FI_DEV_CLOCKS_AUTOBOOST_MODE] = DCGM_ST_OK;
             CHECK(mgr.HelperSetPerfState(c_gpuId, &setCfg) == DCGM_ST_OK);
             CHECK(mgr.GetClocksConfigured() == 1);
+            REQUIRE(mock.clockWrites.size() == 1);
+            CHECK(mock.clockWrites[0].val.i64 == c_memClock / 1000000);
+            CHECK(mock.clockWrites[0].val2.i64 == c_smClock / 1000000);
+        }
+
+        SECTION("clock sentinels are preserved at the MHz device boundary")
+        {
+            auto sentinel = GENERATE(
+                DCGM_INT64_BLANK, DCGM_INT64_NOT_FOUND, DCGM_INT64_NOT_SUPPORTED, DCGM_INT64_NOT_PERMISSIONED);
+            setCfg.perfState.targetClocks.memClock = c_memClock;
+            setCfg.perfState.targetClocks.smClock  = sentinel;
+            REQUIRE(mgr.HelperSetPerfState(c_gpuId, &setCfg) == DCGM_ST_OK);
+            REQUIRE(mock.clockWrites.size() == 1);
+            CHECK(mock.clockWrites[0].val.i64 == c_memClock / 1000000);
+            CHECK(mock.clockWrites[0].val2.i64 == sentinel);
+        }
+
+        SECTION("unrepresentable Hz clocks are rejected before device writes")
+        {
+            auto clock       = GENERATE(-1LL, 1LL, 1500000001LL, static_cast<long long>(DCGM_INT32_BLANK) * 1000000);
+            auto memoryClock = GENERATE(false, true);
+            setCfg.perfState.targetClocks.memClock = memoryClock ? clock : c_memClock;
+            setCfg.perfState.targetClocks.smClock  = memoryClock ? c_smClock : clock;
+            CHECK(mgr.HelperSetPerfState(c_gpuId, &setCfg) == DCGM_ST_BADPARAM);
+            CHECK(mock.clockWrites.empty());
         }
 
         SECTION("fixed clock path — APP_MEM_CLOCK OK, AUTOBOOST NOT_SUPPORTED — returns OK")
@@ -1715,6 +1901,17 @@ TEST_CASE("DcgmConfigManager — protected methods")
             // Detach all GPUs so the alive-entity check inside GetCurrentConfigGpu fails
             REQUIRE(mgr.DetachGpus() == DCGM_ST_OK);
             CHECK(mgr.GetCurrentConfigGpu(c_gpuId, &config) == DCGM_ST_GPU_IS_LOST);
+        }
+
+        SECTION("replacement clock fields return Hz values and sentinels unchanged")
+        {
+            auto clock = GENERATE(5100000000LL, DCGM_INT64_BLANK, DCGM_INT64_NOT_SUPPORTED);
+            mock.liveValues
+                = { { DCGM_FI_DEV_MEMORY_APP_CLOCK_HERTZ, clock }, { DCGM_FI_DEV_SM_APP_CLOCK_HERTZ, clock } };
+            REQUIRE(mgr.GetCurrentConfigGpu(c_gpuId, &config) == DCGM_ST_OK);
+            CHECK(config.version == dcgmConfig_version);
+            CHECK(config.perfState.targetClocks.memClock == clock);
+            CHECK(config.perfState.targetClocks.smClock == clock);
         }
 
         SECTION("empty fv buffer — returns OK with all-blank fields and correct gpuId")

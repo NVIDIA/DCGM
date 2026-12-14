@@ -14,14 +14,21 @@
  * limitations under the License.
  */
 
+#include <DcgmDiagResponseWrapper.h>
 #include <DcgmModuleDiag.h>
+#include <DcgmStringHelpers.h>
+#include <ScopedEnvVars.hpp>
+#include <TempDir.hpp>
+#include <dcgm_core_communication.h>
+#include <dcgm_core_structs.h>
 
 #include "DiagResourceReservationTestHelpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <cstring>
 #include <memory>
-#include <string>
 
 extern "C" DCGM_PUBLIC_API DcgmModule *dcgm_alloc_module_instance(dcgmCoreCallbacks_t *dcc);
 extern "C" DCGM_PUBLIC_API void dcgm_free_module_instance(DcgmModule *freeMe);
@@ -52,16 +59,162 @@ void PopulateCoreHeader(dcgm_module_command_header_t &header, unsigned int subCo
     header.version    = version;
 }
 
-void PopulateNoOpRunMessage(dcgm_diag_msg_run_v12 &msg, unsigned int msgVersion)
+template <typename T>
+struct RunDiagVersion;
+
+template <>
+struct RunDiagVersion<dcgmRunDiag_v12>
+{
+    static constexpr unsigned int value = dcgmRunDiag_version12;
+};
+
+template <>
+struct RunDiagVersion<dcgmRunDiag_v10>
+{
+    static constexpr unsigned int value = dcgmRunDiag_version10;
+};
+
+template <>
+struct RunDiagVersion<dcgmRunDiag_v9>
+{
+    static constexpr unsigned int value = dcgmRunDiag_version9;
+};
+
+template <>
+struct RunDiagVersion<dcgmRunDiag_v8>
+{
+    static constexpr unsigned int value = dcgmRunDiag_version8;
+};
+
+template <>
+struct RunDiagVersion<dcgmRunDiag_v7>
+{
+    static constexpr unsigned int value = dcgmRunDiag_version7;
+};
+
+template <typename T>
+void PopulateNoOpRunDiag(T &runDiag)
+{
+    runDiag.version  = RunDiagVersion<T>::value;
+    runDiag.groupId  = DCGM_GROUP_NULL;
+    runDiag.validate = DCGM_POLICY_VALID_NONE;
+}
+
+template <typename Msg>
+void PopulateNoOpRunMessage(Msg &msg, unsigned int msgVersion)
 {
     PopulateDiagHeader(msg.header, DCGM_DIAG_SR_RUN, msgVersion);
-    msg.action           = DCGM_POLICY_ACTION_NONE;
-    msg.runDiag.version  = dcgmRunDiag_version10;
-    msg.runDiag.groupId  = DCGM_GROUP_NULL;
-    msg.runDiag.validate = DCGM_POLICY_VALID_NONE;
+    msg.action = DCGM_POLICY_ACTION_NONE;
+    PopulateNoOpRunDiag(msg.runDiag);
+}
+
+template <typename Msg>
+dcgmReturn_t ProcessNoOpRunMessage(DcgmModuleDiag &diagModule, unsigned int msgVersion)
+{
+    auto msg = std::make_unique<Msg>();
+    PopulateNoOpRunMessage(*msg, msgVersion);
+    return diagModule.ProcessMessage(&msg->header);
 }
 
 } //namespace
+
+class DcgmModuleDiagStaleResponseTestFixture
+{
+protected:
+    TempDir tempDir                 = TempDir::Random("diag-stale-");
+    unsigned int profileLookupCalls = 0;
+    dcgmReturn_t reservationStatus  = DCGM_ST_OK;
+    dcgmCoreCallbacks_t callbacks {
+        .version  = dcgmCoreCallbacks_version,
+        .postfunc = [](dcgm_module_command_header_t *header, void *poster) -> dcgmReturn_t {
+            auto &fixture = *static_cast<DcgmModuleDiagStaleResponseTestFixture *>(poster);
+            if (header->subCommand == DcgmCoreReqIdGetConfiguredLogFilePath)
+            {
+                auto &query = *std::bit_cast<dcgmCoreGetConfiguredLogFilePath_v1 *>(header);
+                SafeCopyTo(query.logFile, (fixture.tempDir.Path() / "hostengine.log").c_str());
+                return DCGM_ST_OK;
+            }
+            if (header->subCommand == DcgmCoreReqGetServiceAccount)
+            {
+                return DCGM_ST_OK;
+            }
+            if (header->subCommand == DcgmCoreReqIdResourceReserve)
+            {
+                auto &request          = *reinterpret_cast<dcgmCoreResourceReserve_t *>(header);
+                request.response.ret   = fixture.reservationStatus;
+                request.response.token = 4242;
+                return DCGM_ST_OK;
+            }
+            if (header->subCommand == DcgmCoreReqIdResourceFree)
+            {
+                reinterpret_cast<dcgmCoreResourceFree_t *>(header)->ret = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            if (header->subCommand == DcgmCoreReqPopulateMigHierarchy)
+            {
+                auto &query                     = *reinterpret_cast<dcgmCoreGetGpuInstanceHierarchy_t *>(header);
+                query.response.count            = 1;
+                auto &instance                  = query.response.entityList[0];
+                instance.entity.entityGroupId   = DCGM_FE_GPU_I;
+                instance.entity.entityId        = 100;
+                instance.parent.entityGroupId   = DCGM_FE_GPU;
+                instance.parent.entityId        = 0;
+                instance.info.nvmlProfileSlices = 1;
+                return DCGM_ST_OK;
+            }
+            if (header->subCommand == DcgmCoreReqIdSendModuleCommand)
+            {
+                ++fixture.profileLookupCalls;
+                auto &request  = *reinterpret_cast<dcgmCoreSendModuleCommand_t *>(header);
+                auto &message  = *reinterpret_cast<dcgm_core_msg_get_full_gpu_mig_profile_names_v1 *>(request.command);
+                message.cmdRet = DCGM_ST_OK;
+                message.profiles.count             = 1;
+                message.profiles.fullGpuSliceCount = 7;
+                SafeCopyTo(message.profiles.names[0], "MIG 7g.80gb");
+                request.response = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            return DCGM_ST_NOT_SUPPORTED;
+        },
+        .poster     = this,
+        .loggerfunc = [](void const *) {}
+    };
+    DcgmModuleDiag module { callbacks };
+    std::unique_ptr<dcgm_diag_msg_run_v12> message = std::make_unique<dcgm_diag_msg_run_v12>();
+    DcgmDiagResponseWrapper response;
+    std::string const original = "GPU 0's MIG configuration is incompatible with the diagnostic because it prevents "
+                                 "access to the entire GPU.";
+
+    DcgmModuleDiagStaleResponseTestFixture()
+    {
+        PopulateNoOpRunMessage(*message, dcgm_diag_msg_run_version12);
+        REQUIRE(response.SetVersion(&message->diagResponse) == DCGM_ST_OK);
+        response.RecordSystemError(original);
+    }
+};
+
+SCENARIO_METHOD(DcgmModuleDiagStaleResponseTestFixture,
+                "DcgmModuleDiag: preserves seeded errors when the current request produces no response")
+{
+    dcgmReturn_t expected = DCGM_ST_OK;
+    SECTION("a no-op request")
+    {}
+    SECTION("resource reservation fails")
+    {
+        reservationStatus = DCGM_ST_IN_USE;
+        expected          = DCGM_ST_IN_USE;
+    }
+    SECTION("entity parsing fails before NVVS runs")
+    {
+        message->runDiag.validate = DCGM_POLICY_VALID_SV_SHORT;
+        SafeCopyTo(message->runDiag.entityIds, "invalid");
+        expected = DCGM_ST_BADPARAM;
+    }
+    auto const result = module.ProcessMessage(&message->header);
+    CHECK(result == expected);
+    CHECK(response.GetSystemErr() == original);
+    CHECK(profileLookupCalls == 0);
+}
 
 TEST_CASE("DcgmModuleDiag::ProcessMessage rejects null moduleCommand")
 {
@@ -145,120 +298,174 @@ TEST_CASE("DcgmModuleDiag::ProcessMessage handles routing and pause branches")
             CHECK(result == DCGM_ST_PAUSED);
         }
     }
-}
 
-TEST_CASE("DcgmModuleDiag::ProcessMessage rejects all prior run versions")
-{
-    auto dcc = MakeCallbacks();
-    DcgmModuleDiag diagModule(dcc);
 
-    for (auto const version : { dcgm_diag_msg_run_version5,
-                                dcgm_diag_msg_run_version6,
-                                dcgm_diag_msg_run_version7,
-                                dcgm_diag_msg_run_version8,
-                                dcgm_diag_msg_run_version9,
-                                dcgm_diag_msg_run_version10,
-                                dcgm_diag_msg_run_version11,
-                                dcgm_diag_msg_run_version12 })
+    SECTION("pause resume can re-enable run routing")
     {
-        auto const wireVersion = version >> 24U;
-        CAPTURE(wireVersion);
-        dcgm_module_command_header_t header {};
-        PopulateDiagHeader(header, DCGM_DIAG_SR_RUN, version);
-        auto const result = diagModule.ProcessMessage(&header);
-        CHECK(result == DCGM_ST_VER_MISMATCH);
+        dcgm_core_msg_pause_resume_t pauseMsg {};
+        PopulateCoreHeader(pauseMsg.header, DCGM_CORE_SR_PAUSE_RESUME, dcgm_core_msg_pause_resume_version);
+        pauseMsg.pause = true;
+
+        dcgm_core_msg_pause_resume_t resumeMsg {};
+        PopulateCoreHeader(resumeMsg.header, DCGM_CORE_SR_PAUSE_RESUME, dcgm_core_msg_pause_resume_version);
+        resumeMsg.pause = false;
+
+        REQUIRE(diagModule.ProcessMessage(&pauseMsg.header) == DCGM_ST_OK);
+        REQUIRE(diagModule.ProcessMessage(&resumeMsg.header) == DCGM_ST_OK);
+
+        dcgm_module_command_header_t runHeader {};
+        PopulateDiagHeader(runHeader, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version - 1);
+
+        CHECK(diagModule.ProcessMessage(&runHeader) == DCGM_ST_VER_MISMATCH);
+    }
+
+    SECTION("core lifecycle messages are accepted without a running diagnostic")
+    {
+        dcgm_core_msg_client_disconnect_t disconnect {};
+        PopulateCoreHeader(disconnect.header, DCGM_CORE_SR_CLIENT_DISCONNECT, dcgm_core_msg_client_disconnect_version);
+        disconnect.connectionId = 7;
+
+        dcgm_core_msg_attach_gpus_t attach {};
+        PopulateCoreHeader(attach.header, DCGM_CORE_SR_ATTACH_GPUS, dcgm_core_msg_attach_gpus_version);
+
+        dcgm_core_msg_detach_gpus_t detach {};
+        PopulateCoreHeader(detach.header, DCGM_CORE_SR_DETACH_GPUS, dcgm_core_msg_detach_gpus_version);
+
+        CHECK(diagModule.ProcessMessage(&disconnect.header) == DCGM_ST_OK);
+        CHECK(diagModule.ProcessMessage(&attach.header) == DCGM_ST_OK);
+        CHECK(diagModule.ProcessMessage(&detach.header) == DCGM_ST_OK);
+    }
+
+    SECTION("heartbeat and stop messages are no-ops when no diagnostic is registered")
+    {
+        dcgm_core_msg_diag_send_heartbeat_t heartbeat {};
+        PopulateDiagHeader(heartbeat.header, DCGM_DIAG_SR_SEND_HEARTBEAT, dcgm_core_msg_diag_send_heartbeat_version);
+        heartbeat.header.connectionId = 9;
+
+        dcgm_diag_msg_stop_t stop {};
+        PopulateDiagHeader(stop.header, DCGM_DIAG_SR_STOP, dcgm_diag_msg_stop_version);
+
+        CHECK(diagModule.ProcessMessage(&heartbeat.header) == DCGM_ST_OK);
+        CHECK(diagModule.ProcessMessage(&stop.header) == DCGM_ST_OK);
+    }
+
+    SECTION("logging severity notifications are routed as accepted core messages")
+    {
+        dcgm_core_msg_logging_changed_t logging {};
+        PopulateCoreHeader(logging.header, DCGM_CORE_SR_LOGGING_CHANGED, dcgm_core_msg_logging_changed_version);
+
+        CHECK(diagModule.ProcessMessage(&logging.header) == DCGM_ST_OK);
     }
 }
 
-TEST_CASE("DcgmModuleDiag::ProcessMessage accepts a current no-op run request")
+TEST_CASE("DcgmModuleDiag::ProcessMessage rejects unsupported run version")
 {
     auto dcc = MakeCallbacks();
     DcgmModuleDiag diagModule(dcc);
 
-    WHEN("a version 13 no-op run command is processed")
+    dcgm_module_command_header_t header {};
+    PopulateDiagHeader(header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version - 1);
+
+    WHEN("a run command has an unsupported version")
     {
-        auto msg = std::make_unique<dcgm_diag_msg_run_v12>();
-        PopulateNoOpRunMessage(*msg, dcgm_diag_msg_run_version13);
-        auto const result = diagModule.ProcessMessage(&msg->header);
+        auto const result = diagModule.ProcessMessage(&header);
+
+        THEN("version mismatch is returned")
+        {
+            CHECK(result == DCGM_ST_VER_MISMATCH);
+        }
+    }
+}
+
+TEST_CASE("DcgmModuleDiag::ProcessMessage routes no-op run requests for supported versions")
+{
+    auto dcc = MakeCallbacks();
+    DcgmModuleDiag diagModule(dcc);
+
+    // This covers supported-version routing through ProcessRun(). Conversion correctness needs an
+    // interceptable DcgmDiagManager path because ProcessRun() passes upgraded requests internally.
+    WHEN("a version 14 no-op run command is processed")
+    {
+        CHECK(ProcessNoOpRunMessage<dcgm_diag_msg_run_v14>(diagModule, dcgm_diag_msg_run_version14) == DCGM_ST_OK);
+    }
+
+    WHEN("a version 12 no-op run command is processed")
+    {
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v12>(diagModule, dcgm_diag_msg_run_version12);
+
         THEN("the no-op request succeeds")
         {
             CHECK(result == DCGM_ST_OK);
         }
     }
-}
 
-SCENARIO("DcgmModuleDiag: new run messages reject path components in debug log filenames")
-{
-    unsigned int logPathQueries = 0;
-    auto dcc                    = MakeCallbacks();
-    dcc.poster                  = &logPathQueries;
-    dcc.postfunc                = [](dcgm_module_command_header_t *header, void *poster) -> dcgmReturn_t {
-        if (header->subCommand == DcgmCoreReqIdGetConfiguredLogFilePath)
-        {
-            ++*static_cast<unsigned int *>(poster);
-            return DCGM_ST_NOT_SUPPORTED;
-        }
-        return DCGM_ST_OK;
-    };
-    DcgmModuleDiag diagModule(dcc);
-    auto msg = std::make_unique<dcgm_diag_msg_run_v12>();
-    PopulateNoOpRunMessage(*msg, dcgm_diag_msg_run_version13);
-    WHEN("a filename with path components is processed")
+    WHEN("a version 11 no-op run command is processed")
     {
-        SafeCopyTo(msg->runDiag.debugLogFile, "../escape.log");
-        auto const result = diagModule.ProcessMessage(&msg->header);
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v11>(diagModule, dcgm_diag_msg_run_version11);
 
-        THEN("the filename is rejected")
-        {
-            CHECK(result == DCGM_ST_BADPARAM);
-            CHECK(logPathQueries == 0);
-        }
-    }
-    WHEN("a valid filename is processed")
-    {
-        SafeCopyTo(msg->runDiag.debugLogFile, "safe.log");
-        auto const result = diagModule.ProcessMessage(&msg->header);
-        THEN("the configured-path query failure is propagated")
-        {
-            CHECK(result == DCGM_ST_NOT_SUPPORTED);
-            CHECK(logPathQueries == 1);
-        }
-    }
-    WHEN("the console logging sentinel is processed")
-    {
-        SafeCopyTo(msg->runDiag.debugLogFile, "-");
-        auto const result = diagModule.ProcessMessage(&msg->header);
-        THEN("the request succeeds without querying the configured log path")
+        THEN("the no-op request succeeds")
         {
             CHECK(result == DCGM_ST_OK);
-            CHECK(logPathQueries == 0);
         }
     }
-    WHEN("a value resembling the console sentinel is processed")
-    {
-        for (auto const *filename : { "--", "-file.log", "-/file.log", "./-", "/tmp/-" })
-        {
-            CAPTURE(filename);
-            SafeCopyTo(msg->runDiag.debugLogFile, filename);
-            CHECK(diagModule.ProcessMessage(&msg->header) == DCGM_ST_BADPARAM);
-            CHECK(logPathQueries == 0);
-        }
-    }
-}
 
-SCENARIO("DcgmModuleDiag: older run messages are rejected")
-{
-    auto dcc = MakeCallbacks();
-    DcgmModuleDiag diagModule(dcc);
-    for (auto const *filename : { "safe.log", "/tmp/legacy.log" })
+    WHEN("a version 10 no-op run command is processed")
     {
-        auto msg = std::make_unique<dcgm_diag_msg_run_v12>();
-        PopulateNoOpRunMessage(*msg, dcgm_diag_msg_run_version12);
-        SafeCopyTo(msg->runDiag.debugLogFile, filename);
-        auto const result = diagModule.ProcessMessage(&msg->header);
-        DYNAMIC_SECTION("version 12 with filename " << filename)
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v10>(diagModule, dcgm_diag_msg_run_version10);
+
+        THEN("the no-op request succeeds")
         {
-            CHECK(result == DCGM_ST_VER_MISMATCH);
+            CHECK(result == DCGM_ST_OK);
+        }
+    }
+
+    WHEN("a version 9 no-op run command is processed")
+    {
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v9>(diagModule, dcgm_diag_msg_run_version9);
+
+        THEN("the no-op request succeeds")
+        {
+            CHECK(result == DCGM_ST_OK);
+        }
+    }
+
+    WHEN("a version 8 no-op run command is processed")
+    {
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v8>(diagModule, dcgm_diag_msg_run_version8);
+
+        THEN("the no-op request succeeds")
+        {
+            CHECK(result == DCGM_ST_OK);
+        }
+    }
+
+    WHEN("a version 7 no-op run command is processed")
+    {
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v7>(diagModule, dcgm_diag_msg_run_version7);
+
+        THEN("the no-op request succeeds")
+        {
+            CHECK(result == DCGM_ST_OK);
+        }
+    }
+
+    WHEN("a version 6 no-op run command is processed")
+    {
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v6>(diagModule, dcgm_diag_msg_run_version6);
+
+        THEN("the no-op request succeeds")
+        {
+            CHECK(result == DCGM_ST_OK);
+        }
+    }
+
+    WHEN("a version 5 no-op run command is processed")
+    {
+        auto const result = ProcessNoOpRunMessage<dcgm_diag_msg_run_v5>(diagModule, dcgm_diag_msg_run_version5);
+
+        THEN("the no-op request succeeds")
+        {
+            CHECK(result == DCGM_ST_OK);
         }
     }
 }
@@ -409,15 +616,505 @@ TEST_CASE("DcgmModuleDiag C API process wrapper handles bad inputs and dispatche
     }
 }
 
-SCENARIO("DcgmModuleDiag current run wire version propagates diagnostic resource reservation failures")
+SCENARIO("DcgmModuleDiag supported run wire versions propagate diagnostic resource reservation failures")
 {
     DcgmNs::Tests::ResourceReservationContext context;
     auto dcc = DcgmNs::Tests::MakeResourceReservationCallbacks(context);
     DcgmModuleDiag diagModule(dcc);
-    auto msg = std::make_unique<dcgm_diag_msg_run_v12>();
-    PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version13);
 
-    CHECK(diagModule.ProcessMessage(&msg->header) == DCGM_ST_IN_USE);
-    CHECK(context.reserveCalls == 1);
-    CHECK(context.freeCalls == 0);
+    auto checkRunRequest = [&](dcgm_module_command_header_t &header) {
+        header.connectionId = 17;
+
+        auto const ret = diagModule.ProcessMessage(&header);
+
+        CHECK(ret == DCGM_ST_IN_USE);
+        CHECK(context.reserveCalls == 1);
+        CHECK(context.freeCalls == 0);
+        CHECK(header.moduleId == DcgmModuleIdDiag);
+        CHECK(header.subCommand == DCGM_DIAG_SR_RUN);
+        CHECK(header.connectionId == 17);
+    };
+
+    SECTION("latest v12 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v12>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version12);
+
+        checkRunRequest(msg->header);
+    }
+
+    SECTION("v11 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v11>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version11);
+
+        checkRunRequest(msg->header);
+    }
+
+    SECTION("v10 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v10>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version10);
+
+        checkRunRequest(msg->header);
+    }
+
+    SECTION("v9 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v9>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version9);
+
+        checkRunRequest(msg->header);
+    }
+
+    SECTION("v8 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v8>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version8);
+
+        checkRunRequest(msg->header);
+    }
+
+    SECTION("v7 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v7>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version7);
+
+        checkRunRequest(msg->header);
+    }
+
+    SECTION("v6 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v6>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version6);
+
+        checkRunRequest(msg->header);
+    }
+
+    SECTION("v5 run message")
+    {
+        auto msg = std::make_unique<dcgm_diag_msg_run_v5>();
+        PopulateDiagHeader(msg->header, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version5);
+
+        checkRunRequest(msg->header);
+    }
+}
+
+class DcgmModuleDiagTestFixture
+{
+protected:
+    dcgmCoreCallbacks_t callbacks = MakeCallbacks();
+    DcgmModuleDiag diagModule { callbacks };
+};
+
+SCENARIO_METHOD(DcgmModuleDiagTestFixture, "DcgmModuleDiag: run requests reject unsupported wire versions")
+{
+    GIVEN("run messages whose versions do not map to any supported legacy payload")
+    {
+        auto const version = GENERATE(0U, dcgm_diag_msg_run_version14 - 1, dcgm_diag_msg_run_version14 + 1);
+        CAPTURE(version);
+
+        dcgm_module_command_header_t header {};
+        PopulateDiagHeader(header, DCGM_DIAG_SR_RUN, version);
+        header.connectionId = 11;
+
+        WHEN("the message is routed through ProcessMessage")
+        {
+            auto const ret = diagModule.ProcessMessage(&header);
+
+            THEN("the version mismatch is observable and the header is otherwise left intact")
+            {
+                CHECK(ret == DCGM_ST_VER_MISMATCH);
+                CHECK(header.moduleId == DcgmModuleIdDiag);
+                CHECK(header.subCommand == DCGM_DIAG_SR_RUN);
+                CHECK(header.connectionId == 11);
+            }
+        }
+    }
+}
+
+class DcgmModuleDiagLogFilenameTestFixture
+{
+protected:
+    ScopedEnvVars environment { "NVVS_BIN_PATH", std::nullopt };
+    DcgmNs::Tests::ResourceReservationContext reservation;
+    TempDir tempDir                      = TempDir::Random("diag-log-");
+    std::filesystem::path statsDirectory = tempDir.Path() / "nvvs";
+    std::string configuredLogFile        = (tempDir.Path() / "hostengine.log").string();
+    dcgmReturn_t logPathStatus           = DCGM_ST_OK;
+    dcgmReturn_t serviceAccountStatus    = DCGM_ST_OK;
+    std::string requestedStatsPath;
+    dcgmCoreCallbacks_t callbacks { .version  = dcgmCoreCallbacks_version,
+                                    .postfunc = [](dcgm_module_command_header_t *header, void *poster) -> dcgmReturn_t {
+                                        auto &fixture = *static_cast<DcgmModuleDiagLogFilenameTestFixture *>(poster);
+                                        if (header->subCommand == DcgmCoreReqIdGetConfiguredLogFilePath)
+                                        {
+                                            auto &query = *std::bit_cast<dcgmCoreGetConfiguredLogFilePath_v1 *>(header);
+                                            SafeCopyTo(query.logFile, fixture.configuredLogFile.c_str());
+                                            return fixture.logPathStatus;
+                                        }
+                                        if (header->subCommand == DcgmCoreReqGetServiceAccount)
+                                        {
+                                            return fixture.serviceAccountStatus;
+                                        }
+                                        auto const callbacks
+                                            = DcgmNs::Tests::MakeResourceReservationCallbacks(fixture.reservation);
+                                        return callbacks.postfunc(header, callbacks.poster);
+                                    },
+                                    .poster     = this,
+                                    .loggerfunc = [](void const *) {} };
+    DcgmModuleDiag module { callbacks };
+
+    template <typename Message>
+    dcgmReturn_t Process(unsigned int wireVersion, std::string const &filename, unsigned int requestVersion = 0)
+    {
+        auto message = std::make_unique<Message>();
+        PopulateNoOpRunMessage(*message, MAKE_DCGM_VERSION(Message, wireVersion));
+        if (wireVersion == 13)
+        {
+            message->runDiag.version = dcgmRunDiag_version11;
+        }
+        if (requestVersion != 0)
+        {
+            message->runDiag.version = requestVersion;
+        }
+        message->header.length             = sizeof(Message);
+        unsigned int const responseVersion = wireVersion <= 7    ? wireVersion + 2
+                                             : wireVersion <= 9  ? 10
+                                             : wireVersion <= 11 ? 11
+                                                                 : 12;
+        message->diagResponse.version      = MAKE_DCGM_VERSION(decltype(message->diagResponse), responseVersion);
+        message->runDiag.validate          = DCGM_POLICY_VALID_SV_SHORT;
+        REQUIRE(filename.size() <= sizeof(message->runDiag.debugLogFile));
+        std::memcpy(message->runDiag.debugLogFile, filename.data(), filename.size());
+        if constexpr (requires { message->runDiag.statsPath; })
+        {
+            SafeCopyTo(message->runDiag.statsPath, requestedStatsPath.c_str());
+        }
+        return module.ProcessMessage(&message->header);
+    }
+
+    dcgmReturn_t Process(unsigned int wireVersion, std::string const &filename)
+    {
+        switch (wireVersion)
+        {
+            case 5:
+                return Process<dcgm_diag_msg_run_v5>(wireVersion, filename);
+            case 6:
+                return Process<dcgm_diag_msg_run_v6>(wireVersion, filename);
+            case 7:
+                return Process<dcgm_diag_msg_run_v7>(wireVersion, filename);
+            case 8:
+                return Process<dcgm_diag_msg_run_v8>(wireVersion, filename);
+            case 9:
+                return Process<dcgm_diag_msg_run_v9>(wireVersion, filename);
+            case 10:
+                return Process<dcgm_diag_msg_run_v10>(wireVersion, filename);
+            case 11:
+                return Process<dcgm_diag_msg_run_v11>(wireVersion, filename);
+            case 12:
+            case 13:
+                return Process<dcgm_diag_msg_run_v12>(wireVersion, filename);
+            case 14:
+                return Process<dcgm_diag_msg_run_v14>(wireVersion, filename);
+            default:
+                FAIL("Unexpected diagnostic wire version");
+                return DCGM_ST_GENERIC_ERROR;
+        }
+    }
+};
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: supported wire versions reject log paths before resource reservation",
+                "[diag][log-filename]")
+{
+    auto const wireVersion = GENERATE(5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U);
+    auto const filename    = GENERATE("/tmp/diag.log",
+                                      "../diag.log",
+                                      "./diag.log",
+                                      "subdir/diag.log",
+                                      "subdir/../diag.log",
+                                      "subdir\\diag.log",
+                                      ".",
+                                      "..");
+    CAPTURE(wireVersion, filename);
+
+    auto const result = Process(wireVersion, filename);
+
+    CHECK(result == DCGM_ST_BADPARAM);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(reservation.freeCalls == 0);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: supported wire versions preserve empty log filename requests",
+                "[diag][log-filename]")
+{
+    auto const wireVersion = GENERATE(5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U);
+    CAPTURE(wireVersion);
+
+    auto const result = Process(wireVersion, "");
+
+    CHECK(result == reservation.reserveReturn);
+    CHECK(reservation.reserveCalls == 1);
+    CHECK(reservation.freeCalls == 0);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: legacy wire versions reject populated log filenames before resource reservation",
+                "[diag][log-filename]")
+{
+    auto const wireVersion = GENERATE(5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U);
+    auto const filename    = GENERATE(std::string { "-" },
+                                      std::string { "diag.log" },
+                                      std::string { "gpu_0-debug.log" },
+                                      std::string { "é-diag.log" },
+                                      std::string(DCGM_PATH_LEN - 1, 'a'));
+    CAPTURE(wireVersion, filename);
+
+    auto const result = Process(wireVersion, filename);
+
+    CHECK(result == DCGM_ST_BADPARAM);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(reservation.freeCalls == 0);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: current wire version preserves valid log filename requests",
+                "[diag][log-filename]")
+{
+    auto const filename    = GENERATE(std::string { "-" },
+                                      std::string { "diag.log" },
+                                      std::string { "gpu_0-debug.log" },
+                                      std::string { "gpu-1_trace.log" },
+                                      std::string(DCGM_PATH_LEN - 1, 'a'));
+    auto const wireVersion = GENERATE(13U, 14U);
+    CAPTURE(wireVersion, filename);
+
+    auto const result = Process(wireVersion, filename);
+
+    CHECK(result == reservation.reserveReturn);
+    CHECK(reservation.reserveCalls == 1);
+    CHECK(reservation.freeCalls == 0);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: populated log filenames require current wire and request versions",
+                "[diag][log-filename]")
+{
+    auto const wireVersion    = GENERATE(12U, 13U);
+    auto const requestVersion = wireVersion == 12 ? dcgmRunDiag_version11 : dcgmRunDiag_version10;
+    CAPTURE(wireVersion, requestVersion);
+
+    auto const result = Process<dcgm_diag_msg_run_v12>(wireVersion, "diag.log", requestVersion);
+
+    CHECK(result == DCGM_ST_BADPARAM);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(reservation.freeCalls == 0);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: supported wire versions reject unterminated log filename fields",
+                "[diag][log-filename]")
+{
+    auto const wireVersion = GENERATE(5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U);
+    auto const finalByte   = GENERATE('a', '/', '\\');
+    std::string filename(DCGM_PATH_LEN, 'a');
+    filename.back() = finalByte;
+    CAPTURE(wireVersion, finalByte);
+
+    auto const result = Process(wireVersion, filename);
+
+    CHECK(result == DCGM_ST_BADPARAM);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(reservation.freeCalls == 0);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: wire version 14 rejects incompatible request versions before reservation",
+                "[diag][stats-prefix]")
+{
+    auto const requestVersion = GENERATE(dcgmRunDiag_version7,
+                                         dcgmRunDiag_version8,
+                                         dcgmRunDiag_version9,
+                                         dcgmRunDiag_version10,
+                                         dcgmRunDiag_version11,
+                                         MAKE_DCGM_VERSION(dcgmRunDiag_v12, 99));
+    CAPTURE(requestVersion);
+
+    CHECK(Process<dcgm_diag_msg_run_v14>(14, "", requestVersion) == DCGM_ST_VER_MISMATCH);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(reservation.freeCalls == 0);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagLogFilenameTestFixture,
+                "DcgmModuleDiag: legacy wire versions reject client-selected statistics paths",
+                "[diag][stats-prefix]")
+{
+    auto const wireVersion = GENERATE(5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U);
+    auto const statsPath   = GENERATE("stats", "/tmp", "../escape", "./");
+    CAPTURE(wireVersion, statsPath);
+
+    requestedStatsPath = statsPath;
+    CHECK(Process(wireVersion, "") == DCGM_ST_BADPARAM);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(reservation.freeCalls == 0);
+}
+
+class DcgmModuleDiagStatsPathTestFixture : public DcgmModuleDiagLogFilenameTestFixture
+{
+protected:
+    DcgmModuleDiagStatsPathTestFixture()
+    {
+        PopulateNoOpRunMessage(*msg, dcgm_diag_msg_run_version14);
+        msg->runDiag.validate = DCGM_POLICY_VALID_SV_SHORT;
+        msg->runDiag.version  = dcgmRunDiag_version12;
+    }
+
+    std::unique_ptr<dcgm_diag_msg_run_v14> msg = std::make_unique<dcgm_diag_msg_run_v14>();
+};
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture, "DcgmModuleDiag: statistics use the host-controlled directory")
+{
+    auto const requested = GENERATE("", "stats", "session-1", "run_2.json");
+    auto const namedTest = GENERATE(false, true);
+    CAPTURE(requested, namedTest);
+    if (namedTest)
+    {
+        msg->runDiag.validate = DCGM_POLICY_VALID_NONE;
+        SafeCopyTo(msg->runDiag.testNames[0], "diagnostic");
+    }
+    SafeCopyTo(msg->runDiag.statsPrefix, requested);
+
+    CHECK(module.ProcessMessage(&msg->header) == DCGM_ST_IN_USE);
+    CHECK(reservation.reserveCalls == 1);
+    CHECK(std::string_view(msg->runDiag.statsPrefix) == requested);
+    REQUIRE(std::filesystem::is_directory(statsDirectory));
+    CHECK(std::filesystem::status(statsDirectory).permissions() == std::filesystem::perms::owner_all);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture,
+                "DcgmModuleDiag: console logging uses the diagnostic home for statistics")
+{
+    configuredLogFile       = "-";
+    auto const debugLogFile = GENERATE("", "-", "debug.log");
+    CAPTURE(configuredLogFile, debugLogFile);
+    ScopedEnvVars home(DCGM_HOME_DIR_VAR_NAME, tempDir.Path().string());
+    SafeCopyTo(msg->runDiag.debugLogFile, debugLogFile);
+    CHECK(module.ProcessMessage(&msg->header) == DCGM_ST_IN_USE);
+    CHECK(reservation.reserveCalls == 1);
+    CHECK(std::filesystem::exists(statsDirectory));
+    CHECK(std::string_view(msg->runDiag.statsPrefix).empty());
+}
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture,
+                "DcgmModuleDiag: console statistics fallback fails when the diagnostic home is absent")
+{
+    configuredLogFile      = "-";
+    auto const missingHome = tempDir.Path() / "missing-home";
+    statsDirectory         = missingHome / "nvvs";
+    REQUIRE_FALSE(std::filesystem::exists(missingHome));
+    ScopedEnvVars home(DCGM_HOME_DIR_VAR_NAME, missingHome.string());
+
+    CHECK(module.ProcessMessage(&msg->header) == DCGM_ST_GENERIC_ERROR);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(reservation.freeCalls == 0);
+    CHECK_FALSE(std::filesystem::exists(statsDirectory));
+    CHECK_FALSE(std::filesystem::exists(missingHome));
+}
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture, "DcgmModuleDiag: invalid statistics paths reject before dispatch")
+{
+    SECTION("unapproved client filenames")
+    {
+        auto const requested
+            = GENERATE("../escape", "/tmp", ".", "./", "./nvvs", "nvvs/..", "-", "--", "file..json", "a b");
+        auto const noOp = GENERATE(false, true);
+        if (noOp)
+        {
+            msg->runDiag.validate = DCGM_POLICY_VALID_NONE;
+        }
+        SafeCopyTo(msg->runDiag.statsPrefix, requested);
+    }
+    SECTION("subdirectories and traversal aliases")
+    {
+        auto const suffix = GENERATE("/child", "/../nvvs", "/.", "/", "-other");
+        SafeCopyTo(msg->runDiag.statsPrefix, (statsDirectory.string() + suffix).c_str());
+    }
+    SECTION("unusable host log paths")
+    {
+        configuredLogFile = GENERATE("", "relative.log", "/");
+    }
+
+    CAPTURE(msg->runDiag.statsPrefix, msg->runDiag.validate, configuredLogFile);
+    CHECK(module.ProcessMessage(&msg->header) == DCGM_ST_BADPARAM);
+    CHECK(reservation.reserveCalls == 0);
+    CHECK_FALSE(std::filesystem::exists(statsDirectory));
+}
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture,
+                "DcgmModuleDiag: statistics reject symlink destinations and aliases")
+{
+    auto const fixedDirectoryIsLink = GENERATE(false, true);
+    CAPTURE(fixedDirectoryIsLink);
+    auto const otherDirectory = tempDir.Path() / "other";
+    REQUIRE(std::filesystem::create_directory(fixedDirectoryIsLink ? otherDirectory : statsDirectory));
+    auto const target = fixedDirectoryIsLink ? otherDirectory : statsDirectory;
+    std::filesystem::permissions(target, std::filesystem::perms::owner_all);
+    auto const link = fixedDirectoryIsLink ? statsDirectory : otherDirectory;
+    std::filesystem::create_directory_symlink(target, link);
+    SafeCopyTo(msg->runDiag.statsPrefix, fixedDirectoryIsLink ? "stats" : link.c_str());
+
+    CHECK(module.ProcessMessage(&msg->header) == (fixedDirectoryIsLink ? DCGM_ST_GENERIC_ERROR : DCGM_ST_BADPARAM));
+    CHECK(reservation.reserveCalls == 0);
+    CHECK(std::filesystem::is_empty(target));
+    CHECK(std::filesystem::status(target).permissions() == std::filesystem::perms::owner_all);
+}
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture, "DcgmModuleDiag: statistics propagate host configuration failures")
+{
+    auto const serviceAccount = GENERATE(false, true);
+    auto const status         = GENERATE(DCGM_ST_NOT_SUPPORTED, DCGM_ST_GENERIC_ERROR);
+    CAPTURE(serviceAccount, status);
+    (serviceAccount ? serviceAccountStatus : logPathStatus) = status;
+
+    CHECK(module.ProcessMessage(&msg->header) == status);
+    CHECK(reservation.reserveCalls == 0);
+    if (!serviceAccount)
+    {
+        CHECK_FALSE(std::filesystem::exists(statsDirectory));
+    }
+}
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture,
+                "DcgmModuleDiag: host-controlled statistics paths can exceed the prefix buffer capacity")
+{
+    auto const length
+        = static_cast<size_t>(GENERATE(DCGM_PATH_LEN - 2, DCGM_PATH_LEN - 1, DCGM_PATH_LEN, DCGM_PATH_LEN + 1));
+    CAPTURE(length);
+    auto const base = tempDir.Path().string();
+    REQUIRE(base.size() + 6 < length);
+    auto const parent = tempDir.Path() / std::string(length - base.size() - 6, 'a');
+    REQUIRE(std::filesystem::create_directory(parent));
+    statsDirectory    = parent / "nvvs";
+    configuredLogFile = (parent / "hostengine.log").string();
+    REQUIRE(statsDirectory.string().size() == length);
+    REQUIRE(configuredLogFile.size() < DCGM_PATH_LEN_V2);
+
+    CHECK(module.ProcessMessage(&msg->header) == DCGM_ST_IN_USE);
+    CHECK(reservation.reserveCalls == 1);
+    CHECK(std::filesystem::is_directory(statsDirectory));
+    CHECK(std::string_view(msg->runDiag.statsPrefix).empty());
+}
+
+SCENARIO_METHOD(DcgmModuleDiagStatsPathTestFixture,
+                "DcgmModuleDiag: statistics prefixes reject unterminated wire buffers")
+{
+    auto const length = GENERATE(1U, 2U, DCGM_PATH_LEN - 2U, DCGM_PATH_LEN - 1U, DCGM_PATH_LEN + 0U);
+    CAPTURE(length);
+    std::fill_n(msg->runDiag.statsPrefix, length, 'a');
+    bool const terminated = length < DCGM_PATH_LEN;
+    CHECK(module.ProcessMessage(&msg->header) == (terminated ? DCGM_ST_IN_USE : DCGM_ST_BADPARAM));
+    CHECK(reservation.reserveCalls == (terminated ? 1 : 0));
+    CHECK(std::filesystem::exists(statsDirectory) == terminated);
 }

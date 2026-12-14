@@ -17,7 +17,7 @@
 #include "PluginStrings.h"
 #include "memory_plugin.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <utility>
 
@@ -26,8 +26,8 @@ Memory::Memory(dcgmHandle_t handle,
                DcgmNs::DcgmOpsAnyUniquePtr dcgmOps,
                CudaOpsAnyUniquePtr cudaOps,
                CudaCommonAnyUniquePtr cudaCommon,
-               NvvsCommon *nvvsCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+               NvvsCommon &nvvsCommon)
+    : Plugin(dcgmOps.AsAnyRef())
     , m_dcgmOpsUnique(std::move(dcgmOps))
     , m_cudaOps(std::move(cudaOps))
     , m_cudaCommon(std::move(cudaCommon))
@@ -124,8 +124,8 @@ void Memory::Go(std::string const &testName,
                    &testParameters,
                    m_handle,
                    m_dcgmOps,
-                   m_cudaOps.AsAnyPtr(),
-                   m_cudaCommon.AsAnyPtr(),
+                   m_cudaOps.AsAnyRef(),
+                   m_cudaCommon.AsAnyRef(),
                    m_nvvsCommon);
     }
 }

@@ -19,12 +19,14 @@
 #include "Command.h"
 #include "dcgmi_common.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <functional>
 #include <map>
+#include <span>
 #include <string>
-
+#include <string_view>
+#include <vector>
 
 /*
  * This class is meant to handle all of the command line parsing for NVSMI
@@ -34,7 +36,7 @@ class CommandLineParser
 public:
     // entry point to start CL processing
     // only accepts a subsytem name
-    static dcgmReturn_t ProcessCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    static dcgmReturn_t ProcessCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     struct StaticConstructor
@@ -44,7 +46,7 @@ protected:
 
     // map of subsystem function pointers
     static inline std::map<std::string,
-                           dcgmReturn_t (*)(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps)>
+                           dcgmReturn_t (*)(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps)>
         m_functionMap;
     static inline StaticConstructor m_staticConstructor;
 
@@ -61,30 +63,44 @@ protected:
     }
 
     // subsystem CL processing
-    static dcgmReturn_t ProcessQueryCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessPolicyCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessGroupCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessFieldGroupCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessConfigCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessHealthCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessDiagCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessStatsCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessTopoCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessIntrospectCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessNvlinkCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessDmonCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessModuleCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessProfileCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessSettingsCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessVersionInfoCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessAdminCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    static dcgmReturn_t ProcessMnDiagCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    static dcgmReturn_t ProcessQueryCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessPolicyCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessGroupCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessFieldGroupCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessConfigCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessHealthCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessDiagCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessStatsCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessTopoCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessIntrospectCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessNvlinkCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessDmonCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessModuleCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessProfileCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessSettingsCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessVersionInfoCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessAdminCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
+    static dcgmReturn_t ProcessMnDiagCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps);
     static unsigned int CheckGroupIdArgument(const std::string &groupId);
 
     // Helper to validate the clocks event mask parameter
     static void ValidateClocksEventMask(const std::string &clocksEventMask);
 
+    /** Concatenate parameters that require assigned values.
+     *
+     * @param[in] parameters Parameter strings to concatenate.
+     * @return Sorted, semicolon-delimited parameters.
+     */
     static std::string ConcatenateParameters(std::vector<std::string> const &parameters);
+
+    /** Concatenate parameters while allowing selected parameters to omit their values.
+     *
+     * @param[in] parameters Parameter strings to concatenate.
+     * @param[in] parametersAllowingAbsentValues Exact parameter names that may omit `=value`.
+     * @return Sorted, semicolon-delimited parameters.
+     */
+    static std::string ConcatenateParameters(std::vector<std::string> const &parameters,
+                                             std::span<std::string_view const> parametersAllowingAbsentValues);
     static std::vector<std::string> GetHostListVector(std::string_view hostList);
     static std::vector<std::string> ReadHostFile(std::string const &path);
     static std::string ExpandRange(std::string const &range);
@@ -113,7 +129,7 @@ protected:
     static void ValidateEnvironmentInfo(int argc,
                                         char const *const *argv,
                                         std::string const &envVarName,
-                                        DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                                        DcgmNs::DcgmOpsAnyRef dcgmOps);
 };
 
 #endif // DCGMI_CLI_PARSER_H

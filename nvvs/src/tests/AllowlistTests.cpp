@@ -15,9 +15,11 @@
  */
 #include <DcgmError.h>
 #include <Defer.hpp>
+#include <KnownPlugins.hpp>
 #include <NvvsCommon.h>
 #include <ParsingUtility.h>
 #include <PluginStrings.h>
+#include <TempFile.hpp>
 #include <catch2/catch_all.hpp>
 #include <fstream>
 #include <stdexcept>
@@ -42,7 +44,7 @@ class TestAllowlist : protected Allowlist
 {
 public:
     void WrapperUpdateGlobalsForDeviceId(const std::string &deviceId);
-    TestAllowlist(NvvsCommon *nvvsCommon, const ConfigFileParser_v2 &parser)
+    TestAllowlist(NvvsCommon &nvvsCommon, const ConfigFileParser_v2 &parser)
         : Allowlist(nvvsCommon, parser)
     {}
 };
@@ -54,8 +56,8 @@ SCENARIO_METHOD(AllowlistTestFixture, "Allowlist is initialized when constructed
 {
     try
     {
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fwcfg);
-        Allowlist wl(&nvvsCommon, parser);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fwcfg);
+        Allowlist wl(nvvsCommon, parser);
         WHEN("Allowlist is initialized")
         {
             THEN("Allowlist correctly returns status of device IDs")
@@ -75,8 +77,8 @@ SCENARIO_METHOD(AllowlistTestFixture, "All valid GPUs are in allowlist", "[.]")
 {
     try
     {
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fwcfg);
-        Allowlist wl(&nvvsCommon, parser);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fwcfg);
+        Allowlist wl(nvvsCommon, parser);
         // Tesla K8
         CHECK(wl.IsAllowlisted("1194"));
         // Tesla K80 ("Stella Duo" Gemini)
@@ -188,8 +190,8 @@ SCENARIO_METHOD(AllowlistTestFixture, "Allowlist provides default values for dev
 {
     try
     {
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fwcfg);
-        Allowlist wl(&nvvsCommon, parser);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fwcfg);
+        Allowlist wl(nvvsCommon, parser);
         TestParameters tp;
         GIVEN("valid id, valid test")
         {
@@ -219,8 +221,8 @@ SCENARIO_METHOD(AllowlistTestFixture, "UpdateGlobalsForDeviceId sets the appropr
 {
     try
     {
-        ConfigFileParser_v2 parser(&nvvsCommon, "", fwcfg);
-        TestAllowlist wl(&nvvsCommon, parser);
+        ConfigFileParser_v2 parser(nvvsCommon, "", fwcfg);
+        TestAllowlist wl(nvvsCommon, parser);
 
         GIVEN("An ID that requires global change")
         {
@@ -284,12 +286,12 @@ void TestAllowlist::WrapperUpdateGlobalsForDeviceId(const std::string &deviceId)
 
 TEST_CASE_METHOD(AllowlistTestFixture, "Allowlist applies configured defaults and global clock masks")
 {
-    ConfigFileParser_v2 parser(&nvvsCommon, "", fwcfg);
+    ConfigFileParser_v2 parser(nvvsCommon, "", fwcfg);
     REQUIRE(parser.Init());
 
     SECTION("known device ids are allowlisted")
     {
-        Allowlist wl(&nvvsCommon, parser);
+        Allowlist wl(nvvsCommon, parser);
 
         CHECK(wl.IsAllowlisted(VALID_ID));
         CHECK_FALSE(wl.IsAllowlisted(INVALID_ID));
@@ -298,7 +300,7 @@ TEST_CASE_METHOD(AllowlistTestFixture, "Allowlist applies configured defaults an
 
     SECTION("device-specific defaults override bootstrap values")
     {
-        Allowlist wl(&nvvsCommon, parser);
+        Allowlist wl(nvvsCommon, parser);
         TestParameters tp;
         tp.AddDouble(SMSTRESS_STR_TARGET_PERF, 0.0);
         tp.AddString(SMSTRESS_STR_USE_DGEMM, "True");
@@ -313,7 +315,7 @@ TEST_CASE_METHOD(AllowlistTestFixture, "Allowlist applies configured defaults an
 
     SECTION("global clock masks are applied only when unset")
     {
-        TestAllowlist wl(&nvvsCommon, parser);
+        TestAllowlist wl(nvvsCommon, parser);
 
         nvvsCommon.clocksEventIgnoreMask = DCGM_INT64_BLANK;
         wl.WrapperUpdateGlobalsForDeviceId("102d");
@@ -332,5 +334,131 @@ TEST_CASE_METHOD(AllowlistTestFixture, "Allowlist applies configured defaults an
         nvvsCommon.clocksEventIgnoreMask = 1;
         wl.WrapperUpdateGlobalsForDeviceId("102d");
         CHECK(nvvsCommon.clocksEventIgnoreMask == 1);
+    }
+}
+
+TEST_CASE_METHOD(AllowlistTestFixture, "Allowlist: FillMap skips unrecognized plugin keys")
+{
+    FrameworkConfig fc;
+
+    SECTION("unknown key with flat map is skipped without error")
+    {
+        auto configFile = TempFile::MakeUniqueRandom("%YAML 1.2\n"
+                                                     "---\n"
+                                                     "skus:\n"
+                                                     "- id: test-sku-flat\n"
+                                                     "  unknown_plugin:\n"
+                                                     "    is_allowed: true\n"
+                                                     "  diagnostic:\n"
+                                                     "    is_allowed: true\n"
+                                                     "    test_duration: 30\n",
+                                                     "allowlist-unknown-flat-");
+
+        ConfigFileParser_v2 parser(nvvsCommon, configFile->Path().string(), fc);
+        REQUIRE(parser.Init());
+
+        Allowlist wl(nvvsCommon, parser);
+
+        CHECK(wl.IsAllowlisted("test-sku-flat"));
+
+        TestParameters tp;
+        tp.AddDouble(DIAGNOSTIC_STR_TEST_DURATION, 0.0);
+        tp.AddString(DIAGNOSTIC_STR_IS_ALLOWED, "False");
+        wl.GetDefaultsByDeviceId(DIAGNOSTIC_PLUGIN_NAME, "test-sku-flat", &tp);
+
+        CHECK(tp.GetDouble(DIAGNOSTIC_STR_TEST_DURATION) == 30.0);
+        CHECK(tp.GetString(DIAGNOSTIC_STR_IS_ALLOWED) == "True");
+    }
+
+    SECTION("unknown key with nested map is skipped without error")
+    {
+        auto configFile = TempFile::MakeUniqueRandom("%YAML 1.2\n"
+                                                     "---\n"
+                                                     "skus:\n"
+                                                     "- id: test-sku-nested\n"
+                                                     "  mndiag:\n"
+                                                     "    mnnvbandwidth:\n"
+                                                     "      is_allowed: true\n"
+                                                     "  diagnostic:\n"
+                                                     "    is_allowed: true\n"
+                                                     "    test_duration: 60\n",
+                                                     "allowlist-unknown-nested-");
+
+        ConfigFileParser_v2 parser(nvvsCommon, configFile->Path().string(), fc);
+        REQUIRE(parser.Init());
+
+        Allowlist wl(nvvsCommon, parser);
+
+        CHECK(wl.IsAllowlisted("test-sku-nested"));
+
+        TestParameters tp;
+        tp.AddDouble(DIAGNOSTIC_STR_TEST_DURATION, 0.0);
+        tp.AddString(DIAGNOSTIC_STR_IS_ALLOWED, "False");
+        wl.GetDefaultsByDeviceId(DIAGNOSTIC_PLUGIN_NAME, "test-sku-nested", &tp);
+
+        CHECK(tp.GetDouble(DIAGNOSTIC_STR_TEST_DURATION) == 60.0);
+        CHECK(tp.GetString(DIAGNOSTIC_STR_IS_ALLOWED) == "True");
+    }
+
+    SECTION("known plugin keys are unaffected alongside unknown keys")
+    {
+        auto configFile = TempFile::MakeUniqueRandom("%YAML 1.2\n"
+                                                     "---\n"
+                                                     "skus:\n"
+                                                     "- id: test-sku-mixed\n"
+                                                     "  future_subsystem:\n"
+                                                     "    nested_param: 99\n"
+                                                     "  targeted_stress:\n"
+                                                     "    is_allowed: true\n"
+                                                     "    target_stress: 500\n"
+                                                     "  pcie:\n"
+                                                     "    is_allowed: true\n",
+                                                     "allowlist-mixed-keys-");
+
+        ConfigFileParser_v2 parser(nvvsCommon, configFile->Path().string(), fc);
+        REQUIRE(parser.Init());
+
+        Allowlist wl(nvvsCommon, parser);
+
+        CHECK(wl.IsAllowlisted("test-sku-mixed"));
+
+        TestParameters tsTp;
+        tsTp.AddDouble(TS_STR_TARGET_PERF, 0.0);
+        tsTp.AddString(TS_STR_IS_ALLOWED, "False");
+        wl.GetDefaultsByDeviceId(TS_PLUGIN_NAME, "test-sku-mixed", &tsTp);
+
+        CHECK(tsTp.GetDouble(TS_STR_TARGET_PERF) == 500.0);
+        CHECK(tsTp.GetString(TS_STR_IS_ALLOWED) == "True");
+
+        TestParameters pcieTp;
+        pcieTp.AddString(PCIE_STR_IS_ALLOWED, "False");
+        wl.GetDefaultsByDeviceId(PCIE_PLUGIN_NAME, "test-sku-mixed", &pcieTp);
+
+        CHECK(pcieTp.GetString(PCIE_STR_IS_ALLOWED) == "True");
+    }
+}
+
+TEST_CASE_METHOD(AllowlistTestFixture, "Allowlist: baked-in diag-skus keys are all recognized")
+{
+    FrameworkConfig fc;
+    ConfigFileParser_v2 parser(nvvsCommon, "", fc);
+    REQUIRE(parser.Init());
+
+    auto const &plugins     = KnownPluginNames();
+    auto const &nonNvvsKeys = KnownNonNvvsSkuKeys();
+
+    for (auto const &[skuId, skuNode] : parser.GetSkus())
+    {
+        CAPTURE(skuId);
+        for (auto it = skuNode.begin(); it != skuNode.end(); ++it)
+        {
+            std::string const key = it->first.Scalar();
+            if (key == "name" || key == "id")
+            {
+                continue;
+            }
+            CAPTURE(key);
+            CHECK((plugins.contains(key) || nonNvvsKeys.contains(key)));
+        }
     }
 }

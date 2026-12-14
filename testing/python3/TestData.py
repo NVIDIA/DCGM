@@ -16,6 +16,8 @@ import datetime
 import time
 import json
 from collections import OrderedDict
+import os
+import option_parser
 
 
 class TestData:
@@ -47,6 +49,16 @@ class TestData:
         self.curCustomFuncName = ""
         self.jsonFilePath = "test_data.json"
         self.jsonFilePathCompiled = "test_data_compiled.json"
+
+        # A parallel test worker's results are merged by its parent, so they
+        # do not overwrite those of other workers.
+        sharedDir = option_parser.options.worker_shared_dir
+        if sharedDir is not None:
+            slot = option_parser.options.worker_slot
+            self.jsonFilePath = os.path.join(
+                sharedDir, f"test_data.{slot}.json")
+            self.jsonFilePathCompiled = os.path.join(
+                sharedDir, f"test_data_compiled.{slot}.json")
 
     # addModuleName
     #

@@ -97,6 +97,20 @@ public:
      */
     std::expected<void, dcgmReturn_t> ConstructMpiCommand(void const *params) override;
 
+    /**
+     * Prepare the workload file for the run.
+     *
+     * The default implementation needs no workload file.
+     *
+     * @param[in] params Run parameters.
+     * @return std::nullopt.
+     */
+    virtual std::expected<std::optional<MnDiagWorkload>, dcgmReturn_t> PrepareWorkload(
+        [[maybe_unused]] dcgmRunMnDiag_t const &params)
+    {
+        return std::nullopt;
+    }
+
     /** Execute a manager-coordinated batch. */
     virtual std::expected<void, dcgmReturn_t> RunBatch([[maybe_unused]] dcgmRunMnDiag_t const &params,
                                                        [[maybe_unused]] nodeInfoMap_t const &nodeInfo,
@@ -134,6 +148,13 @@ public:
 
     virtual std::expected<std::chrono::milliseconds, dcgmReturn_t> GetTestRunTime(dcgmRunMnDiag_t const &params) const;
 
+    /**
+     * Get the time allowed between process start and the start of time_to_run.
+     *
+     * @return MnDiagStateMachine::TimeoutValues::DEFAULT_STARTUP_ALLOWANCE_SEC unless a subclass overrides it.
+     */
+    [[nodiscard]] virtual std::chrono::seconds GetStartupAllowance() const noexcept;
+
 protected:
     /** Adjust the merged parameter map before it is converted to CLI arguments.
      *
@@ -151,6 +172,26 @@ protected:
     virtual std::expected<void, dcgmReturn_t> UpdateParamsMapFromRunParameter(
         std::unordered_map<std::string, std::string> &paramsMap,
         std::string_view paramString) const;
+
+    /**
+     * Merge user-supplied testParms over the defaults, then apply AdjustParamsMap.
+     *
+     * @param[in] drmnd        Run parameters.
+     * @param[in] processCount Total MPI process count passed to AdjustParamsMap.
+     * @return The merged parameter map after AdjustParamsMap.
+     * @return The error from UpdateParamsMapFromRunParameter when a testParm is invalid.
+     */
+    std::expected<std::unordered_map<std::string, std::string>, dcgmReturn_t> MergeParamsMap(
+        dcgmRunMnDiag_v2 const &drmnd,
+        unsigned int processCount) const;
+
+    /**
+     * Compute the total MPI process count: one process per active GPU on every listed host.
+     *
+     * @param[in] drmnd Run parameters.
+     * @return The number of non-empty host entries times the local active GPU count.
+     */
+    unsigned int GetTotalProcessCount(dcgmRunMnDiag_v2 const &drmnd) const;
 
     /**
      * Determine whether a parameter value must be expanded into multiple command-line arguments.
@@ -208,6 +249,7 @@ private:
 
     friend class MnDiagMpiMnubergemmRunnerTests;
     friend class MnDiagMpiNvloomRunnerTests;
+    friend class MnDiagMpiUbergemm2RunnerTestFixture;
 
 protected:
     mutable std::optional<std::expected<std::string, dcgmReturn_t>> m_testBinaryPath; //!< nullopt = not yet resolved

@@ -682,13 +682,14 @@ class ConfigTests:
         deviceAttrib = self.burnInHandle.dcgmSystem.discovery.GetGpuAttributes(
             gpuIds[0])
         if pLimitType == DEFAULT_POWER_LIMIT:
-            pwrLimit = str(deviceAttrib.powerLimits.defaultPowerLimit)
+            return str(deviceAttrib.powerLimits.defaultPowerLimit)
         elif pLimitType == MAX_POWER_LIMIT:
-            pwrLimit = str(deviceAttrib.powerLimits.maxPowerLimit)
+            return str(deviceAttrib.powerLimits.maxPowerLimit)
         elif pLimitType == MIN_POWER_LIMIT:
-            pwrLimit = str(deviceAttrib.powerLimits.minPowerLimit)
+            return str(deviceAttrib.powerLimits.minPowerLimit)
 
-        return pwrLimit
+        raise RuntimeError(
+            f"get_power_power_limit: unexpected pLimitType={pLimitType}")
 
     def _set_power_limit_helper(self, kind, pwr):
         """ Test --set power limit values on "config" subsystem """
@@ -1366,7 +1367,7 @@ class DmonTests:
         self.group_id = self.groups_op.create_group(None, gpuIds)
         return self.group_id > 1
 
-    def test2_list_long_short_name_field_ids_dmon(self, gpuIds):
+    def test2_list_field_names_and_ids_dmon(self, gpuIds):
         """ Prints out list of available items for dmon"""
         args = ["dmon", "--host", self.host_ip, "-l"]
         print("Listing available items for dmon to monitor: %s" % args)

@@ -26,13 +26,13 @@
 #include "Command.h"
 #include "DcgmiOutput.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 
 class Health : public Command
 {
 public:
-    explicit Health(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Health(DcgmNs::DcgmOpsAnyRef dcgmOps);
     dcgmReturn_t GetWatches(dcgmHandle_t mDcgmHandle, dcgmGpuGrp_t groupId, bool json);
     dcgmReturn_t SetWatches(dcgmHandle_t mDcgmHandle,
                             dcgmGpuGrp_t groupId,
@@ -131,7 +131,7 @@ private:
 class GetHealth : public Command
 {
 public:
-    GetHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GetHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -152,7 +152,7 @@ public:
               unsigned int system,
               double updateInterval,
               double maxKeepAge,
-              DcgmNs::DcgmOpsAnyPtr dcgmOps);
+              DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -171,7 +171,7 @@ private:
 class CheckHealth : public Command
 {
 public:
-    CheckHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    CheckHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

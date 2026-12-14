@@ -39,51 +39,51 @@
 #include <string_view>
 #include <vector>
 
-dcgmReturn_t allocate_small_mem(CudaOpsAnyPtr cudaOps);
+dcgmReturn_t allocate_small_mem(CudaOpsAnyRef cudaOps);
 int test0(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test1(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test2(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test3(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test4(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test5(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test6(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test7(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test8(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test9(memtest_device_p gpu,
           MemoryChunkManager const &memoryManager,
-          CudaOpsAnyPtr cudaOps,
-          CudaCommonAnyPtr cudaCommon);
+          CudaOpsAnyRef cudaOps,
+          CudaCommonAnyRef cudaCommon);
 int test10(memtest_device_p gpu,
            MemoryChunkManager const &memoryManager,
-           CudaOpsAnyPtr cudaOps,
-           CudaCommonAnyPtr cudaCommon);
+           CudaOpsAnyRef cudaOps,
+           CudaCommonAnyRef cudaCommon);
 
 namespace
 {
@@ -195,7 +195,7 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest disabled and generic modes p
                                  std::move(mockDcgmOpsUnique),
                                  std::move(mockCudaOpsUnique),
                                  std::move(mockCudaCommonUnique),
-                                 &nvvsCommon);
+                                 nvvsCommon);
             dcgmDiagPluginTestParameter_t params[] = {
                 MakeMemtestStringParameter(MEMTEST_STR_IS_ALLOWED, "False"),
                 MakeMemtestStringParameter(PS_USE_GENERIC_MODE, "False"),
@@ -219,7 +219,7 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest disabled and generic modes p
                                  std::move(mockDcgmOpsUnique),
                                  std::move(mockCudaOpsUnique),
                                  std::move(mockCudaCommonUnique),
-                                 &nvvsCommon);
+                                 nvvsCommon);
             dcgmDiagPluginTestParameter_t params[] = {
                 MakeMemtestStringParameter(MEMTEST_STR_IS_ALLOWED, "False"),
                 MakeMemtestStringParameter(PS_USE_GENERIC_MODE, "True"),
@@ -249,15 +249,15 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest cleanup is idempotent for sy
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
         MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                             &plugin,
                             static_cast<dcgmHandle_t>(42),
-                            mockDcgmOps,
-                            mockCudaOps,
-                            mockCudaCommon,
-                            &nvvsCommon);
+                            *mockDcgmOps,
+                            *mockCudaOps,
+                            *mockCudaCommon,
+                            nvvsCommon);
         memtest.AddDeviceWithCudaHandles(0);
         REQUIRE(memtest.DeviceCount() == 1);
 
@@ -288,7 +288,7 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "MemtestPlugin: negative test for DCG
                          std::move(mockDcgmOpsUnique),
                          std::move(mockCudaOpsUnique),
                          std::move(mockCudaCommonUnique),
-                         &nvvsCommon);
+                         nvvsCommon);
 
     dcgmDiagPluginTestParameter_t param {};
     param.type = DcgmPluginParamBool;
@@ -320,12 +320,12 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest: negative test for DCGM_FR_M
                          std::move(mockDcgmOpsUnique),
                          std::move(mockCudaOpsUnique),
                          std::move(mockCudaCommonUnique),
-                         &nvvsCommon);
+                         nvvsCommon);
     plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
     TestParameters *tp = plugin.GetInfoStruct().defaultTestParameters;
 
     MemtestTest memtest(
-        tp, &plugin, static_cast<dcgmHandle_t>(42), mockDcgmOps, mockCudaOps, mockCudaCommon, &nvvsCommon);
+        tp, &plugin, static_cast<dcgmHandle_t>(42), *mockDcgmOps, *mockCudaOps, *mockCudaCommon, nvvsCommon);
     for (unsigned int i = 0; i < gpuCount; i++)
     {
         memtest.AddDevice(i);
@@ -363,7 +363,7 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "MemtestPlugin: negative test for DCG
                          std::move(mockDcgmOpsUnique),
                          std::move(mockCudaOpsUnique),
                          std::move(mockCudaCommonUnique),
-                         &nvvsCommon);
+                         nvvsCommon);
 
     ScopedAtomic stopGuard(main_should_stop, 1);
 
@@ -397,14 +397,14 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest: classify individual GPU out
                          std::move(mockDcgmOpsUnique),
                          std::move(mockCudaOpsUnique),
                          std::move(mockCudaCommonUnique),
-                         &nvvsCommon);
+                         nvvsCommon);
     MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                         &plugin,
                         static_cast<dcgmHandle_t>(42),
-                        mockDcgmOps,
-                        mockCudaOps,
-                        mockCudaCommon,
-                        &nvvsCommon);
+                        *mockDcgmOps,
+                        *mockCudaOps,
+                        *mockCudaCommon,
+                        nvvsCommon);
     plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
     memtest_device_t device {};
     device.gpuId = 0;
@@ -435,15 +435,15 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest: aggregate GPU outcomes pres
                          std::move(mockDcgmOpsUnique),
                          std::move(mockCudaOpsUnique),
                          std::move(mockCudaCommonUnique),
-                         &nvvsCommon);
+                         nvvsCommon);
     plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
     MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                         &plugin,
                         static_cast<dcgmHandle_t>(42),
-                        mockDcgmOps,
-                        mockCudaOps,
-                        mockCudaCommon,
-                        &nvvsCommon);
+                        *mockDcgmOps,
+                        *mockCudaOps,
+                        *mockCudaCommon,
+                        nvvsCommon);
     memtest.AddDevice(passGpuId);
     memtest.AddDevice(skipGpuId);
     memtest.AddDevice(failGpuId);
@@ -468,15 +468,15 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "Memtest: aggregate result handles an 
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
         MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                             &plugin,
                             static_cast<dcgmHandle_t>(42),
-                            mockDcgmOps,
-                            mockCudaOps,
-                            mockCudaCommon,
-                            &nvvsCommon);
+                            *mockDcgmOps,
+                            *mockCudaOps,
+                            *mockCudaCommon,
+                            nvvsCommon);
 
         WHEN("pass/fail is checked")
         {
@@ -502,7 +502,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "Memtest: Init and CudaInit handle emp
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
 
         WHEN("Init receives a valid GPU entity and CUDA PCI lookup succeeds")
@@ -510,10 +510,10 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "Memtest: Init and CudaInit handle emp
             MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                                 &plugin,
                                 static_cast<dcgmHandle_t>(42),
-                                mockDcgmOps,
-                                mockCudaOps,
-                                mockCudaCommon,
-                                &nvvsCommon);
+                                *mockDcgmOps,
+                                *mockCudaOps,
+                                *mockCudaCommon,
+                                nvvsCommon);
 
             dcgmReturn_t const result = memtest.Init(*entityList);
 
@@ -529,10 +529,10 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "Memtest: Init and CudaInit handle emp
             MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                                 &plugin,
                                 static_cast<dcgmHandle_t>(42),
-                                mockDcgmOps,
-                                mockCudaOps,
-                                mockCudaCommon,
-                                &nvvsCommon);
+                                *mockDcgmOps,
+                                *mockCudaOps,
+                                *mockCudaCommon,
+                                nvvsCommon);
 
             int const result = memtest.CudaInit();
 
@@ -557,7 +557,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture,
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
         TestParameters *params = plugin.GetInfoStruct().defaultTestParameters;
         params->SetDouble(MEMTEST_STR_TEST_DURATION, -1.0);
@@ -573,14 +573,14 @@ SCENARIO_METHOD(MemtestPluginTestFixture,
         mockCudaOps->cuMemGetInfoFree                    = 33UL * BLOCKSIZE;
         mockCudaOps->cuMemGetInfoTotal                   = 33UL * BLOCKSIZE;
 
-        DcgmRecorder recorder(static_cast<dcgmHandle_t>(42), mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps->m_handleId, *mockDcgmOps, nvvsCommon);
 
         WHEN("no synthetic failure GPU is selected")
         {
             MemtestGpuResults gpuResults;
             gpuResults.Reset();
             ScopedAtomic stopGuard(main_should_stop, 1);
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -597,7 +597,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture,
             MemtestGpuResults gpuResults;
             gpuResults.Reset();
             ScopedAtomic stopGuard(main_should_stop, 1);
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -605,6 +605,48 @@ SCENARIO_METHOD(MemtestPluginTestFixture,
             {
                 CHECK(gpuResults.errors[gpuId] == 5);
                 CHECK(gpuResults.skipped[gpuId] == 0);
+            }
+        }
+
+        WHEN("the GPU is above its maximum operating temperature")
+        {
+            dcgmGroupEntityPair_t const entity { DCGM_FE_GPU, gpuId };
+            DcgmNs::MockDcgmEntity gpu(entity);
+            dcgmFieldValue_v2 currentTemperature {};
+            currentTemperature.fieldId       = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
+            currentTemperature.fieldType     = DCGM_FT_INT64;
+            currentTemperature.status        = DCGM_ST_OK;
+            currentTemperature.entityGroupId = DCGM_FE_GPU;
+            currentTemperature.entityId      = gpuId;
+            currentTemperature.value.i64     = 86;
+            gpu.InjectFieldValue(currentTemperature.fieldId, currentTemperature);
+
+            dcgmFieldValue_v2 maxTemperature = currentTemperature;
+            maxTemperature.fieldId           = DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS;
+            maxTemperature.value.i64         = 85;
+            gpu.InjectFieldValue(maxTemperature.fieldId, maxTemperature);
+            mockDcgmOps->AddMockedEntity(gpu);
+
+            MemtestGpuResults gpuResults;
+            gpuResults.Reset();
+            ScopedAtomic stopGuard(main_should_stop, 0);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
+
+            worker.run();
+
+            THEN("the worker exits without running the memory tests")
+            {
+                CHECK(gpuResults.errors[gpuId] == 0);
+                CHECK(gpuResults.skipped[gpuId] == 0);
+                CHECK(mockDcgmOps->m_entitiesGetLatestValuesState.callCount == 2);
+                CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature));
+
+                auto entityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+                REQUIRE(plugin.GetResults(plugin.GetMmeTestTestName(), entityResults.get()) == DCGM_ST_OK);
+                REQUIRE(entityResults->numErrors == 1);
+                CHECK(entityResults->errors[0].code == DCGM_FR_TEMP_VIOLATION);
+                CHECK(std::string_view(entityResults->errors[0].msg).contains("exit early to protect GPU 3"));
+                CHECK(entityResults->numInfo == 0);
             }
         }
     }
@@ -619,16 +661,16 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "Memtest: CUDA module loading follows 
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
 
         MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                             &plugin,
                             static_cast<dcgmHandle_t>(42),
-                            mockDcgmOps,
-                            mockCudaOps,
-                            mockCudaCommon,
-                            &nvvsCommon);
+                            *mockDcgmOps,
+                            *mockCudaOps,
+                            *mockCudaCommon,
+                            nvvsCommon);
         memtest.AddDeviceWithCudaHandles(0);
         memtest_device_t device {};
         device.gpuId     = 0;
@@ -686,15 +728,15 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "Memtest: CudaInit propagates CUDA set
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
         MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                             &plugin,
                             static_cast<dcgmHandle_t>(42),
-                            mockDcgmOps,
-                            mockCudaOps,
-                            mockCudaCommon,
-                            &nvvsCommon);
+                            *mockDcgmOps,
+                            *mockCudaOps,
+                            *mockCudaCommon,
+                            nvvsCommon);
         memtest.AddDeviceWithCudaHandles(0);
 
         WHEN("cudaSetDevice fails")
@@ -745,16 +787,16 @@ SCENARIO_METHOD(MemtestPluginTestFixture,
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
 
         MemtestTest memtest(plugin.GetInfoStruct().defaultTestParameters,
                             &plugin,
                             static_cast<dcgmHandle_t>(42),
-                            mockDcgmOps,
-                            mockCudaOps,
-                            mockCudaCommon,
-                            &nvvsCommon);
+                            *mockDcgmOps,
+                            *mockCudaOps,
+                            *mockCudaCommon,
+                            nvvsCommon);
         memtest.AddDeviceWithCudaHandles(0);
 
         WHEN("context creation and module loading succeed")
@@ -791,7 +833,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: fail-GPU environment s
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
         TestParameters *params = plugin.GetInfoStruct().defaultTestParameters;
         params->SetDouble(MEMTEST_STR_TEST_DURATION, -1.0);
@@ -807,7 +849,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: fail-GPU environment s
         mockCudaOps->cuMemGetInfoFree                    = 33UL * BLOCKSIZE;
         mockCudaOps->cuMemGetInfoTotal                   = 33UL * BLOCKSIZE;
 
-        DcgmRecorder recorder(static_cast<dcgmHandle_t>(42), mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(static_cast<dcgmHandle_t>(42), *mockDcgmOps, nvvsCommon);
 
         WHEN("the fail-GPU override is malformed")
         {
@@ -815,7 +857,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: fail-GPU environment s
             MemtestGpuResults gpuResults;
             gpuResults.Reset();
             ScopedAtomic stopGuard(main_should_stop, 1);
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -832,7 +874,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: fail-GPU environment s
             MemtestGpuResults gpuResults;
             gpuResults.Reset();
             ScopedAtomic stopGuard(main_should_stop, 1);
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -849,7 +891,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: fail-GPU environment s
             MemtestGpuResults gpuResults;
             gpuResults.Reset();
             ScopedAtomic stopGuard(main_should_stop, 1);
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -866,11 +908,11 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest: small allocation helper fol
 {
     mockCudaOps->cudaStubAllocateMemory = false;
     mockCudaOps->cudaMallocResult       = cudaSuccess;
-    CHECK(allocate_small_mem(mockCudaOps) == DCGM_ST_OK);
+    CHECK(allocate_small_mem(*mockCudaOps) == DCGM_ST_OK);
 
     mockCudaOps->cudaMallocResult       = cudaErrorMemoryAllocation;
     mockCudaOps->cudaGetLastErrorResult = cudaErrorMemoryAllocation;
-    CHECK(allocate_small_mem(mockCudaOps) == DCGM_ST_MEMORY);
+    CHECK(allocate_small_mem(*mockCudaOps) == DCGM_ST_MEMORY);
 }
 
 SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: run skips deterministic memory threshold failures")
@@ -883,7 +925,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: run skips deterministi
                              std::move(mockDcgmOpsUnique),
                              std::move(mockCudaOpsUnique),
                              std::move(mockCudaCommonUnique),
-                             &nvvsCommon);
+                             nvvsCommon);
         plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
         TestParameters *params = plugin.GetInfoStruct().defaultTestParameters;
         params->SetDouble(MEMTEST_STR_NUM_CHUNKS, 2.0);
@@ -894,14 +936,14 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: run skips deterministi
         device.cuDevice  = static_cast<CUdevice>(gpuId);
         device.cuContext = reinterpret_cast<CUcontext>(0x1);
 
-        DcgmRecorder recorder(static_cast<dcgmHandle_t>(42), mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(static_cast<dcgmHandle_t>(42), *mockDcgmOps, nvvsCommon);
         MemtestGpuResults gpuResults;
         gpuResults.Reset();
 
         WHEN("the CUDA property reports a framebuffer too small for the minimum block reserve")
         {
             mockCudaOps->cudaDeviceProperties.totalGlobalMem = BLOCKSIZE;
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -917,7 +959,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: run skips deterministi
             mockCudaOps->cudaDeviceProperties.totalGlobalMem = 64UL * BLOCKSIZE;
             mockCudaOps->cuMemGetInfoFree                    = 1UL * BLOCKSIZE;
             mockCudaOps->cuMemGetInfoTotal                   = 64UL * BLOCKSIZE;
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -933,7 +975,7 @@ SCENARIO_METHOD(MemtestPluginTestFixture, "MemtestWorker: run skips deterministi
             mockCudaOps->cudaDeviceProperties.totalGlobalMem = 64UL * BLOCKSIZE;
             mockCudaOps->cuMemGetInfoFree                    = 16UL * BLOCKSIZE;
             mockCudaOps->cuMemGetInfoTotal                   = 16UL * BLOCKSIZE;
-            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, mockCudaOps, mockCudaCommon);
+            MemtestWorker worker(&device, params, plugin, recorder, gpuResults, *mockCudaOps, *mockCudaCommon);
 
             worker.run();
 
@@ -953,21 +995,21 @@ TEST_CASE_METHOD(MemtestPluginTestFixture, "Memtest: internal test functions tol
                          std::move(mockDcgmOpsUnique),
                          std::move(mockCudaOpsUnique),
                          std::move(mockCudaCommonUnique),
-                         &nvvsCommon);
+                         nvvsCommon);
     plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
 
     memtest_device_t device {};
     device.gpuId      = 0;
-    device.nvvsDevice = std::make_unique<NvvsDevice>(&plugin, mockDcgmOps, static_cast<dcgmHandle_t>(42));
-    MemoryChunkManager memoryManager(mockCudaOps);
+    device.nvvsDevice = std::make_unique<NvvsDevice>(&plugin, *mockDcgmOps, static_cast<dcgmHandle_t>(42));
+    MemoryChunkManager memoryManager(*mockCudaOps);
 
-    using TestFunction         = int (*)(memtest_device_p, MemoryChunkManager const &, CudaOpsAnyPtr, CudaCommonAnyPtr);
+    using TestFunction         = int (*)(memtest_device_p, MemoryChunkManager const &, CudaOpsAnyRef, CudaCommonAnyRef);
     TestFunction const tests[] = { test0, test1, test2, test3, test4, test5, test6, test7, test8, test9, test10 };
 
     for (size_t testIndex = 0; testIndex < std::size(tests); ++testIndex)
     {
         CAPTURE(testIndex);
-        CHECK(tests[testIndex](&device, memoryManager, mockCudaOps, mockCudaCommon) == 0);
+        CHECK(tests[testIndex](&device, memoryManager, *mockCudaOps, *mockCudaCommon) == 0);
     }
 }
 
@@ -979,25 +1021,25 @@ TEST_CASE_METHOD(MemtestPluginTestFixture,
                          std::move(mockDcgmOpsUnique),
                          std::move(mockCudaOpsUnique),
                          std::move(mockCudaCommonUnique),
-                         &nvvsCommon);
+                         nvvsCommon);
     plugin.InitializeForEntityList(plugin.GetMmeTestTestName(), *entityList);
 
     memtest_device_t device {};
     device.gpuId      = 0;
-    device.nvvsDevice = std::make_unique<NvvsDevice>(&plugin, mockDcgmOps, static_cast<dcgmHandle_t>(42));
+    device.nvvsDevice = std::make_unique<NvvsDevice>(&plugin, *mockDcgmOps, static_cast<dcgmHandle_t>(42));
 
     mockCudaOps->cudaStubAllocateMemory = true;
-    MemoryChunkManager memoryManager(mockCudaOps);
+    MemoryChunkManager memoryManager(*mockCudaOps);
     REQUIRE(memoryManager.Initialize(1, 1, false) == cudaSuccess);
 
     mockCudaOps->cuLaunchKernelResult = CUDA_ERROR_INVALID_VALUE;
 
-    using TestFunction         = int (*)(memtest_device_p, MemoryChunkManager const &, CudaOpsAnyPtr, CudaCommonAnyPtr);
+    using TestFunction         = int (*)(memtest_device_p, MemoryChunkManager const &, CudaOpsAnyRef, CudaCommonAnyRef);
     TestFunction const tests[] = { test0, test1, test2, test3, test4, test5, test6, test7, test8, test9, test10 };
 
     for (size_t testIndex = 0; testIndex < std::size(tests); ++testIndex)
     {
         CAPTURE(testIndex);
-        CHECK(tests[testIndex](&device, memoryManager, mockCudaOps, mockCudaCommon) == 0);
+        CHECK(tests[testIndex](&device, memoryManager, *mockCudaOps, *mockCudaCommon) == 0);
     }
 }

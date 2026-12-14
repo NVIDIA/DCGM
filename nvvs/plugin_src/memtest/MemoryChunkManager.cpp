@@ -16,7 +16,7 @@
 #include "MemoryChunkManager.h"
 #include <algorithm>
 
-MemoryChunkManager::MemoryChunkManager(CudaOpsAnyPtr cudaOps)
+MemoryChunkManager::MemoryChunkManager(CudaOpsAnyRef cudaOps)
     : m_cudaOps(cudaOps)
 {}
 
@@ -67,28 +67,28 @@ cudaError_t MemoryChunkManager::Initialize(size_t tot_num_blocks, size_t desired
         if (m_useMappedMemory)
         {
             // Allocate mapped memory
-            if (st = m_cudaOps->cudaHostAlloc(&hostPtr, chunkSize, cudaHostAllocMapped); st != cudaSuccess)
+            if (st = m_cudaOps.cudaHostAlloc(&hostPtr, chunkSize, cudaHostAllocMapped); st != cudaSuccess)
             {
-                log_error("cudaHostAlloc failed: {}", m_cudaOps->cudaGetErrorString(st));
+                log_error("cudaHostAlloc failed: {}", m_cudaOps.cudaGetErrorString(st));
                 Clear();
                 return st;
             }
 
             // Get device pointer
-            if (st = m_cudaOps->cudaHostGetDevicePointer((void **)&devicePtr, hostPtr, 0); st != cudaSuccess)
+            if (st = m_cudaOps.cudaHostGetDevicePointer((void **)&devicePtr, hostPtr, 0); st != cudaSuccess)
             {
-                log_error("cudaHostGetDevicePointer failed: {}", m_cudaOps->cudaGetErrorString(st));
-                m_cudaOps->cudaFreeHost(hostPtr);
+                log_error("cudaHostGetDevicePointer failed: {}", m_cudaOps.cudaGetErrorString(st));
+                m_cudaOps.cudaFreeHost(hostPtr);
                 Clear();
                 return st;
             }
         }
         else
         {
-            if (st = m_cudaOps->cudaMalloc((void **)&devicePtr, chunkSize); st != cudaSuccess)
+            if (st = m_cudaOps.cudaMalloc((void **)&devicePtr, chunkSize); st != cudaSuccess)
             {
                 // Allocation failed - clean up and return error
-                log_error("cudaMalloc({} bytes) failed: {}", chunkSize, m_cudaOps->cudaGetErrorString(st));
+                log_error("cudaMalloc({} bytes) failed: {}", chunkSize, m_cudaOps.cudaGetErrorString(st));
                 Clear();
                 return st;
             }

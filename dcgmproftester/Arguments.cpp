@@ -263,8 +263,8 @@ dcgmReturn_t ArgumentSet_t::ProcessFieldIds(void)
         = LoggingSeverityFromString(m_logLevelString.Value().c_str(), DcgmLoggingSeverityInfo);
 
     bool limitedFields { false };
-    unsigned int firstFieldId { DCGM_FI_PROF_FIRST_ID };
-    unsigned int lastFieldId { DCGM_FI_PROF_LAST_ID };
+    unsigned int firstFieldId { DCGM_FI_PROF_FIELD_FIRST_ID };
+    unsigned int lastFieldId { DCGM_FI_PROF_FIELD_LAST_ID };
 
     if (m_lastFieldIds == std::string("all"))
     {
@@ -274,14 +274,14 @@ dcgmReturn_t ArgumentSet_t::ProcessFieldIds(void)
     {
         limitedFields = true;
 
-        firstFieldId = DCGM_FI_PROF_NVLINK_TX_BYTES;
-        lastFieldId  = DCGM_FI_PROF_NVLINK_RX_BYTES;
+        firstFieldId = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
+        lastFieldId  = DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND;
     }
     else if (m_lastFieldIds == std::string("nonvlink"))
     {
         limitedFields = true;
 
-        lastFieldId = DCGM_FI_PROF_PCIE_RX_BYTES;
+        lastFieldId = DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND;
     }
 
     if (!m_percentTolerance.IsDefault())

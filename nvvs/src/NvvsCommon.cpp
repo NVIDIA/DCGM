@@ -59,6 +59,7 @@ NvvsCommon::NvvsCommon()
     , hangDetectDisable(false)
     , hangDetectExpirySec(DEFAULT_HANG_DETECT_EXPIRY_SEC)
     , genericMode(false)
+    , errorThresholds()
 {}
 
 void NvvsCommon::SetStatsPath(const std::string &statsPath)

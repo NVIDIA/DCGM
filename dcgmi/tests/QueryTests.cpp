@@ -15,6 +15,7 @@
  */
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <CerrCapture.hpp>
 #include <CoutCapture.hpp>
@@ -25,11 +26,18 @@
 #include <MockDcgmOps.h>
 #include <Query.h>
 #include <dcgm_agent.h>
+#include <dcgm_fields.h>
 #include <dcgmi_common.h>
+
+#include <fmt/format.h>
 
 #include <cstring>
 #include <memory>
 #include <string.h>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 struct CpuRangeCase
 {
@@ -151,7 +159,7 @@ TEST_CASE("Query::DisplayDeviceInfo rejects invalid attribute flags before query
     GIVEN("a Query object and an invalid attribute selector")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Query query(&mockDcgmOps);
+        Query query(mockDcgmOps);
 
         SECTION("Duplicate attribute")
         {
@@ -185,7 +193,7 @@ TEST_CASE("Query::DisplayDeviceInfo")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
         mockDcgmOps.m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
-        Query query(&mockDcgmOps);
+        Query query(mockDcgmOps);
         auto handle = static_cast<dcgmHandle_t>(0x90);
 
         SECTION("Identifier attributes are displayed")
@@ -225,7 +233,7 @@ TEST_CASE("Query::DisplayDiscoveredDevices")
     GIVEN("a Query object and mocked entity lists")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Query query(&mockDcgmOps);
+        Query query(mockDcgmOps);
         auto handle = static_cast<dcgmHandle_t>(0x93);
 
         SECTION("Empty entity lists are displayed successfully")
@@ -248,6 +256,178 @@ TEST_CASE("Query::DisplayDiscoveredDevices")
 
             CHECK(query.DisplayDiscoveredDevices(handle, false) == DCGM_ST_BADPARAM);
             CHECK(capture.str().find("Cannot get GPU list") != std::string::npos);
+        }
+
+        SECTION("ConnectX names and GUIDs are sanitized and displayed")
+        {
+            constexpr dcgm_field_eid_t c_connectXId  = 3;
+            constexpr char c_connectXName[]          = "ConnectX\nDevice\x7f";
+            constexpr char c_connectXGuid[]          = "0x80000001\t00010001";
+            constexpr char c_sanitizedConnectXName[] = "ConnectX?Device?";
+            constexpr char c_sanitizedConnectXGuid[] = "0x80000001?00010001";
+            DcgmNs::MockDcgmEntity connectX({ DCGM_FE_CONNECTX, c_connectXId });
+            dcgmFieldValue_v2 nameValue {};
+            nameValue.version       = dcgmFieldValue_version2;
+            nameValue.entityGroupId = DCGM_FE_CONNECTX;
+            nameValue.entityId      = c_connectXId;
+            nameValue.fieldId       = DCGM_FI_DEV_CONNECTX_NAME;
+            nameValue.fieldType     = DCGM_FT_STRING;
+            nameValue.status        = DCGM_ST_OK;
+            SafeCopyTo(nameValue.value.str, c_connectXName);
+            connectX.InjectFieldValue(DCGM_FI_DEV_CONNECTX_NAME, nameValue);
+            dcgmFieldValue_v2 guidValue {};
+            guidValue.version       = dcgmFieldValue_version2;
+            guidValue.entityGroupId = DCGM_FE_CONNECTX;
+            guidValue.entityId      = c_connectXId;
+            guidValue.fieldId       = DCGM_FI_DEV_CONNECTX_GUID;
+            guidValue.fieldType     = DCGM_FT_STRING;
+            guidValue.status        = DCGM_ST_OK;
+            SafeCopyTo(guidValue.value.str, c_connectXGuid);
+            connectX.InjectFieldValue(DCGM_FI_DEV_CONNECTX_GUID, guidValue);
+            mockDcgmOps.AddMockedEntity(connectX);
+            CoutCapture capture;
+
+            CHECK(query.DisplayDiscoveredDevices(mockDcgmOps.m_handleId, false) == DCGM_ST_OK);
+            CHECK(capture.str().find("1 ConnectX found.") != std::string::npos);
+            CHECK(capture.str().find("Device Information") != std::string::npos);
+            CHECK(capture.str().find(fmt::format("Name: {}", c_sanitizedConnectXName)) != std::string::npos);
+            CHECK(capture.str().find(fmt::format("GUID: {}", c_sanitizedConnectXGuid)) != std::string::npos);
+            CHECK(mockDcgmOps.m_entitiesGetLatestValuesState.callCount == 1);
+            CHECK(mockDcgmOps.m_entitiesGetLatestValuesState.lastFlags == 0);
+            CHECK(mockDcgmOps.m_entitiesGetLatestValuesState.lastFields
+                  == std::vector<unsigned short> { DCGM_FI_DEV_CONNECTX_NAME, DCGM_FI_DEV_CONNECTX_GUID });
+            CHECK(mockDcgmOps.m_groupManagementState.createCallCount == 1);
+            CHECK(mockDcgmOps.m_groupManagementState.addCallCount == 1);
+            CHECK(mockDcgmOps.m_groupManagementState.destroyCallCount == 1);
+            CHECK(mockDcgmOps.m_fieldGroupState.createCallCount == 1);
+            CHECK(mockDcgmOps.m_fieldGroupState.watchCallCount == 1);
+            CHECK(mockDcgmOps.m_fieldGroupState.unwatchCallCount == 1);
+            CHECK(mockDcgmOps.m_fieldGroupState.destroyCallCount == 1);
+            CHECK(mockDcgmOps.m_updateAllFieldsState.callCount == 0);
+        }
+
+        SECTION("ConnectX values are retried until every entity has every field")
+        {
+            constexpr dcgm_field_eid_t c_connectXId       = 5;
+            constexpr dcgm_field_eid_t c_secondConnectXId = 6;
+            constexpr char c_connectXName[]               = "Delayed ConnectX Device";
+            constexpr char c_connectXGuid[]               = "0x8000000100010002";
+            constexpr char c_secondConnectXName[]         = "Second ConnectX Device";
+            constexpr char c_secondConnectXGuid[]         = "0x8000000100010003";
+            mockDcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_CONNECTX, c_connectXId }));
+            mockDcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_CONNECTX, c_secondConnectXId }));
+
+            dcgmFieldValue_v2 nameValue {};
+            nameValue.version       = dcgmFieldValue_version2;
+            nameValue.entityGroupId = DCGM_FE_CONNECTX;
+            nameValue.entityId      = c_connectXId;
+            nameValue.fieldId       = DCGM_FI_DEV_CONNECTX_NAME;
+            nameValue.fieldType     = DCGM_FT_STRING;
+            nameValue.status        = DCGM_ST_OK;
+            SafeCopyTo(nameValue.value.str, c_connectXName);
+
+            dcgmFieldValue_v2 guidValue {};
+            guidValue.version       = dcgmFieldValue_version2;
+            guidValue.entityGroupId = DCGM_FE_CONNECTX;
+            guidValue.entityId      = c_connectXId;
+            guidValue.fieldId       = DCGM_FI_DEV_CONNECTX_GUID;
+            guidValue.fieldType     = DCGM_FT_STRING;
+            guidValue.status        = DCGM_ST_OK;
+            SafeCopyTo(guidValue.value.str, c_connectXGuid);
+
+            auto secondNameValue     = nameValue;
+            secondNameValue.entityId = c_secondConnectXId;
+            SafeCopyTo(secondNameValue.value.str, c_secondConnectXName);
+
+            auto secondGuidValue     = guidValue;
+            secondGuidValue.entityId = c_secondConnectXId;
+            SafeCopyTo(secondGuidValue.value.str, c_secondConnectXGuid);
+
+            mockDcgmOps.m_entitiesGetLatestValuesState.handler = [&](dcgmHandle_t,
+                                                                     dcgmGroupEntityPair_t *,
+                                                                     unsigned int,
+                                                                     unsigned short *,
+                                                                     unsigned int,
+                                                                     unsigned int,
+                                                                     dcgmFieldValue_v2 *values) {
+                values[0] = nameValue;
+                values[1] = guidValue;
+                values[2] = secondNameValue;
+                if (mockDcgmOps.m_entitiesGetLatestValuesState.callCount > 3)
+                {
+                    values[3] = secondGuidValue;
+                }
+                return DCGM_ST_OK;
+            };
+            CoutCapture capture;
+
+            CHECK(query.DisplayDiscoveredDevices(mockDcgmOps.m_handleId, false) == DCGM_ST_OK);
+            CHECK(capture.str().find(fmt::format("Name: {}", c_connectXName)) != std::string::npos);
+            CHECK(capture.str().find(fmt::format("GUID: {}", c_connectXGuid)) != std::string::npos);
+            CHECK(capture.str().find(fmt::format("Name: {}", c_secondConnectXName)) != std::string::npos);
+            CHECK(capture.str().find(fmt::format("GUID: {}", c_secondConnectXGuid)) != std::string::npos);
+            CHECK(mockDcgmOps.m_entitiesGetLatestValuesState.callCount == 4);
+            CHECK(mockDcgmOps.m_updateAllFieldsState.callCount == 0);
+        }
+
+        SECTION("Unavailable ConnectX names and GUIDs are displayed as N/A")
+        {
+            constexpr dcgm_field_eid_t c_connectXId = 4;
+            DcgmNs::MockDcgmEntity connectX({ DCGM_FE_CONNECTX, c_connectXId });
+            dcgmFieldValue_v2 unsupportedName {};
+            unsupportedName.version       = dcgmFieldValue_version2;
+            unsupportedName.entityGroupId = DCGM_FE_CONNECTX;
+            unsupportedName.entityId      = c_connectXId;
+            unsupportedName.fieldId       = DCGM_FI_DEV_CONNECTX_NAME;
+            unsupportedName.fieldType     = DCGM_FT_STRING;
+            unsupportedName.status        = DCGM_ST_NOT_SUPPORTED;
+            connectX.InjectFieldValue(DCGM_FI_DEV_CONNECTX_NAME, unsupportedName);
+
+            auto unsupportedGuid    = unsupportedName;
+            unsupportedGuid.fieldId = DCGM_FI_DEV_CONNECTX_GUID;
+            connectX.InjectFieldValue(DCGM_FI_DEV_CONNECTX_GUID, unsupportedGuid);
+            mockDcgmOps.AddMockedEntity(connectX);
+            CoutCapture capture;
+
+            CHECK(query.DisplayDiscoveredDevices(mockDcgmOps.m_handleId, false) == DCGM_ST_OK);
+            CHECK(capture.str().find("1 ConnectX found.") != std::string::npos);
+            CHECK(capture.str().find("Name: N/A") != std::string::npos);
+            CHECK(capture.str().find("GUID: N/A") != std::string::npos);
+            CHECK(mockDcgmOps.m_entitiesGetLatestValuesState.callCount == 1);
+        }
+
+        SECTION("Only unavailable ConnectX fields are displayed as N/A")
+        {
+            constexpr dcgm_field_eid_t c_connectXId = 7;
+            constexpr char c_connectXName[]         = "Partially Available ConnectX Device";
+            constexpr char c_connectXGuid[]         = "0x8000000100010004";
+            auto const isNameUnavailable            = GENERATE(false, true);
+            DcgmNs::MockDcgmEntity connectX({ DCGM_FE_CONNECTX, c_connectXId });
+
+            dcgmFieldValue_v2 nameValue {};
+            nameValue.version       = dcgmFieldValue_version2;
+            nameValue.entityGroupId = DCGM_FE_CONNECTX;
+            nameValue.entityId      = c_connectXId;
+            nameValue.fieldId       = DCGM_FI_DEV_CONNECTX_NAME;
+            nameValue.fieldType     = DCGM_FT_STRING;
+            nameValue.status        = isNameUnavailable ? DCGM_ST_NOT_SUPPORTED : DCGM_ST_OK;
+            SafeCopyTo(nameValue.value.str, c_connectXName);
+            connectX.InjectFieldValue(DCGM_FI_DEV_CONNECTX_NAME, nameValue);
+
+            auto guidValue    = nameValue;
+            guidValue.fieldId = DCGM_FI_DEV_CONNECTX_GUID;
+            guidValue.status  = isNameUnavailable ? DCGM_ST_OK : DCGM_ST_NOT_SUPPORTED;
+            SafeCopyTo(guidValue.value.str, c_connectXGuid);
+            connectX.InjectFieldValue(DCGM_FI_DEV_CONNECTX_GUID, guidValue);
+            mockDcgmOps.AddMockedEntity(connectX);
+            CoutCapture capture;
+
+            CHECK(query.DisplayDiscoveredDevices(mockDcgmOps.m_handleId, false) == DCGM_ST_OK);
+            CHECK(capture.str().find(fmt::format("Name: {}", isNameUnavailable ? "N/A" : c_connectXName))
+                  != std::string::npos);
+            CHECK(capture.str().find(fmt::format("GUID: {}", isNameUnavailable ? c_connectXGuid : "N/A"))
+                  != std::string::npos);
+            CHECK(mockDcgmOps.m_entitiesGetLatestValuesState.callCount == 1);
         }
     }
 }
@@ -280,6 +460,87 @@ struct QueryTestFixture
         mockDcgmOps.AddMockedEntity(cpu);
     }
 
+    static dcgmFieldValue_v2 MakeStringFieldValue(dcgm_field_entity_group_t entityGroupId,
+                                                  dcgm_field_eid_t entityId,
+                                                  unsigned short fieldId,
+                                                  dcgmReturn_t status,
+                                                  char const *value)
+    {
+        dcgmFieldValue_v2 fieldValue {};
+        fieldValue.version       = dcgmFieldValue_version2;
+        fieldValue.entityGroupId = entityGroupId;
+        fieldValue.entityId      = entityId;
+        fieldValue.fieldId       = fieldId;
+        fieldValue.fieldType     = DCGM_FT_STRING;
+        fieldValue.status        = status;
+        SafeCopyTo(fieldValue.value.str, value);
+        return fieldValue;
+    }
+
+    void AddNvSwitch(dcgm_field_eid_t switchId,
+                     char const *name,
+                     char const *uuid,
+                     dcgmReturn_t nameStatus = DCGM_ST_OK,
+                     dcgmReturn_t uuidStatus = DCGM_ST_OK)
+    {
+        DcgmNs::MockDcgmEntity nvSwitch({ DCGM_FE_SWITCH, switchId });
+        nvSwitch.InjectFieldValue(
+            DCGM_FI_DEV_NVSWITCH_NAME,
+            MakeStringFieldValue(DCGM_FE_SWITCH, switchId, DCGM_FI_DEV_NVSWITCH_NAME, nameStatus, name));
+        nvSwitch.InjectFieldValue(
+            DCGM_FI_DEV_NVSWITCH_UUID,
+            MakeStringFieldValue(DCGM_FE_SWITCH, switchId, DCGM_FI_DEV_NVSWITCH_UUID, uuidStatus, uuid));
+        mockDcgmOps.AddMockedEntity(nvSwitch);
+    }
+
+    void AddNvSwitchWithoutValues(dcgm_field_eid_t switchId)
+    {
+        mockDcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_SWITCH, switchId }));
+    }
+
+    void AddConnectX(dcgm_field_eid_t connectXId, char const *name, char const *guid)
+    {
+        DcgmNs::MockDcgmEntity connectX({ DCGM_FE_CONNECTX, connectXId });
+        connectX.InjectFieldValue(
+            DCGM_FI_DEV_CONNECTX_NAME,
+            MakeStringFieldValue(DCGM_FE_CONNECTX, connectXId, DCGM_FI_DEV_CONNECTX_NAME, DCGM_ST_OK, name));
+        connectX.InjectFieldValue(
+            DCGM_FI_DEV_CONNECTX_GUID,
+            MakeStringFieldValue(DCGM_FE_CONNECTX, connectXId, DCGM_FI_DEV_CONNECTX_GUID, DCGM_ST_OK, guid));
+        mockDcgmOps.AddMockedEntity(connectX);
+    }
+
+    void SetLatestValuesResponse(std::vector<dcgmFieldValue_v2> values)
+    {
+        mockDcgmOps.m_entitiesGetLatestValuesState.values = std::move(values);
+    }
+
+    static std::string_view GetOutputBetween(std::string_view output, std::string_view begin, std::string_view end)
+    {
+        auto const beginPos = output.find(begin);
+        if (beginPos == std::string_view::npos)
+        {
+            return {};
+        }
+        auto const endPos = output.find(end, beginPos);
+        return output.substr(beginPos, endPos == std::string_view::npos ? std::string_view::npos : endPos - beginPos);
+    }
+
+    static std::string_view GetNvSwitchSection(std::string_view output)
+    {
+        return GetOutputBetween(output, "NvSwitch", "ConnectX found.");
+    }
+
+    static std::string_view GetConnectXSection(std::string_view output)
+    {
+        return GetOutputBetween(output, "ConnectX found.", "CPU");
+    }
+
+    static std::string_view GetEntityRows(std::string_view section, dcgm_field_eid_t entityId)
+    {
+        return GetOutputBetween(section, fmt::format("| {} ", entityId), "+-");
+    }
+
     DiscoveryOutput RunDiscovery()
     {
         CoutCapture capture;
@@ -289,7 +550,7 @@ struct QueryTestFixture
 
     static constexpr dcgmGroupEntityPair_t c_cpuEntity { .entityGroupId = DCGM_FE_CPU, .entityId = 0 };
     DcgmNs::MockDcgmOps mockDcgmOps;
-    Query query { &mockDcgmOps };
+    Query query { mockDcgmOps };
 };
 
 SCENARIO_METHOD(QueryTestFixture, "Query: displays the CPU model during discovery")
@@ -367,12 +628,327 @@ SCENARIO_METHOD(QueryTestFixture, "Query: displays the CPU model during discover
     }
 }
 
+SCENARIO_METHOD(QueryTestFixture, "Query: displays NvSwitch identity during discovery")
+{
+    GIVEN("an NvSwitch with a name and a UUID")
+    {
+        constexpr dcgm_field_eid_t c_switchId = 2;
+        constexpr char c_switchName[]         = "NVSwitch\tNode";
+        auto const [uuid, expectedUuid]       = GENERATE(Catch::Generators::table<char const *, char const *>({
+            { "1234605616436508552", "0x1122334455667788" },
+            { "255", "0x00000000000000ff" },
+            { "0", "0x0000000000000000" },
+            { "1", "0x0000000000000001" },
+            { "18446744073709551614", "0xfffffffffffffffe" },
+            { "18446744073709551615", "0xffffffffffffffff" },
+            { "18446744073709551616", "18446744073709551616" },
+            { "0x8000000100010001", "0x8000000100010001" },
+            { "SW-UUID-1", "SW-UUID-1" },
+            { "-1", "-1" },
+            { "000255", "0x00000000000000ff" },
+            { "255abc", "255abc" },
+            { "+255", "+255" },
+        }));
+        CAPTURE(uuid, expectedUuid);
+        AddNvSwitch(c_switchId, c_switchName, uuid);
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery = RunDiscovery();
+
+            THEN("the sanitized name and the formatted UUID are displayed")
+            {
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(discovery.output.find("1 NvSwitch found.") != std::string::npos);
+                CHECK(discovery.output.find("Device Information") != std::string::npos);
+                CHECK(discovery.output.find("Name: NVSwitch?Node") != std::string::npos);
+                CHECK(discovery.output.find(c_switchName) == std::string::npos);
+                CHECK(discovery.output.find(fmt::format("UUID: {} ", expectedUuid)) != std::string::npos);
+                auto const hasRawUuid = discovery.output.find(fmt::format("UUID: {} ", uuid)) != std::string::npos;
+                CHECK(hasRawUuid == (std::string_view { uuid } == expectedUuid));
+            }
+
+            THEN("every discovery resource that was created is released")
+            {
+                CHECK(mockDcgmOps.m_groupManagementState.destroyCallCount
+                      == mockDcgmOps.m_groupManagementState.createCallCount);
+                CHECK(mockDcgmOps.m_fieldGroupState.destroyCallCount == mockDcgmOps.m_fieldGroupState.createCallCount);
+                CHECK(mockDcgmOps.m_fieldGroupState.unwatchCallCount == mockDcgmOps.m_fieldGroupState.watchCallCount);
+            }
+        }
+    }
+
+    GIVEN("an NvSwitch whose name and UUID are unavailable")
+    {
+        constexpr dcgm_field_eid_t c_switchId = 1;
+        auto const [description, status, nameValue, uuidValue]
+            = GENERATE(Catch::Generators::table<char const *, dcgmReturn_t, char const *, char const *>({
+                { "not supported with a stale value", DCGM_ST_NOT_SUPPORTED, "stale-value", "stale-value" },
+                { "blank placeholders", DCGM_ST_OK, DCGM_STR_BLANK, DCGM_STR_NOT_SUPPORTED },
+                { "empty string", DCGM_ST_OK, "", "" },
+            }));
+        CAPTURE(description, status, nameValue, uuidValue);
+        AddNvSwitch(c_switchId, nameValue, uuidValue, status, status);
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery = RunDiscovery();
+
+            THEN("the name and UUID are displayed as N/A")
+            {
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(discovery.output.find("1 NvSwitch found.") != std::string::npos);
+                CHECK(discovery.output.find("Name: N/A") != std::string::npos);
+                CHECK(discovery.output.find("UUID: N/A") != std::string::npos);
+                CHECK(discovery.output.find(fmt::format("Name: {} ", nameValue)) == std::string::npos);
+                CHECK(discovery.output.find(fmt::format("UUID: {} ", uuidValue)) == std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("an NvSwitch whose values are blank on the first read")
+    {
+        constexpr dcgm_field_eid_t c_switchId    = 7;
+        constexpr char c_switchName[]            = "Delayed NvSwitch";
+        auto const [description, firstReadValue] = GENERATE(Catch::Generators::table<char const *, char const *>({
+            { "blank placeholder", DCGM_STR_BLANK },
+            { "not-supported placeholder", DCGM_STR_NOT_SUPPORTED },
+            { "empty string", "" },
+        }));
+        CAPTURE(description, firstReadValue);
+        auto const blankName
+            = MakeStringFieldValue(DCGM_FE_SWITCH, c_switchId, DCGM_FI_DEV_NVSWITCH_NAME, DCGM_ST_OK, firstReadValue);
+        auto const blankUuid
+            = MakeStringFieldValue(DCGM_FE_SWITCH, c_switchId, DCGM_FI_DEV_NVSWITCH_UUID, DCGM_ST_OK, firstReadValue);
+        auto const realName
+            = MakeStringFieldValue(DCGM_FE_SWITCH, c_switchId, DCGM_FI_DEV_NVSWITCH_NAME, DCGM_ST_OK, c_switchName);
+        auto const realUuid
+            = MakeStringFieldValue(DCGM_FE_SWITCH, c_switchId, DCGM_FI_DEV_NVSWITCH_UUID, DCGM_ST_OK, "255");
+        AddNvSwitchWithoutValues(c_switchId);
+        mockDcgmOps.m_entitiesGetLatestValuesState.handler = [&](dcgmHandle_t,
+                                                                 dcgmGroupEntityPair_t *,
+                                                                 unsigned int,
+                                                                 unsigned short *,
+                                                                 unsigned int,
+                                                                 unsigned int,
+                                                                 dcgmFieldValue_v2 *values) {
+            bool const isFirstRead = mockDcgmOps.m_entitiesGetLatestValuesState.callCount == 1;
+            values[0]              = isFirstRead ? blankName : realName;
+            values[1]              = isFirstRead ? blankUuid : realUuid;
+            return DCGM_ST_OK;
+        };
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery = RunDiscovery();
+
+            THEN("the values from the later read are displayed")
+            {
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(discovery.output.find(fmt::format("Name: {}", c_switchName)) != std::string::npos);
+                CHECK(discovery.output.find("UUID: 0x00000000000000ff") != std::string::npos);
+                CHECK(discovery.output.find("N/A") == std::string::npos);
+                CHECK(discovery.output.find("<<<") == std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("an NvSwitch with only one available field")
+    {
+        constexpr dcgm_field_eid_t c_switchId = 3;
+        constexpr char c_switchName[]         = "Partially Available NvSwitch";
+        constexpr char c_displayedUuid[]      = "0x00000000000000ff";
+        auto const isNameUnavailable          = GENERATE(false, true);
+        CAPTURE(isNameUnavailable);
+        AddNvSwitch(c_switchId,
+                    c_switchName,
+                    "255",
+                    isNameUnavailable ? DCGM_ST_NOT_SUPPORTED : DCGM_ST_OK,
+                    isNameUnavailable ? DCGM_ST_OK : DCGM_ST_NOT_SUPPORTED);
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery = RunDiscovery();
+
+            THEN("only the unavailable field is displayed as N/A")
+            {
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(discovery.output.find(fmt::format("Name: {}", isNameUnavailable ? "N/A" : c_switchName))
+                      != std::string::npos);
+                CHECK(discovery.output.find(fmt::format("UUID: {}", isNameUnavailable ? c_displayedUuid : "N/A"))
+                      != std::string::npos);
+                CHECK(discovery.output.find(isNameUnavailable ? c_switchName : c_displayedUuid) == std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("an NvSwitch whose returned values are not usable strings")
+    {
+        constexpr dcgm_field_eid_t c_switchId = 5;
+        constexpr char c_unusableValue[]      = "unusable-value";
+        auto const [description, status, fieldType]
+            = GENERATE(Catch::Generators::table<char const *, dcgmReturn_t, unsigned short>({
+                { "no data status", DCGM_ST_NO_DATA, DCGM_FT_STRING },
+                { "non-string field type", DCGM_ST_OK, DCGM_FT_INT64 },
+            }));
+        CAPTURE(description, status, fieldType);
+        AddNvSwitchWithoutValues(c_switchId);
+        auto nameValue
+            = MakeStringFieldValue(DCGM_FE_SWITCH, c_switchId, DCGM_FI_DEV_NVSWITCH_NAME, status, c_unusableValue);
+        nameValue.fieldType = fieldType;
+        auto uuidValue      = nameValue;
+        uuidValue.fieldId   = DCGM_FI_DEV_NVSWITCH_UUID;
+        SetLatestValuesResponse({ nameValue, uuidValue });
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery = RunDiscovery();
+
+            THEN("the name and UUID are displayed as N/A")
+            {
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(discovery.output.find("Name: N/A") != std::string::npos);
+                CHECK(discovery.output.find("UUID: N/A") != std::string::npos);
+                CHECK(discovery.output.find(c_unusableValue) == std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("two NvSwitches where the response omits the second switch")
+    {
+        constexpr dcgm_field_eid_t c_firstSwitchId  = 6;
+        constexpr dcgm_field_eid_t c_secondSwitchId = 7;
+        constexpr char c_firstSwitchName[]          = "First NvSwitch";
+        AddNvSwitchWithoutValues(c_firstSwitchId);
+        AddNvSwitchWithoutValues(c_secondSwitchId);
+        SetLatestValuesResponse({
+            MakeStringFieldValue(
+                DCGM_FE_SWITCH, c_firstSwitchId, DCGM_FI_DEV_NVSWITCH_NAME, DCGM_ST_OK, c_firstSwitchName),
+            MakeStringFieldValue(DCGM_FE_SWITCH, c_firstSwitchId, DCGM_FI_DEV_NVSWITCH_UUID, DCGM_ST_OK, "16"),
+        });
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery     = RunDiscovery();
+            auto const switchSection = GetNvSwitchSection(discovery.output);
+            auto const firstRows     = GetEntityRows(switchSection, c_firstSwitchId);
+            auto const secondRows    = GetEntityRows(switchSection, c_secondSwitchId);
+            CAPTURE(discovery.output);
+
+            THEN("the returned switch shows its values and the omitted switch shows N/A")
+            {
+                REQUIRE(!firstRows.empty());
+                REQUIRE(!secondRows.empty());
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(discovery.output.find("2 NvSwitches found.") != std::string::npos);
+                CHECK(firstRows.find(fmt::format("Name: {}", c_firstSwitchName)) != std::string_view::npos);
+                CHECK(firstRows.find("UUID: 0x0000000000000010") != std::string_view::npos);
+                CHECK(firstRows.find("N/A") == std::string_view::npos);
+                CHECK(secondRows.find("Name: N/A") != std::string_view::npos);
+                CHECK(secondRows.find("UUID: N/A") != std::string_view::npos);
+                CHECK(secondRows.find(c_firstSwitchName) == std::string_view::npos);
+            }
+        }
+    }
+
+    GIVEN("an NvSwitch whose discovery setup fails at one step")
+    {
+        constexpr dcgm_field_eid_t c_switchId = 4;
+        enum class FailedStep
+        {
+            GroupCreate,
+            GroupAdd,
+            FieldGroupCreate,
+            FieldWatch,
+            LatestValuesRead,
+        };
+        auto const [failedStep, failedStepName, groupDestroys, fieldGroupDestroys, unwatches]
+            = GENERATE(Catch::Generators::table<FailedStep, char const *, int, int, int>({
+                { FailedStep::GroupCreate, "entity group create", 0, 0, 0 },
+                { FailedStep::GroupAdd, "entity group add", 1, 0, 0 },
+                { FailedStep::FieldGroupCreate, "field group create", 1, 0, 0 },
+                { FailedStep::FieldWatch, "field watch", 1, 1, 0 },
+                { FailedStep::LatestValuesRead, "latest values read", 1, 1, 1 },
+            }));
+        CAPTURE(failedStepName);
+        switch (failedStep)
+        {
+            case FailedStep::GroupCreate:
+                mockDcgmOps.m_groupManagementState.createReturn = DCGM_ST_GENERIC_ERROR;
+                break;
+            case FailedStep::GroupAdd:
+                mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_BADPARAM;
+                break;
+            case FailedStep::FieldGroupCreate:
+                mockDcgmOps.m_fieldGroupState.createReturn = DCGM_ST_BADPARAM;
+                break;
+            case FailedStep::FieldWatch:
+                mockDcgmOps.m_fieldGroupState.watchReturn = DCGM_ST_NOT_SUPPORTED;
+                break;
+            case FailedStep::LatestValuesRead:
+                mockDcgmOps.m_entitiesGetLatestValuesState.returnCode = DCGM_ST_CONNECTION_NOT_VALID;
+                break;
+        }
+        AddNvSwitchWithoutValues(c_switchId);
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery = RunDiscovery();
+
+            THEN("the switch is listed with N/A values and the created resources are released")
+            {
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(discovery.output.find("1 NvSwitch found.") != std::string::npos);
+                CHECK(discovery.output.find("Name: N/A") != std::string::npos);
+                CHECK(discovery.output.find("UUID: N/A") != std::string::npos);
+                CHECK(mockDcgmOps.m_groupManagementState.destroyCallCount == groupDestroys);
+                CHECK(mockDcgmOps.m_fieldGroupState.destroyCallCount == fieldGroupDestroys);
+                CHECK(mockDcgmOps.m_fieldGroupState.unwatchCallCount == unwatches);
+            }
+        }
+    }
+
+    GIVEN("an NvSwitch and a ConnectX with the same entity ID")
+    {
+        constexpr dcgm_field_eid_t c_entityId    = 0;
+        constexpr char c_switchName[]            = "SW-0";
+        constexpr char c_switchDisplayedUuid[]   = "UUID: 0x0000000000000010";
+        constexpr char c_connectXName[]          = "IB-CX-0";
+        constexpr char c_connectXDisplayedGuid[] = "GUID: 16 ";
+        AddNvSwitch(c_entityId, c_switchName, "16");
+        AddConnectX(c_entityId, c_connectXName, "16");
+
+        WHEN("discovered devices are displayed")
+        {
+            auto const discovery       = RunDiscovery();
+            auto const switchSection   = GetNvSwitchSection(discovery.output);
+            auto const connectXSection = GetConnectXSection(discovery.output);
+            CAPTURE(discovery.output);
+
+            THEN("each device shows only the values of its own entity group")
+            {
+                REQUIRE(!switchSection.empty());
+                REQUIRE(!connectXSection.empty());
+                CHECK(discovery.result == DCGM_ST_OK);
+                CHECK(switchSection.find(fmt::format("Name: {}", c_switchName)) != std::string_view::npos);
+                CHECK(switchSection.find(c_switchDisplayedUuid) != std::string_view::npos);
+                CHECK(switchSection.find(c_connectXName) == std::string_view::npos);
+                CHECK(switchSection.find("GUID:") == std::string_view::npos);
+                CHECK(connectXSection.find(fmt::format("Name: {}", c_connectXName)) != std::string_view::npos);
+                CHECK(connectXSection.find(c_connectXDisplayedGuid) != std::string_view::npos);
+                CHECK(connectXSection.find(c_switchName) == std::string_view::npos);
+                CHECK(connectXSection.find("UUID:") == std::string_view::npos);
+            }
+        }
+    }
+}
+
 TEST_CASE("Query::DisplayCpuInfo")
 {
     GIVEN("a Query object and mocked CPU hierarchy")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Query query(&mockDcgmOps);
+        Query query(mockDcgmOps);
         auto handle = static_cast<dcgmHandle_t>(0x91);
 
         SECTION("CPU attributes are displayed")
@@ -411,7 +987,7 @@ TEST_CASE("Query::DisplayGroupInfo")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
         mockDcgmOps.m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
-        Query query(&mockDcgmOps);
+        Query query(mockDcgmOps);
         auto handle = static_cast<dcgmHandle_t>(0x92);
         mockDcgmOps.m_groupInfoState.overrideInfo
             = DcgmNs::MockDcgmOps::MakeGroupInfo("query-group", { { DCGM_FE_GPU, 0 }, { DCGM_FE_CPU, 1 } });

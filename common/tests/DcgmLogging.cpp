@@ -13,32 +13,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <catch2/catch_all.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <DcgmLogging.h>
+#include <DcgmLoggingImpl.h>
 
 #include <ScopedEnvVars.hpp>
 
 #include <limits>
 #include <type_traits>
 #include <utility>
-
-SCENARIO("DcgmLogging: initialization preserves the legacy interface and supports an explicit status")
-{
-    THEN("the existing three-argument call returns void")
-    {
-        STATIC_REQUIRE(
-            std::is_same_v<decltype(DcgmLoggingInit("-", DcgmLoggingSeverityError, DcgmLoggingSeverityNone)), void>);
-    }
-
-    THEN("the four-argument overload reports status through a reference")
-    {
-        STATIC_REQUIRE(
-            std::is_same_v<decltype(DcgmLoggingInit(
-                               "-", DcgmLoggingSeverityError, DcgmLoggingSeverityNone, std::declval<dcgmReturn_t &>())),
-                           void>);
-    }
-}
 
 
 template <class... TArgs>
@@ -191,4 +175,12 @@ SCENARIO("DcgmLogging reads log settings from arguments and environment")
             }
         }
     }
+}
+
+SCENARIO("DcgmLogging: initialization supports status reporting and the existing void interface")
+{
+    STATIC_REQUIRE(std::is_void_v<decltype(DcgmLoggingInit("-", DcgmLoggingSeverityInfo, DcgmLoggingSeverityNone))>);
+    STATIC_REQUIRE(std::is_same_v<decltype(DcgmLogging::init("-", DcgmLoggingSeverityInfo)), dcgmReturn_t>);
+    STATIC_REQUIRE(std::is_void_v<decltype(DcgmLoggingInit(
+                       "-", DcgmLoggingSeverityInfo, DcgmLoggingSeverityNone, std::declval<dcgmReturn_t &>()))>);
 }

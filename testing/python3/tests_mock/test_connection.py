@@ -1,4 +1,4 @@
-# Copyright (c) 2023, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2023-2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
 from tests.test_connection import _connect_v3_helper
 from tests.test_connection import _test_connection_helper
 import test_utils
+from test_globals import DCGM_ALT_PORT_A, DCGM_ALT_PORT_C
 import utils
 import pydcgm
 import dcgm_structs
@@ -153,7 +154,9 @@ def test_dcgm_ipv6_loopback(handle, gpuIds):
     nvHe = apps.NvHostEngineApp(['-b', '[::1]'])
     nvHe.start(timeout=90)
 
-    handle = pydcgm.DcgmHandle(ipAddress='[::1]', timeoutMs=90)
+    # A hostengine started by a parallel test worker has a port of its own.
+    address = '[::1]' if nvHe.port is None else '[::1]:%d' % nvHe.port
+    handle = pydcgm.DcgmHandle(ipAddress=address, timeoutMs=90)
     assert handle
     dcgmSystem = handle.GetSystem()
     gpuIds = dcgmSystem.discovery.GetAllGpuIds()
@@ -175,7 +178,7 @@ def test_dcgm_connection_versions(handle, gpuIds):
     '''
     Test that different versions of dcgmConnect_v2 work
     '''
-    localhostStr = "127.0.0.1"
+    localhostStr = test_utils.hostengine_address("127.0.0.1")
 
     v1Struct = dcgm_structs.c_dcgmConnectV2Params_v1()
     v1Struct.version = dcgm_structs.c_dcgmConnectV2Params_version1
@@ -218,17 +221,19 @@ def test_dcgm_connection_domain_socket(handle, gpuIds, domainSocketFilename):
     _test_connection_helper(domainSocketFilename)
 
 
-defaultSocketFilename = '/tmp/nv-hostengine'
+defaultSocketFilename = test_utils.worker_unique_path('/tmp/nv-hostengine')
 
 
 @test_utils.run_only_as_root()
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(20,
-                                            ipAddress='/tmp/nv-hostengine',
-                                            domainSocketFilename='/tmp/nv-hostengine',
+                                            ipAddress=test_utils.worker_unique_path(
+                                                '/tmp/nv-hostengine'),
+                                            domainSocketFilename=test_utils.worker_unique_path(
+                                                '/tmp/nv-hostengine'),
                                             heArgs=[
-                                                '-d', '/tmp/nv-hostengine'],
+                                                '-d', test_utils.worker_unique_path('/tmp/nv-hostengine')],
                                             initializedClient=True)
 @test_utils.run_with_nvml_injected_gpus()
 @test_utils.run_only_with_nvml()
@@ -245,10 +250,11 @@ def test_dcgm_connection_domain_socket_default(handle, gpuIds):
 @test_utils.run_only_with_nvml()
 def test_multiple_hostengine_connections(handle, gpuIds):
 
-    he2app = apps.NvHostEngineApp(args=["-p 7777"], pid_dir="/tmp")
+    he2app = apps.NvHostEngineApp(
+        args=["-p", str(DCGM_ALT_PORT_C)], pid_dir="/tmp")
     he2app.start(timeout=10)
 
-    remotehostStr = "127.0.0.1:7777"
+    remotehostStr = f"127.0.0.1:{DCGM_ALT_PORT_C}"
 
     he2 = dcgm_structs.c_dcgmConnectV2Params_v2()
     he2.version = dcgm_structs.c_dcgmConnectV2Params_version2
@@ -273,14 +279,15 @@ def test_multiple_hostengine_connections(handle, gpuIds):
 
 @test_utils.run_with_standalone_host_engine(20,
                                             ipAddress='localHost',
-                                            heArgs=['--port', '5545'],
+                                            heArgs=[
+                                                '--port', str(DCGM_ALT_PORT_A)],
                                             initializedClient=True,
-                                            port=5545)
+                                            port=DCGM_ALT_PORT_A)
 @test_utils.run_with_injection_gpus(1)
 @test_utils.run_only_with_nvml()
 def test_dcgm_connect_v3_ip4(handle, gpuIds):
     _connect_v3_helper(
-        'localhost:5545', dcgm_structs.c_dcgmConnectV3Params_v1())
+        f'localhost:{DCGM_ALT_PORT_A}', dcgm_structs.c_dcgmConnectV3Params_v1())
 
 
 @test_utils.run_with_ipv6_enabled()
@@ -289,23 +296,25 @@ def test_dcgm_connect_v3_ip4(handle, gpuIds):
                                             heArgs=['-b',
                                                     '[::1]',
                                                     '--port',
-                                                    '5545'],
+                                                    str(DCGM_ALT_PORT_A)],
                                             initializedClient=True,
-                                            port=5545)
+                                            port=DCGM_ALT_PORT_A)
 @test_utils.run_with_injection_gpus(1)
 @test_utils.run_only_with_nvml()
 def test_dcgm_connect_v3_ip6(handle, gpuIds):
-    _connect_v3_helper('tcp://[::1]:5545',
+    _connect_v3_helper(f'tcp://[::1]:{DCGM_ALT_PORT_A}',
                        dcgm_structs.c_dcgmConnectV3Params_v1())
 
 
 @test_utils.run_with_standalone_host_engine(20,
-                                            ipAddress='unix:///tmp/nv-hostengine_test',
+                                            ipAddress='unix://' +
+                                            test_utils.worker_unique_path(
+                                                '/tmp/nv-hostengine_test'),
                                             heArgs=['-d',
-                                                    '/tmp/nv-hostengine_test'],
+                                                    test_utils.worker_unique_path('/tmp/nv-hostengine_test')],
                                             initializedClient=True)
 @test_utils.run_with_injection_gpus(1)
 @test_utils.run_only_with_nvml()
 def test_dcgm_connect_v3_domain_socket(handle, gpuIds):
-    _connect_v3_helper('unix:///tmp/nv-hostengine_test',
+    _connect_v3_helper('unix://' + test_utils.worker_unique_path('/tmp/nv-hostengine_test'),
                        dcgm_structs.c_dcgmConnectV3Params_v1())

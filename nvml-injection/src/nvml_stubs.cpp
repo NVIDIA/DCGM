@@ -268,20 +268,6 @@ nvmlReturn_t nvmlDeviceInjectForFollowingCalls(nvmlDevice_t nvmlDevice,
     return NVML_SUCCESS;
 }
 
-nvmlReturn_t nvmlCreateDevice(unsigned int index)
-{
-    auto injectedNvml = InjectedNvml::GetInstance();
-    InjectionArgument indexArg(index);
-    if (injectedNvml->SimpleDeviceCreate(INJECTION_INDEX_KEY, indexArg) == 0)
-    {
-        return NVML_SUCCESS;
-    }
-    else
-    {
-        return NVML_ERROR_INVALID_ARGUMENT;
-    }
-}
-
 nvmlReturn_t nvmlGetFuncCallCount(injectNvmlFuncCallCounts_t *funcCallCounts)
 {
     if (!funcCallCounts)

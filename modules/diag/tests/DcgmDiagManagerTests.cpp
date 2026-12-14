@@ -30,14 +30,21 @@
 #include <MockFileHandle.h>
 #include <MockUserCredentialsOps.h>
 #include <NvvsExitCode.h>
+#include <NvvsStructs.h>
+#include <ScopedFd.hpp>
 #include <UniquePtrUtil.h>
 #include <dcgm_config_structs.h>
 #include <dcgm_core_structs.h>
 #include <dcgm_errors.h>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <csignal>
+#include <cstring>
+#include <functional>
 #include <optional>
+#include <sys/mman.h>
 #include <unistd.h>
 
 
@@ -55,6 +62,7 @@ public:
     using DcgmDiagManager::CheckAndHandleRunningFlag;
     using DcgmDiagManager::CreateNvvsCommand;
     using DcgmDiagManager::DcgmDiagManager;
+    using DcgmDiagManager::EnrichMigConfigurationError;
     using DcgmDiagManager::GetCompareTestName;
     using DcgmDiagManager::GetDetachedGpus;
     using DcgmDiagManager::GetTestIndex;
@@ -65,11 +73,11 @@ public:
     using DcgmDiagManager::PauseResumeHostEngine;
     using DcgmDiagManager::PerformNVVSExecute;
     using DcgmDiagManager::ReadDataFromFd;
+    using DcgmDiagManager::RerunEudDiagAsRoot;
     using DcgmDiagManager::ResetGpuAndEnforceConfig;
     using DcgmDiagManager::RunDiagAndAction;
     using DcgmDiagManager::UpdateDiagStatus;
 };
-
 
 dcgmReturn_t PostRequestToCoreMock(dcgm_module_command_header_t *header, void *poster)
 {
@@ -146,7 +154,162 @@ std::set<std::string> NewTmpDcgmPaths(std::set<std::string> const &before, std::
     return diff;
 }
 
+struct MigProfileErrorContext
+{
+    unsigned int instanceSlices  = 1;
+    unsigned int computeSlices   = 0;
+    dcgmReturn_t hierarchyStatus = DCGM_ST_OK;
+    dcgmReturn_t lookupStatus    = DCGM_ST_OK;
+    std::array<char const *, 2> names { "MIG 7g.80gb", "MIG 7g.80gb+gfx" };
+    unsigned int lookupCalls   = 0;
+    unsigned int expectedGpuId = 0;
+};
+
+dcgmReturn_t PostMigProfileErrorRequest(dcgm_module_command_header_t *header, void *poster)
+{
+    auto &context = *static_cast<MigProfileErrorContext *>(poster);
+    if (header->subCommand == DcgmCoreReqPopulateMigHierarchy)
+    {
+        if (context.hierarchyStatus != DCGM_ST_OK)
+        {
+            return context.hierarchyStatus;
+        }
+        auto &query          = *reinterpret_cast<dcgmCoreGetGpuInstanceHierarchy_t *>(header);
+        query.response.count = context.computeSlices == 0 ? 1 : 2;
+        query.response.entityList[0].entity.entityGroupId   = DCGM_FE_GPU_I;
+        query.response.entityList[0].entity.entityId        = 100;
+        query.response.entityList[0].parent.entityGroupId   = DCGM_FE_GPU;
+        query.response.entityList[0].parent.entityId        = 0;
+        query.response.entityList[0].info.nvmlProfileSlices = context.instanceSlices;
+        if (context.computeSlices != 0)
+        {
+            query.response.entityList[1].entity.entityGroupId   = DCGM_FE_GPU_CI;
+            query.response.entityList[1].entity.entityId        = 200;
+            query.response.entityList[1].parent.entityGroupId   = DCGM_FE_GPU_I;
+            query.response.entityList[1].parent.entityId        = 100;
+            query.response.entityList[1].info.nvmlProfileSlices = context.computeSlices;
+        }
+        return DCGM_ST_OK;
+    }
+    if (header->subCommand == DcgmCoreReqIdSendModuleCommand)
+    {
+        auto &request = *reinterpret_cast<dcgmCoreSendModuleCommand_t *>(header);
+        auto &message = *reinterpret_cast<dcgm_core_msg_get_full_gpu_mig_profile_names_v1 *>(request.command);
+        CHECK(message.header.subCommand == DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES);
+        CHECK(message.gpuId == context.expectedGpuId);
+        ++context.lookupCalls;
+        message.cmdRet                     = context.lookupStatus;
+        message.profiles.fullGpuSliceCount = 7;
+        message.profiles.count             = context.names.size();
+        for (std::size_t index = 0; index < context.names.size(); ++index)
+        {
+            SafeCopyTo(message.profiles.names[index], context.names[index]);
+        }
+        request.response = DCGM_ST_OK;
+        return DCGM_ST_OK;
+    }
+    return DCGM_ST_NOT_SUPPORTED;
+}
+
 } //namespace
+
+TEST_CASE("DcgmDiagManager enriches a verified partial MIG system error")
+{
+    MigProfileErrorContext context;
+    dcgmCoreCallbacks_t callbacks {};
+    callbacks.version  = dcgmCoreCallbacks_version;
+    callbacks.postfunc = PostMigProfileErrorRequest;
+    callbacks.poster   = &context;
+    TestDcgmDiagManager manager(callbacks);
+    auto result = MakeUniqueZero<dcgmDiagResponse_v12>();
+    DcgmDiagResponseWrapper response;
+    REQUIRE(response.SetVersion(result.get()) == DCGM_ST_OK);
+
+    std::string const original   = "GPU 0's MIG configuration is incompatible with the diagnostic because it prevents "
+                                   "access to the entire GPU.";
+    std::string expectedProfiles = "MIG 7g.80gb, MIG 7g.80gb+gfx";
+    bool anotherError            = false;
+    SECTION("the GPU instance is partial")
+    {
+        context.instanceSlices = 1;
+    }
+    SECTION("the compute instance is partial")
+    {
+        context.instanceSlices = 7;
+        context.computeSlices  = 1;
+    }
+    SECTION("the driver repeats a full-GPU profile name")
+    {
+        context.names[1] = "MIG 7g.80gb";
+        expectedProfiles = "MIG 7g.80gb";
+    }
+    SECTION("another system error is present")
+    {
+        anotherError = true;
+        response.RecordSystemError("another error");
+    }
+    response.RecordSystemError(original);
+    manager.EnrichMigConfigurationError(response);
+
+    std::string const expectedError
+        = original
+          + " To run the diagnostic, configure a full-GPU GPU instance and a compute instance that covers "
+            "the entire GPU. Available GPU instance profiles: "
+          + expectedProfiles + ".";
+    CHECK(response.GetSystemErr() == (anotherError ? "another error\n" + expectedError : expectedError));
+    CHECK(result->numErrors == (anotherError ? 2 : 1));
+    CHECK(result->errors[0].code == DCGM_FR_INTERNAL);
+    CHECK(context.lookupCalls == 1);
+}
+
+TEST_CASE("DcgmDiagManager keeps the original MIG system error when advice is untrustworthy")
+{
+    MigProfileErrorContext context;
+    dcgmCoreCallbacks_t callbacks {};
+    callbacks.version  = dcgmCoreCallbacks_version;
+    callbacks.postfunc = PostMigProfileErrorRequest;
+    callbacks.poster   = &context;
+    TestDcgmDiagManager manager(callbacks);
+    auto result = MakeUniqueZero<dcgmDiagResponse_v12>();
+    DcgmDiagResponseWrapper response;
+    REQUIRE(response.SetVersion(result.get()) == DCGM_ST_OK);
+
+    std::string original = "GPU 0's MIG configuration is incompatible with the diagnostic because it prevents "
+                           "access to the entire GPU.";
+    SECTION("the layout already covers the GPU")
+    {
+        context.instanceSlices = 7;
+    }
+    SECTION("the MIG hierarchy is unavailable")
+    {
+        context.hierarchyStatus = DCGM_ST_NO_DATA;
+    }
+    SECTION("the exact-name lookup fails")
+    {
+        context.lookupStatus = DCGM_ST_NO_DATA;
+    }
+    SECTION("one name is empty")
+    {
+        context.names[1] = "";
+    }
+    SECTION("the error belongs to another GPU")
+    {
+        context.expectedGpuId = 1;
+        original = "GPU 1's MIG configuration is incompatible with the diagnostic because it prevents access to the "
+                   "entire GPU.";
+    }
+    SECTION("the error has different wording")
+    {
+        original = "Unrelated diagnostic error";
+    }
+
+    response.RecordSystemError(original);
+    manager.EnrichMigConfigurationError(response);
+
+    CHECK(response.GetSystemErr() == original);
+    CHECK(result->numErrors == 1);
+    CHECK(result->errors[0].code == DCGM_FR_INTERNAL);
+}
 
 TEST_CASE("DcgmDiagManager::ReadDataFromFd")
 {
@@ -270,7 +433,7 @@ TEST_CASE("DcgmDiagManager state and argument helpers")
 
     SECTION("GIVEN run options WHEN validation levels and explicit tests are used THEN arguments are assembled")
     {
-        dcgmRunDiag_v10 drd {};
+        dcgmRunDiag_v12 drd {};
         std::vector<std::string> args;
 
         drd.validate = DCGM_POLICY_VALID_SV_SHORT;
@@ -300,22 +463,82 @@ TEST_CASE("DcgmDiagManager state and argument helpers")
         SafeCopyTo(drd.testParms[0], "diagnostic.test_duration=5");
         SafeCopyTo(drd.testParms[1], "pcie.h2d_d2h_single_pinned=1");
         REQUIRE(diagManager.AddRunOptions(args, &drd) == DCGM_ST_OK);
-        REQUIRE(args.size() == 4);
+        REQUIRE(args.size() == 6);
         CHECK(args[0] == "--specifiedtest");
         CHECK(args[1] == "diagnostic,pcie");
-        CHECK(args[2] == "--parameters");
-        CHECK(args[3] == "diagnostic.test_duration=5;pcie.h2d_d2h_single_pinned=1");
+        CHECK(args[2] == "--matrix-seed");
+        CHECK(args[3] == "30");
+        CHECK(args[4] == "--parameters");
+        CHECK(args[5] == "diagnostic.test_duration=5;pcie.h2d_d2h_single_pinned=1");
     }
 
     SECTION("GIVEN an invalid run validation level WHEN options are added THEN bad parameter is returned")
     {
-        dcgmRunDiag_v10 drd {};
+        dcgmRunDiag_v12 drd {};
         drd.validate = static_cast<dcgmPolicyValidation_t>(0xFFFFFFFF);
         std::vector<std::string> args;
 
         CHECK(diagManager.AddRunOptions(args, &drd) == DCGM_ST_BADPARAM);
         CHECK(args.size() == 1);
         CHECK(args[0] == "--specifiedtest");
+    }
+}
+
+TEST_CASE("DcgmDiagManager: matrix seeds rotate across diagnostic NVVS processes")
+{
+    dcgmCoreCallbacks_t coreCallbacks {};
+    TestDcgmDiagManager diagManager(coreCallbacks);
+    auto seedFor = [](TestDcgmDiagManager &manager, char const *testName, char const *testParameter = "") {
+        dcgmRunDiag_v12 drd {};
+        SafeCopyTo(drd.testNames[0], testName);
+        SafeCopyTo(drd.testParms[0], testParameter);
+        std::vector<std::string> args;
+        REQUIRE(manager.AddRunOptions(args, &drd) == DCGM_ST_OK);
+        if (testParameter[0] != '\0')
+        {
+            CHECK(CommandLineArgUtils::ArgAfter(args, "--parameters") == testParameter);
+        }
+        else
+        {
+            CHECK_FALSE(CommandLineArgUtils::ContainsArg(args, "--parameters"));
+        }
+        return CommandLineArgUtils::ContainsArg(args, "--matrix-seed")
+                   ? CommandLineArgUtils::ArgAfter(args, "--matrix-seed")
+                   : std::string {};
+    };
+
+    SECTION("five commands rotate for individual tests, suites, and categories")
+    {
+        auto const selector = GENERATE("diagnostic", "Diagnostic", "long", "xlong", "production_testing", "Hardware");
+        CAPTURE(selector);
+        for (auto const expected : { "10", "20", "30", "40", "10" })
+        {
+            CHECK(seedFor(diagManager, selector) == expected);
+        }
+    }
+
+    SECTION("explicit and non-diagnostic commands do not consume a seed")
+    {
+        auto const parameter = GENERATE("diagnostic.matrix_seed=1234",
+                                        "Diagnostic.matrix_seed=1234",
+                                        "pcie.test_duration=5;DIAGNOSTIC.matrix_seed=1234");
+        CAPTURE(parameter);
+        CHECK(seedFor(diagManager, "diagnostic") == "10");
+        CHECK(seedFor(diagManager, "diagnostic", parameter).empty());
+        CHECK(seedFor(diagManager, "pcie").empty());
+        CHECK(seedFor(diagManager, "diagnostic") == "20");
+    }
+
+    SECTION("a substring in another parameter is not an explicit override")
+    {
+        CHECK(seedFor(diagManager, "diagnostic", "other.diagnostic.matrix_seed=1234") == "10");
+    }
+
+    SECTION("a new manager starts a fresh rotation")
+    {
+        CHECK(seedFor(diagManager, "diagnostic") == "10");
+        TestDcgmDiagManager restartedDiagManager(coreCallbacks);
+        CHECK(seedFor(restartedDiagManager, "diagnostic") == "10");
     }
 }
 
@@ -1407,8 +1630,8 @@ TEST_CASE("DcgmDiagManager::RunDiag records expectedNumEntities mismatches as sy
 
     DcgmDiagManager diagManager(coreCallbacks);
 
-    dcgmRunDiag_v10 drd {};
-    drd.version = dcgmRunDiag_version10;
+    dcgmRunDiag_v12 drd {};
+    drd.version = dcgmRunDiag_version12;
     drd.groupId = DCGM_GROUP_NULL;
     SafeCopyTo(drd.entityIds, "*,cpu:*");
     SafeCopyTo(drd.expectedNumEntities, "gpu:2");
@@ -1424,14 +1647,48 @@ TEST_CASE("DcgmDiagManager::RunDiag records expectedNumEntities mismatches as sy
     CHECK(response.GetSystemErr() == "Expected 2 GPUs, but found 1 GPU selected for the diagnostic.");
 }
 
+namespace
+{
+constexpr char const *c_testThresholdsChecksum = "0123456789abcdef0123456789abcdef";
+constexpr char const *c_nvvsBinary             = "nvvs";
+constexpr char const *c_checksumOption         = "--error-thresholds-checksum";
+
+dcgmReturn_t PostThresholdsChecksum(dcgm_module_command_header_t *header, void *)
+{
+    if (header->subCommand == DcgmCoreReqIdGetConfiguredLogFilePath)
+    {
+        auto *msg = reinterpret_cast<dcgmCoreGetConfiguredLogFilePath_v1 *>(header);
+        SafeCopyTo(msg->logFile, "-");
+        return DCGM_ST_OK;
+    }
+    if (header->subCommand != DcgmCoreReqIdGetErrorThresholdsChecksum)
+    {
+        return DCGM_ST_NOT_SUPPORTED;
+    }
+
+    auto *msg = reinterpret_cast<dcgmCoreGetErrorThresholdsChecksum_t *>(header);
+    SafeCopyTo(msg->response.checksum, c_testThresholdsChecksum);
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t PostEmptyThresholdsChecksum(dcgm_module_command_header_t *, void *)
+{
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t PostRejectedThresholdsChecksum(dcgm_module_command_header_t *, void *)
+{
+    return DCGM_ST_MODULE_NOT_LOADED;
+}
+} // namespace
+
+
 TEST_CASE("DcgmDiagManager - /tmp/tmp-dcgm-* files are handled correctly")
 {
     dcgmCoreCallbacks_t coreCallbacks = {};
-    coreCallbacks.postfunc            = [](dcgm_module_command_header_t *, void *) -> dcgmReturn_t {
-        return DCGM_ST_NOT_SUPPORTED;
-    };
+    coreCallbacks.postfunc            = PostThresholdsChecksum;
     TestDcgmDiagManager diagManager(coreCallbacks);
-    dcgmRunDiag_v10 drd = {};
+    dcgmRunDiag_v12 drd = {};
     drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
     snprintf(drd.configFileContents, sizeof(drd.configFileContents), "test data\n");
     std::vector<std::string> cmdArgs;
@@ -1494,17 +1751,15 @@ TEST_CASE("DcgmDiagManager - /tmp/tmp-dcgm-* files are handled correctly")
 TEST_CASE("DcgmDiagManager::CreateNvvsCommand builds run options")
 {
     dcgmCoreCallbacks_t coreCallbacks = {};
-    coreCallbacks.postfunc            = [](dcgm_module_command_header_t *, void *) -> dcgmReturn_t {
-        return DCGM_ST_NOT_SUPPORTED;
-    };
+    coreCallbacks.postfunc            = PostThresholdsChecksum;
     TestDcgmDiagManager diagManager(coreCallbacks);
     DcgmDiagManager::ConfigFileGuard configFileGuard;
 
 
     SECTION("GIVEN an invalid validation level WHEN run options are added THEN bad parameter is returned")
     {
-        dcgmRunDiag_v10 drd = {};
-        drd.validate        = static_cast<dcgmPolicyValidation_t>(999);
+        dcgmRunDiag_v12 drd = {};
+        drd.validate        = static_cast<dcgmPolicyValidation_t>(DCGM_POLICY_VALID_SV_XLONG + 1);
         std::vector<std::string> cmdArgs;
 
         CHECK(diagManager.AddRunOptions(cmdArgs, &drd) == DCGM_ST_BADPARAM);
@@ -1514,7 +1769,7 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand builds run options")
 
     SECTION("GIVEN named tests and parameters WHEN command is created THEN they override validation level")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_LONG;
         SafeCopyTo(drd.testNames[0], "diagnostic");
         SafeCopyTo(drd.testNames[1], "targeted_power");
@@ -1534,14 +1789,18 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand builds run options")
         CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "--specifiedtest") == "diagnostic,targeted_power");
         CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "--parameters")
               == "diagnostic.test_duration=5;targeted_power.power=250");
+        CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "--matrix-seed") == "10");
         CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "--entity-id") == "gpu:0");
         CHECK(CommandLineArgUtils::ContainsArg(cmdArgs, "--configless"));
         CHECK_FALSE(CommandLineArgUtils::ContainsArg(cmdArgs, "--rerun-as-root"));
+        CHECK_FALSE(CommandLineArgUtils::ContainsArg(cmdArgs, "-l"));
     }
 
     SECTION("GIVEN miscellaneous run options WHEN command is created THEN each option is emitted")
     {
-        dcgmRunDiag_v10 drd   = {};
+        auto const statsPrefix = GENERATE("", "stats", "session-1", "run_2.json");
+        CAPTURE(statsPrefix);
+        dcgmRunDiag_v12 drd   = {};
         drd.validate          = DCGM_POLICY_VALID_SV_XLONG;
         drd.flags             = DCGM_RUN_FLAGS_STATSONFAIL | DCGM_RUN_FLAGS_VERBOSE | DCGM_RUN_FLAGS_FAIL_EARLY;
         drd.debugLevel        = DcgmLoggingSeverityDebug;
@@ -1549,8 +1808,8 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand builds run options")
         drd.currentIteration  = 2;
         drd.totalIterations   = 4;
         drd.watchFrequency    = 123456;
-        SafeCopyTo(drd.debugLogFile, "/tmp/nvvs-debug.log");
-        SafeCopyTo(drd.statsPath, "/tmp/nvvs-stats");
+        SafeCopyTo(drd.debugLogFile, "-");
+        SafeCopyTo(drd.statsPrefix, statsPrefix);
         SafeCopyTo(drd.clocksEventMask, "hw_slowdown");
         SafeCopyTo(drd.ignoreErrorCodes, "12,34");
         std::vector<std::string> cmdArgs;
@@ -1561,15 +1820,21 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand builds run options")
                                               configFileGuard,
                                               "0,1",
                                               "gpu:0",
-                                              DcgmDiagManager::ExecuteWithServiceAccount::No)
+                                              DcgmDiagManager::ExecuteWithServiceAccount::No,
+                                              "/tmp/nvvs-stats")
                 == DCGM_ST_OK);
 
         CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "--specifiedtest") == "xlong");
         CHECK(CommandLineArgUtils::ContainsArg(cmdArgs, "--rerun-as-root"));
         CHECK(CommandLineArgUtils::ContainsArg(cmdArgs, "--statsonfail"));
         CHECK(CommandLineArgUtils::ContainsArg(cmdArgs, "-v"));
-        CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "-l") == "/tmp/nvvs-debug.log");
+        CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "-l") == "-");
         CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "--statspath") == "/tmp/nvvs-stats");
+        CHECK(CommandLineArgUtils::ContainsArg(cmdArgs, "--stats-prefix") == !std::string_view(statsPrefix).empty());
+        if (!std::string_view(statsPrefix).empty())
+        {
+            CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "--stats-prefix") == statsPrefix);
+        }
         CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "-f") == "0,1");
         CHECK_FALSE(CommandLineArgUtils::ContainsArg(cmdArgs, "--entity-id"));
         CHECK(CommandLineArgUtils::ArgAfter(cmdArgs, "-d") == "DEBUG");
@@ -1584,7 +1849,7 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand builds run options")
 
     SECTION("GIVEN pre-populated command vector WHEN command is created THEN bad parameter is returned")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
         std::vector<std::string> cmdArgs { "already-present" };
 
@@ -1621,9 +1886,7 @@ TEST_CASE("DcgmDiagManager::GetNvvsBinPath honors NVVS_BIN_PATH only when nvvs e
 TEST_CASE("DcgmDiagManager::CreateNvvsCommand reflects environment-controlled options")
 {
     dcgmCoreCallbacks_t coreCallbacks = {};
-    coreCallbacks.postfunc            = [](dcgm_module_command_header_t *, void *) -> dcgmReturn_t {
-        return DCGM_ST_NOT_SUPPORTED;
-    };
+    coreCallbacks.postfunc            = PostThresholdsChecksum;
     DcgmDiagManager diagManager(coreCallbacks);
 
     SECTION("plugin path and disabled hang detection are emitted")
@@ -1632,7 +1895,7 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand reflects environment-controlled op
             { "NVVS_PLUGIN_DIR", "/tmp/dcgm-plugin-dir" },
             { "NVVS_HANGDETECT_DISABLE", "1" },
         });
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
         std::vector<std::string> cmdArgs;
         DcgmDiagManager::ConfigFileGuard configFileGuard;
@@ -1651,7 +1914,7 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand reflects environment-controlled op
             { "NVVS_PLUGIN_DIR", "/tmp/dcgm-plugin-dir" },
             { "NVVS_HANGDETECT_EXPIRY_SEC", "77" },
         });
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_MED;
         std::vector<std::string> cmdArgs;
         DcgmDiagManager::ConfigFileGuard configFileGuard;
@@ -1669,7 +1932,7 @@ TEST_CASE("DcgmDiagManager::CreateNvvsCommand reflects environment-controlled op
             { "NVVS_PLUGIN_DIR", "/tmp/dcgm-plugin-dir" },
             { "NVVS_HANGDETECT_EXPIRY_SEC", "not-a-number" },
         });
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_LONG;
         std::vector<std::string> cmdArgs;
         DcgmDiagManager::ConfigFileGuard configFileGuard;
@@ -1717,7 +1980,8 @@ TEST_CASE("DcgmDiagManager::UpdateDiagStatus publishes status and mapped result 
             {
                 std::memcpy(&ctx->status, fv->value.blob, sizeof(ctx->status));
             }
-            else if (fv->fieldId == DCGM_FI_DEV_DIAG_MEMORY_RESULT || fv->fieldId == DCGM_FI_DEV_DIAG_CPU_SDC_RESULT)
+            else if (fv->fieldId == DCGM_FI_DEV_DIAG_MEMORY_RESULT || fv->fieldId == DCGM_FI_DEV_DIAG_CPU_SDC_RESULT
+                     || fv->fieldId == DCGM_FI_DEV_DIAG_NIC_EUD_RESULT)
             {
                 ctx->intValues.push_back(fv->value.i64);
             }
@@ -1766,6 +2030,23 @@ TEST_CASE("DcgmDiagManager::UpdateDiagStatus publishes status and mapped result 
     REQUIRE(poster.intValues.size() == 1);
     CHECK(poster.intValues[0] == DCGM_FR_CPU_SDC_TEST_FAILED);
     CHECK(std::memcmp(&poster.status, &diagStatus, sizeof(diagStatus)) == 0);
+
+    for (unsigned int errorCode : { DCGM_FR_OK, DCGM_FR_EUD_TEST_FAILED, DCGM_FR_EUD_TIMEOUT, DCGM_FR_TEST_SKIPPED })
+    {
+        CAPTURE(errorCode);
+        poster.fieldIds.clear();
+        poster.intValues.clear();
+        diagStatus.errorCode = errorCode;
+        SafeCopyTo(diagStatus.testName, NIC_EUD_PLUGIN_NAME);
+
+        diagManager.UpdateDiagStatus({ reinterpret_cast<std::byte *>(&diagStatus), sizeof(diagStatus) });
+
+        CHECK(std::ranges::find(poster.fieldIds, DCGM_FI_DEV_DIAG_NIC_EUD_RESULT) != poster.fieldIds.end());
+        CHECK(std::ranges::find(poster.fieldIds, DCGM_FI_DEV_DIAG_STATUS) != poster.fieldIds.end());
+        REQUIRE(poster.intValues.size() == 1);
+        CHECK(poster.intValues[0] == errorCode);
+        CHECK(std::memcmp(&poster.status, &diagStatus, sizeof(diagStatus)) == 0);
+    }
 }
 
 TEST_CASE("DcgmDiagManager::HandleDetachedInaccessibleGpus updates observable response state")
@@ -2141,15 +2422,65 @@ SCENARIO("DcgmDiagManager ReadDataFromFd handles truncated frames without publis
         {
             auto const ret = diagManager.ReadDataFromFd(fileHandle, response);
 
-            THEN("EOF is tolerated and no diagnostic result frame is recorded")
+            THEN("the incomplete diagnostic is rejected and no result frame is recorded")
             {
-                CHECK(ret == DCGM_ST_OK);
+                CHECK(ret == DCGM_ST_NVVS_ERROR);
                 CHECK(responsePtr->version == 0);
                 CHECK(responsePtr->numTests == 0);
                 CHECK(response.GetSystemErr().empty());
             }
         }
     }
+}
+
+SCENARIO("DcgmDiagManager: an incomplete status channel fails the diagnostic", "[diag]")
+{
+    dcgmCoreCallbacks_t callbacks {};
+    TestDcgmDiagManager manager(callbacks);
+    MockFileHandle data;
+    auto dest = MakeUniqueZero<dcgmDiagResponse_v12>();
+    DcgmDiagResponseWrapper response;
+    REQUIRE(response.SetVersion(dest.get()) == DCGM_ST_OK);
+
+    SECTION("the channel closes before any frames arrive")
+    {
+        CHECK(manager.ReadDataFromFd(data, response) == DCGM_ST_NVVS_ERROR);
+    }
+    SECTION("a thermal status arrives without the final result")
+    {
+        DcgmNs::Nvvs::RunStatus_v1 status { DcgmNs::Nvvs::c_runStatusVersion1, 1 };
+        data.AppendToBuffer({ reinterpret_cast<std::byte *>(&status), sizeof(status) });
+
+        CHECK(manager.ReadDataFromFd(data, response) == DCGM_ST_NVVS_ERROR);
+        CHECK(response.HasGpuTemperatureStop());
+    }
+    SECTION("a read fails while receiving a header or its payload")
+    {
+        class FailingFileHandle : public MockFileHandle
+        {
+        public:
+            unsigned int readsBeforeFailure = 0;
+            ssize_t ReadExact(std::byte *buffer, size_t size) override
+            {
+                if (readsBeforeFailure == 0)
+                {
+                    return -1;
+                }
+                --readsBeforeFailure;
+                return MockFileHandle::ReadExact(buffer, size);
+            }
+            int GetErrno() const override
+            {
+                return EIO;
+            }
+        } failingData;
+        failingData.readsBeforeFailure = GENERATE(0U, 1U);
+        unsigned int version           = DcgmNs::Nvvs::c_runStatusVersion1;
+        failingData.AppendToBuffer({ reinterpret_cast<std::byte *>(&version), sizeof(version) });
+
+        CHECK(manager.ReadDataFromFd(failingData, response) == DCGM_ST_NVVS_ERROR);
+    }
+    CHECK(dest->numTests == 0);
 }
 
 
@@ -2159,7 +2490,7 @@ SCENARIO("DcgmDiagManager RunDiagAndAction propagates resource reservation failu
     auto coreCallbacks = DcgmNs::Tests::MakeResourceReservationCallbacks(context);
 
     TestDcgmDiagManager diagManager(coreCallbacks);
-    dcgmRunDiag_v10 drd = {};
+    dcgmRunDiag_v12 drd = {};
     drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
     auto responsePtr    = MakeUniqueZero<dcgmDiagResponse_v12>();
     DcgmDiagResponseWrapper response;
@@ -2219,7 +2550,7 @@ SCENARIO("DcgmDiagManager RunDiag validates request shape before launching NVVS"
 
     GIVEN("a fake GPU list and no validation/test request")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_NONE;
         SafeCopyTo(drd.fakeGpuList, "0,1");
 
@@ -2243,7 +2574,7 @@ SCENARIO("DcgmDiagManager RunDiag validates request shape before launching NVVS"
     GIVEN("a fake GPU list whose devices are not compatible")
     {
         context.sameSku     = false;
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
         SafeCopyTo(drd.fakeGpuList, "2,3");
 
@@ -2264,7 +2595,7 @@ SCENARIO("DcgmDiagManager RunDiag validates request shape before launching NVVS"
 
     GIVEN("a fake GPU list with an expected GPU count mismatch")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
         SafeCopyTo(drd.fakeGpuList, "4,5");
         SafeCopyTo(drd.expectedNumEntities, "gpu:3");
@@ -2284,7 +2615,7 @@ SCENARIO("DcgmDiagManager RunDiag validates request shape before launching NVVS"
 
     GIVEN("a fake GPU list with an invalid expected entity expression")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
         SafeCopyTo(drd.fakeGpuList, "6");
         SafeCopyTo(drd.expectedNumEntities, "cpu:1");
@@ -2304,7 +2635,7 @@ SCENARIO("DcgmDiagManager RunDiag validates request shape before launching NVVS"
 
     GIVEN("no fake GPU, group, or entity request")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.validate        = DCGM_POLICY_VALID_SV_SHORT;
         drd.groupId         = DCGM_GROUP_NULL;
 
@@ -2553,7 +2884,7 @@ SCENARIO("DcgmDiagManager RunDiagAndAction validates group and action paths befo
     GIVEN("a requested group that cannot be verified")
     {
         context.verifyReturn = DCGM_ST_NOT_CONFIGURED;
-        dcgmRunDiag_v10 drd  = {};
+        dcgmRunDiag_v12 drd  = {};
         drd.groupId          = static_cast<dcgmGpuGrp_t>(11);
         drd.validate         = DCGM_POLICY_VALID_SV_SHORT;
 
@@ -2578,7 +2909,7 @@ SCENARIO("DcgmDiagManager RunDiagAndAction validates group and action paths befo
     {
         context.updatedGroup   = 22;
         context.entitiesReturn = DCGM_ST_GENERIC_ERROR;
-        dcgmRunDiag_v10 drd    = {};
+        dcgmRunDiag_v12 drd    = {};
         drd.groupId            = static_cast<dcgmGpuGrp_t>(21);
         drd.validate           = DCGM_POLICY_VALID_SV_SHORT;
 
@@ -2603,7 +2934,7 @@ SCENARIO("DcgmDiagManager RunDiagAndAction validates group and action paths befo
     {
         context.updatedGroup = 31;
         context.entities     = { { DCGM_FE_GPU, 3 }, { DCGM_FE_CPU, 9 }, { DCGM_FE_GPU, 4 } };
-        dcgmRunDiag_v10 drd  = {};
+        dcgmRunDiag_v12 drd  = {};
         drd.groupId          = static_cast<dcgmGpuGrp_t>(30);
         drd.validate         = DCGM_POLICY_VALID_NONE;
 
@@ -2630,11 +2961,14 @@ SCENARIO("DcgmDiagManager RunDiagAndAction validates group and action paths befo
 SCENARIO("DcgmDiagManager miscellaneous NVVS options omit defaults and preserve precedence", "[diag]")
 {
     dcgmCoreCallbacks_t coreCallbacks = {};
+    coreCallbacks.postfunc            = [](dcgm_module_command_header_t *, void *) -> dcgmReturn_t {
+        return DCGM_ST_OK;
+    };
     TestDcgmDiagManager diagManager(coreCallbacks);
 
     GIVEN("default diagnostic options")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.debugLevel      = DCGM_INT32_BLANK;
         drd.watchFrequency  = 5000000;
         std::vector<std::string> cmdArgs { "nvvs" };
@@ -2659,7 +2993,7 @@ SCENARIO("DcgmDiagManager miscellaneous NVVS options omit defaults and preserve 
 
     GIVEN("fake GPU ids and entity ids are both provided")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.debugLevel      = DCGM_INT32_BLANK;
         std::vector<std::string> cmdArgs { "nvvs" };
 
@@ -2678,7 +3012,7 @@ SCENARIO("DcgmDiagManager miscellaneous NVVS options omit defaults and preserve 
 
     GIVEN("fail-early is enabled without a check interval")
     {
-        dcgmRunDiag_v10 drd = {};
+        dcgmRunDiag_v12 drd = {};
         drd.debugLevel      = DCGM_INT32_BLANK;
         drd.flags           = DCGM_RUN_FLAGS_FAIL_EARLY;
         std::vector<std::string> cmdArgs { "nvvs" };
@@ -2948,5 +3282,512 @@ SCENARIO("DcgmDiagManager external command reports child exit status contracts",
                 CHECK(stdoutStr.empty());
             }
         }
+    }
+}
+
+SCENARIO("DcgmDiagManager: an nvvs that sends no results is reported as stopped only when a stop was requested",
+         "[diag]")
+{
+    struct NoResultContext
+    {
+        unsigned int waitCalls      = 0;
+        unsigned int destroyCalls   = 0;
+        unsigned int stopCalls      = 0;
+        bool handleExists           = false;
+        int dataFd                  = -1;
+        ChildProcessHandle_t handle = 89;
+        dcgmChildProcessStatus_t status {};
+        std::function<void()> afterSpawn; //!< Runs once nvvs has been launched, e.g. to request a stop.
+        std::function<void()> afterWait; //!< Runs after waiting, before the launching thread retrieves the exit status.
+    } context;
+
+    context.status.version  = dcgmChildProcessStatus_version;
+    context.status.running  = 0;
+    context.status.exitCode = 0;
+
+    // The write end is closed right away so the data channel reaches EOF without any frame, as when nvvs is killed.
+    std::array<int, 2> pipeFds { -1, -1 };
+    if (pipe(pipeFds.data()) != 0)
+    {
+        SKIP("Cannot create the diagnostic data-channel pipe: " << std::strerror(errno));
+    }
+    close(pipeFds[1]);
+    context.dataFd = pipeFds[0];
+
+    dcgmCoreCallbacks_t coreCallbacks = {};
+    coreCallbacks.poster              = &context;
+    coreCallbacks.version             = dcgmCoreCallbacks_version;
+    coreCallbacks.postfunc            = [](dcgm_module_command_header_t *header, void *poster) -> dcgmReturn_t {
+        auto *ctx = static_cast<NoResultContext *>(poster);
+        if (header == nullptr || ctx == nullptr)
+        {
+            return DCGM_ST_BADPARAM;
+        }
+
+        switch (header->subCommand)
+        {
+            case DcgmCoreReqGetServiceAccount:
+                reinterpret_cast<dcgmCoreGetServiceAccount_t *>(header)->response.serviceAccount[0] = '\0';
+                return DCGM_ST_OK;
+            case DcgmCoreReqIdChildProcessSpawn:
+            {
+                auto *msg         = reinterpret_cast<dcgmCoreChildProcessSpawn_t *>(header);
+                ctx->handleExists = true;
+                msg->handle       = ctx->handle;
+                msg->pid          = 4321;
+                msg->ret          = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessGetStdOutHandle:
+            {
+                auto *msg = reinterpret_cast<dcgmCoreChildProcessGetStdOutHandle_t *>(header);
+                msg->fd   = -1;
+                msg->ret  = DCGM_ST_BADPARAM;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessGetStdErrHandle:
+            {
+                auto *msg = reinterpret_cast<dcgmCoreChildProcessGetStdErrHandle_t *>(header);
+                msg->fd   = -1;
+                msg->ret  = DCGM_ST_BADPARAM;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessGetDataChannelHandle:
+            {
+                auto *msg = reinterpret_cast<dcgmCoreChildProcessGetDataChannelHandle_t *>(header);
+                if (ctx->afterSpawn)
+                {
+                    ctx->afterSpawn();
+                }
+                msg->fd  = ctx->dataFd;
+                msg->ret = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessWait:
+            {
+                ctx->waitCalls++;
+                auto *msg           = reinterpret_cast<dcgmCoreChildProcessWait_t *>(header);
+                msg->ret            = ctx->handleExists ? DCGM_ST_OK : DCGM_ST_BADPARAM;
+                ctx->status.running = 0;
+                if (ctx->afterWait)
+                {
+                    ctx->afterWait();
+                }
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessStop:
+            {
+                ctx->stopCalls++;
+                auto *msg           = reinterpret_cast<dcgmCoreChildProcessStop_t *>(header);
+                msg->ret            = ctx->handleExists ? DCGM_ST_OK : DCGM_ST_BADPARAM;
+                ctx->status.running = 0;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessGetStatus:
+            {
+                auto *msg   = reinterpret_cast<dcgmCoreChildProcessGetStatus_t *>(header);
+                msg->status = ctx->status;
+                msg->ret    = ctx->handleExists ? DCGM_ST_OK : DCGM_ST_BADPARAM;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessDestroy:
+                ctx->destroyCalls++;
+                reinterpret_cast<dcgmCoreChildProcessDestroy_t *>(header)->ret
+                    = ctx->handleExists ? DCGM_ST_OK : DCGM_ST_BADPARAM;
+                ctx->handleExists = false;
+                return DCGM_ST_OK;
+            default:
+                return DCGM_ST_NOT_SUPPORTED;
+        }
+    };
+
+    auto tempRoot             = TempDir::Random("dcgm-diag-no-results-");
+    auto executable           = TempExecutable::Fixed(tempRoot.Path() / "nvvs", "#!/bin/sh\nexit 0\n");
+    auto const executablePath = executable.Path();
+
+    TestDcgmDiagManager diagManager(coreCallbacks);
+    auto responsePtr = MakeUniqueZero<dcgmDiagResponse_v12>();
+    DcgmDiagResponseWrapper response;
+    response.SetVersion(responsePtr.get());
+    std::vector<std::string> args { executablePath.string() };
+    std::string stdoutStr;
+    std::string stderrStr;
+
+    GIVEN("a diagnostic that is asked to stop after nvvs was launched")
+    {
+        diagManager.m_diagRunningFlag = DiagRunningFlag();
+        context.status.running        = 1;
+        auto requestStop              = [&diagManager]() {
+            CHECK(diagManager.StopRunningDiag("GPUs are detached") == DCGM_ST_OK);
+        };
+
+        WHEN("the diagnostic is stopped before waiting for the child")
+        {
+            context.afterSpawn = requestStop;
+            auto const ret     = diagManager.PerformExternalCommand(args, response, 301, &stdoutStr, &stderrStr);
+
+            THEN("the stop is reported and the child is still reaped")
+            {
+                CHECK(ret == DCGM_ST_DIAG_STOPPED);
+                CHECK(context.stopCalls == 1);
+                CHECK(context.waitCalls == 1);
+                CHECK(context.destroyCalls == 1);
+                CHECK_FALSE(context.handleExists);
+            }
+        }
+
+        WHEN("the diagnostic is stopped between waiting for the child and retrieving its exit status")
+        {
+            context.afterWait = requestStop;
+            auto const ret    = diagManager.PerformExternalCommand(args, response, 301, &stdoutStr, &stderrStr);
+
+            THEN("the stop is reported and the launching thread destroys the handle")
+            {
+                CHECK(ret == DCGM_ST_DIAG_STOPPED);
+                CHECK(context.stopCalls == 0);
+                CHECK(context.waitCalls == 1);
+                CHECK(context.destroyCalls == 1);
+                CHECK_FALSE(context.handleExists);
+            }
+        }
+    }
+
+    GIVEN("a diagnostic that was not asked to stop")
+    {
+        diagManager.m_diagRunningFlag = DiagRunningFlag();
+
+        WHEN("the data channel closes without a result frame")
+        {
+            auto const ret = diagManager.PerformExternalCommand(args, response, 302, &stdoutStr, &stderrStr);
+
+            THEN("the missing results are still an nvvs error and the child is reaped")
+            {
+                CHECK(ret == DCGM_ST_NVVS_ERROR);
+                CHECK(context.waitCalls == 1);
+                CHECK(context.destroyCalls == 1);
+            }
+        }
+    }
+}
+
+SCENARIO("DcgmDiagManager passes the error-threshold checksum to nvvs", "[diag]")
+{
+    auto const [caseName, postfunc, expectedRet, expectedArgs]
+        = GENERATE(table<char const *, dcgmCoreReqPost_f, dcgmReturn_t, std::vector<std::string>>({
+            { "the core reports a checksum",
+              PostThresholdsChecksum,
+              DCGM_ST_OK,
+              { c_nvvsBinary, c_checksumOption, c_testThresholdsChecksum } },
+            { "the core reports an empty checksum",
+              PostEmptyThresholdsChecksum,
+              DCGM_ST_GENERIC_ERROR,
+              { c_nvvsBinary } },
+            { "the core rejects the request",
+              PostRejectedThresholdsChecksum,
+              DCGM_ST_MODULE_NOT_LOADED,
+              { c_nvvsBinary } },
+        }));
+
+    CAPTURE(caseName);
+
+    dcgmRunDiag_v12 drd = {};
+    drd.debugLevel      = DCGM_INT32_BLANK;
+    drd.watchFrequency  = 5000000;
+    std::vector<std::string> cmdArgs { c_nvvsBinary };
+
+    dcgmCoreCallbacks_t coreCallbacks = {};
+    coreCallbacks.postfunc            = postfunc;
+    TestDcgmDiagManager diagManager(coreCallbacks);
+
+    GIVEN("a core with the given error-threshold checksum behavior")
+    {
+        WHEN("miscellaneous options are appended")
+        {
+            auto const ret = diagManager.AddMiscellaneousNvvsOptions(cmdArgs, &drd, "", "");
+
+            THEN("an unusable checksum fails instead of running nvvs unverified")
+            {
+                CHECK(ret == expectedRet);
+                CHECK(cmdArgs == expectedArgs);
+            }
+        }
+    }
+}
+
+TEMPLATE_TEST_CASE("DcgmDiagManager: thermal status survives final response frames",
+                   "[diag]",
+                   dcgmDiagResponse_v12,
+                   dcgmDiagResponse_v11,
+                   dcgmDiagResponse_v10,
+                   dcgmDiagResponse_v9,
+                   dcgmDiagResponse_v8)
+{
+    MockFileHandle data;
+    dcgmDiagStatus_v1 actualStatus {};
+    dcgmCoreCallbacks_t callbacks {};
+    callbacks.version  = dcgmCoreCallbacks_version;
+    callbacks.postfunc = PostRequestToCoreMock;
+    callbacks.poster   = &actualStatus;
+    TestDcgmDiagManager manager(callbacks);
+    auto source     = MakeUniqueZero<TestType>();
+    source->version = DcgmNs::ResponseVersionTrait<TestType>::version;
+    auto dest       = MakeUniqueZero<TestType>();
+    DcgmDiagResponseWrapper response;
+    REQUIRE(response.SetVersion(dest.get()) == DCGM_ST_OK);
+    dcgmDiagStatus_v1 status {};
+    status.version               = dcgmDiagStatus_version1;
+    status.errorCode             = GENERATE(DCGM_FR_TEMP_VIOLATION, DCGM_FR_INTERNAL);
+    auto const expectThermalStop = GENERATE(false, true);
+    SafeCopyTo(status.testName, "diagnostic");
+    data.AppendToBuffer({ reinterpret_cast<std::byte *>(&status), sizeof(status) });
+    DcgmNs::Nvvs::RunStatus_v1 runStatus { DcgmNs::Nvvs::c_runStatusVersion1, expectThermalStop ? 1U : 0U };
+    data.AppendToBuffer({ reinterpret_cast<std::byte *>(&runStatus), sizeof(runStatus) });
+    runStatus.gpuTemperatureStop = 0;
+    data.AppendToBuffer({ reinterpret_cast<std::byte *>(&runStatus), sizeof(runStatus) });
+    status.errorCode = DCGM_FR_TEST_SKIPPED;
+    SafeCopyTo(status.testName, "eud");
+    data.AppendToBuffer({ reinterpret_cast<std::byte *>(&status), sizeof(status) });
+    data.AppendToBuffer({ reinterpret_cast<std::byte *>(source.get()), sizeof(*source) });
+    REQUIRE(manager.ReadDataFromFd(data, response) == DCGM_ST_OK);
+    CHECK(response.HasGpuTemperatureStop() == expectThermalStop);
+    CHECK(std::memcmp(source.get(), dest.get(), sizeof(*source)) == 0);
+}
+
+SCENARIO("DcgmDiagManager: channel failures prevent privileged EUD reruns", "[diag]")
+{
+    struct NonRootCredentials
+    {
+        std::optional<UserCredentials> GetUserCredentials(char const *) const
+        {
+            return UserCredentials { .gid = 1001, .uid = 1001, .groups = { 1001 } };
+        }
+        bool operator==(NonRootCredentials const &) const = default;
+    };
+    struct LaunchContext
+    {
+        unsigned launches = 0;
+        int dataFd        = -1;
+    } context;
+    auto const channelState = GENERATE(std::string("empty"), std::string("truncated"), std::string("complete"));
+    CAPTURE(channelState);
+    ScopedFd data(memfd_create("nvvs-status-failure", MFD_CLOEXEC));
+    REQUIRE(data.Get() >= 0);
+    if (channelState == "truncated")
+    {
+        unsigned int version = DcgmNs::Nvvs::c_runStatusVersion1;
+        REQUIRE(write(data.Get(), &version, sizeof(version)) == sizeof(version));
+    }
+    else if (channelState == "complete")
+    {
+        auto result     = MakeUniqueZero<dcgmDiagResponse_v12>();
+        result->version = dcgmDiagResponse_version12;
+        REQUIRE(write(data.Get(), result.get(), sizeof(*result)) == sizeof(*result));
+    }
+    REQUIRE(lseek(data.Get(), 0, SEEK_SET) == 0);
+    context.dataFd = data.Get();
+    dcgmCoreCallbacks_t callbacks {};
+    callbacks.version  = dcgmCoreCallbacks_version;
+    callbacks.poster   = &context;
+    callbacks.postfunc = [](dcgm_module_command_header_t *header, void *poster) -> dcgmReturn_t {
+        auto &ctx = *static_cast<LaunchContext *>(poster);
+        switch (header->subCommand)
+        {
+            case DcgmCoreReqIdGetConfiguredLogFilePath:
+            case DcgmCoreReqIdGetErrorThresholdsChecksum:
+                return PostThresholdsChecksum(header, poster);
+            case DcgmCoreReqIdCMAreAllGpuIdsSameSku:
+                reinterpret_cast<dcgmCoreQueryGpuList_t *>(header)->response.uintAnswer = 1;
+                return DCGM_ST_OK;
+            case DcgmCoreReqGetServiceAccount:
+                // Run the initial child as the current user; make the privileged rerun eligible afterward.
+                SafeCopyTo(reinterpret_cast<dcgmCoreGetServiceAccount_t *>(header)->response.serviceAccount,
+                           ctx.launches == 0 ? "" : "test_service");
+                return DCGM_ST_OK;
+            case DcgmCoreReqIdChildProcessSpawn:
+            {
+                auto &msg = *reinterpret_cast<dcgmCoreChildProcessSpawn_t *>(header);
+                ++ctx.launches;
+                if (ctx.launches == 1)
+                {
+                    msg.handle = 88;
+                    msg.pid    = 4321;
+                    msg.ret    = DCGM_ST_OK;
+                }
+                else
+                {
+                    CHECK(msg.request.userName == nullptr);
+                    msg.handle = 0;
+                    msg.pid    = -1;
+                    msg.ret    = DCGM_ST_GENERIC_ERROR;
+                }
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessGetStdOutHandle:
+            {
+                auto &msg = *reinterpret_cast<dcgmCoreChildProcessGetStdOutHandle_t *>(header);
+                msg.fd    = -1;
+                msg.ret   = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessGetStdErrHandle:
+            {
+                auto &msg = *reinterpret_cast<dcgmCoreChildProcessGetStdErrHandle_t *>(header);
+                msg.fd    = -1;
+                msg.ret   = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessGetDataChannelHandle:
+            {
+                auto &msg = *reinterpret_cast<dcgmCoreChildProcessGetDataChannelHandle_t *>(header);
+                msg.fd    = dup(ctx.dataFd);
+                REQUIRE(msg.fd >= 0);
+                msg.ret = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessWait:
+                reinterpret_cast<dcgmCoreChildProcessWait_t *>(header)->ret = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            case DcgmCoreReqIdChildProcessGetStatus:
+            {
+                auto &msg          = *reinterpret_cast<dcgmCoreChildProcessGetStatus_t *>(header);
+                msg.status         = {};
+                msg.status.version = dcgmChildProcessStatus_version;
+                msg.ret            = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            }
+            case DcgmCoreReqIdChildProcessDestroy:
+                reinterpret_cast<dcgmCoreChildProcessDestroy_t *>(header)->ret = DCGM_ST_OK;
+                return DCGM_ST_OK;
+            default:
+                return DCGM_ST_NOT_SUPPORTED;
+        }
+    };
+    auto tempRoot   = TempDir::Random("dcgm-channel-eud-");
+    auto executable = TempExecutable::Fixed(tempRoot.Path() / "nvvs", "#!/bin/sh\nexit 0\n");
+    ScopedEnvVars nvvsPath("NVVS_BIN_PATH", tempRoot.Path().string());
+    TestDcgmDiagManager manager(callbacks, NonRootCredentials {});
+    auto dest = MakeUniqueZero<dcgmDiagResponse_v12>();
+    DcgmDiagResponseWrapper response;
+    REQUIRE(response.SetVersion(dest.get()) == DCGM_ST_OK);
+    dcgmRunDiag_v12 request {};
+    request.validate = DCGM_POLICY_VALID_NONE;
+    request.groupId  = DCGM_GROUP_NULL;
+    SafeCopyTo(request.entityIds, "gpu:0");
+    SafeCopyTo(request.testNames[0], EUD_PLUGIN_NAME);
+
+    auto const ret = manager.RunDiag(&request, response, 0);
+
+    if (channelState == "complete")
+    {
+        CHECK(ret == DCGM_ST_OK);
+        CHECK(context.launches == 2);
+    }
+    else
+    {
+        CHECK(ret == DCGM_ST_NVVS_ERROR);
+        CHECK(context.launches == 1);
+        CHECK_FALSE(response.GetSystemErr().empty());
+    }
+}
+
+SCENARIO("DcgmDiagManager: privileged EUD reruns exclude GPU EUD after a thermal stop", "[diag]")
+{
+    struct NonRootCredentials
+    {
+        std::optional<UserCredentials> GetUserCredentials(char const *) const
+        {
+            return UserCredentials { .gid = 1001, .uid = 1001, .groups = { 1001 } };
+        }
+        bool operator==(NonRootCredentials const &) const = default;
+    };
+    struct LaunchContext
+    {
+        std::vector<std::string> args;
+        unsigned launches = 0;
+    } context;
+    auto const thermalStop = GENERATE(false, true);
+    auto const requested   = GENERATE(std::string("eud"),
+                                      std::string("cpu_eud"),
+                                      std::string("both"),
+                                      std::string(NIC_EUD_PLUGIN_NAME),
+                                      std::string("all"));
+    dcgmCoreCallbacks_t callbacks {};
+    callbacks.version  = dcgmCoreCallbacks_version;
+    callbacks.poster   = &context;
+    callbacks.postfunc = [](dcgm_module_command_header_t *header, void *poster) -> dcgmReturn_t {
+        auto &ctx = *static_cast<LaunchContext *>(poster);
+        if (header->subCommand == DcgmCoreReqIdGetErrorThresholdsChecksum
+            || header->subCommand == DcgmCoreReqIdGetConfiguredLogFilePath)
+        {
+            return PostThresholdsChecksum(header, poster);
+        }
+        if (header->subCommand == DcgmCoreReqGetServiceAccount)
+        {
+            auto *message = reinterpret_cast<dcgmCoreGetServiceAccount_t *>(header);
+            SafeCopyTo(message->response.serviceAccount, "test_service");
+            return DCGM_ST_OK;
+        }
+        if (header->subCommand == DcgmCoreReqIdChildProcessSpawn)
+        {
+            auto *message = reinterpret_cast<dcgmCoreChildProcessSpawn_t *>(header);
+            ++ctx.launches;
+            CHECK(message->request.userName == nullptr);
+            for (unsigned i = 0; i < message->request.numArgs; ++i)
+            {
+                ctx.args.emplace_back(message->request.args[i]);
+            }
+            message->ret    = DCGM_ST_GENERIC_ERROR;
+            message->pid    = -1;
+            message->handle = 0;
+            return DCGM_ST_OK;
+        }
+        return DCGM_ST_NOT_SUPPORTED;
+    };
+    auto tempRoot   = TempDir::Random("dcgm-thermal-rerun-");
+    auto executable = TempExecutable::Fixed(tempRoot.Path() / "nvvs", "#!/bin/sh\nexit 0\n");
+    ScopedEnvVars nvvsPath("NVVS_BIN_PATH", tempRoot.Path().string());
+    TestDcgmDiagManager manager(callbacks, NonRootCredentials {});
+    auto dest = MakeUniqueZero<dcgmDiagResponse_v12>();
+    DcgmDiagResponseWrapper response;
+    REQUIRE(response.SetVersion(dest.get()) == DCGM_ST_OK);
+    response.RecordGpuTemperatureStop(thermalStop);
+    std::unordered_set<std::string> tests;
+    if (requested == "eud" || requested == "both" || requested == "all")
+    {
+        tests.insert("eud");
+    }
+    if (requested == "cpu_eud" || requested == "both" || requested == "all")
+    {
+        tests.insert("cpu_eud");
+    }
+    if (requested == NIC_EUD_PLUGIN_NAME || requested == "all")
+    {
+        tests.insert(NIC_EUD_PLUGIN_NAME);
+    }
+    std::string expectedTests;
+    for (auto const name : { EUD_PLUGIN_NAME, CPU_EUD_TEST_NAME, NIC_EUD_PLUGIN_NAME })
+    {
+        if (tests.contains(name) && !(thermalStop && std::string_view(name) == EUD_PLUGIN_NAME))
+        {
+            if (!expectedTests.empty())
+            {
+                expectedTests += ',';
+            }
+            expectedTests += name;
+        }
+    }
+    dcgmRunDiag_v12 request {};
+    auto const [executed, ret]
+        = manager.RerunEudDiagAsRoot(&request, "", "gpu:0,cpu:4", tests, DCGM_ST_OK, response, 0, {});
+    CHECK(ret == DCGM_ST_OK);
+    CHECK(executed == DcgmNs::Diag::WasExecuted_t::WAS_NOT_EXECUTED);
+    if (expectedTests.empty())
+    {
+        CHECK(context.launches == 0);
+    }
+    else
+    {
+        CHECK(context.launches == 1);
+        CHECK(CommandLineArgUtils::ArgAfter(context.args, "--specifiedtest") == expectedTests);
     }
 }

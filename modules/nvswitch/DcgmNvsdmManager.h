@@ -69,6 +69,7 @@ struct NvsdmDevice
     uint16_t devID;
     uint32_t vendorID;
     uint64_t guid;
+    std::optional<std::string> name;
     std::optional<PciInfo> pci;
     std::string firmwareVersion;
 };
@@ -256,19 +257,21 @@ protected:
     /**
      * Handles info/topology fieldIds that return cached values from discovery.
      * These fields use NVSDM info APIs (not telemetry) like nvsdmDeviceGetPCIInfo.
-     * Always writes an entry to @p buf; per-entry status is DCGM_ST_NOT_SUPPORTED
-     * when the underlying info was unavailable at discovery time.
+     * Always writes an entry to @p buf for supported @p entityGroupId values
+     * (DCGM_FE_SWITCH, DCGM_FE_LINK, and DCGM_FE_CONNECTX); per-entry status is
+     * DCGM_ST_NOT_SUPPORTED when the underlying info was unavailable at discovery
+     * time or the field is not handled for that entity group.
      *
-     * @param[in]     entityGroupId  DCGM_FE_SWITCH or DCGM_FE_LINK.
-     * @param[in]     entityId       Switch index into m_nvSwitchDevices, or packed dcgm_link_t.raw for links.
+     * @param[in]     entityGroupId  DCGM_FE_SWITCH, DCGM_FE_LINK, or DCGM_FE_CONNECTX.
+     * @param[in]     entityId       Switch index into m_nvSwitchDevices, packed
+     *                               dcgm_link_t.raw for links, or ConnectX index
+     *                               into m_ibCxDevices.
      * @param[in]     fieldId        Info field ID (isInfoFieldId() == true).
      * @param[in]     now            Timestamp in microseconds since epoch.
      * @param[in,out] buf            Buffer to which the result entry is appended.
      *
      * @return DCGM_ST_OK            Entry written (value or NOT_SUPPORTED sentinel).
      * @return DCGM_ST_BADPARAM      @p entityId out of range; no entry written.
-     * @return DCGM_ST_NOT_SUPPORTED Unsupported @p entityGroupId or @p fieldId;
-     *                               NOT_SUPPORTED entry written.
      */
     dcgmReturn_t HandleInfoField(dcgm_field_entity_group_t entityGroupId,
                                  unsigned int entityId,

@@ -43,4 +43,4 @@ pub use child_process::{
     ChildExitStatus, ChildOutput, ChildProcessBinary, ChildProcessConfig, ChildProcessError, ChildProcessRunner,
     Fd3MessageHandler, LogPaths, RealChildProcessRunner, run_child, run_child_blocking,
 };
-pub use permission_check::{PermissionError, check_binary_fd};
+pub use permission_check::{CheckedExecutable, PermissionError, check_binary_fd, open_checked_executable};

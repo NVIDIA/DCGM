@@ -16,13 +16,17 @@
 
 #include <DcgmFvBuffer.h>
 #include <DcgmPolicyManager.h>
+#include <DcgmStringHelpers.h>
 #include <catch2/catch_all.hpp>
 #include <dcgm_core_communication.h>
 #include <dcgm_fields.h>
 #include <dcgm_policy_structs.h>
 #include <dcgm_structs.h>
 #include <map>
+#include <string>
 #include <vector>
+
+std::string const kGpuUuid0 = "GPU-00000000-0000-0000-0000-000000000000";
 
 /**
  * Mock context for all core proxy calls made by DcgmPolicyManager.
@@ -30,8 +34,9 @@
 struct MockPolicyContext
 {
     // GPU inventory returned by GetGpuCount / GetGpuIds
-    unsigned int m_numGpus             = 1;
-    std::vector<unsigned int> m_gpuIds = { 0 };
+    unsigned int m_numGpus              = 1;
+    std::vector<unsigned int> m_gpuIds  = { 0 };
+    std::vector<std::string> m_gpuUuids = { kGpuUuid0 };
 
     // Configurable GetSamples response per fieldId.
     // The proxy sets gs->response.samples = caller's stack array before calling
@@ -94,6 +99,30 @@ static dcgmReturn_t MockPolicyPostfunc(dcgm_module_command_header_t *header, voi
             {
                 cgg->response.gpuCount  = 1;
                 cgg->response.gpuIds[0] = 0;
+            }
+            return DCGM_ST_OK;
+        }
+        case DcgmCoreReqIdCMGetAllGpuInfo:
+        {
+            auto *qgi         = reinterpret_cast<dcgmCoreQueryGpuInfo_t *>(header);
+            qgi->response.ret = DCGM_ST_OK;
+            if (!ctx)
+            {
+                qgi->response.infoCount      = 1;
+                qgi->response.info[0].gpuId  = 0;
+                qgi->response.info[0].status = DcgmEntityStatusOk;
+                SafeCopyTo(qgi->response.info[0].uuid, kGpuUuid0.c_str());
+                return DCGM_ST_OK;
+            }
+
+            qgi->response.infoCount
+                = static_cast<unsigned int>(std::min(ctx->m_gpuIds.size(), std::size(qgi->response.info)));
+            for (size_t i = 0; i < qgi->response.infoCount; ++i)
+            {
+                qgi->response.info[i].gpuId  = ctx->m_gpuIds[i];
+                qgi->response.info[i].status = DcgmEntityStatusOk;
+                auto const &uuid             = i < ctx->m_gpuUuids.size() ? ctx->m_gpuUuids[i] : std::string {};
+                SafeCopyTo(qgi->response.info[i].uuid, uuid.c_str());
             }
             return DCGM_ST_OK;
         }

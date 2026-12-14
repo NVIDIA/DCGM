@@ -1849,6 +1849,40 @@ SCENARIO("MnDiagMpiNvloomRunner: AllowedParamNames completeness")
 // BuildHostAliasMap tests
 // ---------------------------------------------------------------------------
 
+SCENARIO("BuildHostAliasMap: recorded MPI node names identify host aliases", "[mndiag]")
+{
+    auto [mpiName, outputHost, otherHost, matches] = GENERATE(
+        table<std::string, std::string, std::string, bool>({ { "compute04", "compute04", "compute05", true },
+                                                             { "COMPUTE04.", "compute04", "compute05", true },
+                                                             { "compute04", "COMPUTE04.", "compute05", true },
+                                                             { "", "compute04", "compute05", false },
+                                                             { "compute06", "compute04", "compute05", false },
+                                                             { "compute04", "compute04", "COMPUTE04", false },
+                                                             { "compute04", "compute04", "compute04", false } }));
+    CAPTURE(mpiName, outputHost, otherHost);
+    nodeInfoMap_t nodeInfo { { "localhost", { .mpiNodeName = mpiName } }, { otherHost, {} } };
+    auto aliasMap = BuildHostAliasMap({ outputHost }, nodeInfo, [](std::string const &host) { return host; });
+
+    HostAliasMap expected;
+    if (matches)
+    {
+        expected[outputHost] = "localhost";
+    }
+    CHECK(aliasMap == expected);
+}
+
+SCENARIO("BuildHostAliasMap: recorded MPI aliases preserve one-to-one matching", "[mndiag]")
+{
+    auto const otherKey = GENERATE("localhost", "127.0.0.1", "compute04");
+    CAPTURE(otherKey);
+    nodeInfoMap_t nodeInfo { { "localhost", { .mpiNodeName = "compute04" } },
+                             { otherKey, { .mpiNodeName = "COMPUTE04." } },
+                             { "compute05", {} } };
+    auto aliasMap
+        = BuildHostAliasMap({ "localhost", "compute04" }, nodeInfo, [](std::string const &host) { return host; });
+    CHECK(aliasMap.empty());
+}
+
 TEST_CASE("BuildHostAliasMap: exact match returns empty map [mndiag]")
 {
     nodeInfoMap_t nodeInfo;
@@ -1982,8 +2016,10 @@ TEST_CASE("BuildHostAliasMap: trailing dot normalization [mndiag]")
 // Nvloom parser: case-insensitive host alias handling
 // ---------------------------------------------------------------------------
 
-TEST_CASE("MnDiagMpiNvloomRunner ParseTestOutput: case-insensitive host alias passes [mndiag]")
+TEST_CASE("MnDiagMpiNvloomRunner ParseTestOutput: host aliases pass [mndiag]")
 {
+    auto const localHost = GENERATE("COMPUTE04", "localhost", "127.0.0.1", "::1");
+    CAPTURE(localHost);
     MnDiagMpiNvloomRunnerTests runner;
     auto responseStruct = CreateTestResponseStruct();
 
@@ -1991,28 +2027,29 @@ TEST_CASE("MnDiagMpiNvloomRunner ParseTestOutput: case-insensitive host alias pa
     REQUIRE(dataFd >= 0);
     DcgmNs::Defer closeFd([dataFd] { close(dataFd); });
 
-    // nodeInfo keyed by uppercase hostnames while nvloom output reports lowercase
-    // (compute04, compute05). The alias map resolves these via case-insensitive
-    // normalized exact match, without DNS resolution.
+    // NVLOOM reports compute04/compute05, even when the head node is selected by a loopback alias.
     nodeInfoMap_t nodeInfo;
     nodeInfo["COMPUTE05"] = { .dcgmVersion = "4.0.0", .driverVersion = "615.27" };
-    nodeInfo["COMPUTE04"] = { .dcgmVersion = "3.9.0", .driverVersion = "600.10" };
+    nodeInfo[localHost]   = { .dcgmVersion = "3.9.0", .driverVersion = "600.10", .mpiNodeName = "compute04" };
 
     dcgmReturn_t result = runner.MnDiagOutputCallback(dataFd, responseStruct.get(), nodeInfo);
 
     REQUIRE(result == DCGM_ST_OK);
     CHECK(responseStruct->tests[0].result == DCGM_DIAG_RESULT_PASS);
     CHECK(responseStruct->numHosts == 2);
+    CHECK(responseStruct->numResults == 8);
     CHECK(responseStruct->numErrors == 0);
 
     // Verify host metadata was populated via alias lookup
+    std::set<std::string> foundHostnames;
     for (unsigned int i = 0; i < responseStruct->numHosts; i++)
     {
         std::string hostname = responseStruct->hosts[i].hostname;
-        CHECK_FALSE(hostname.empty());
-        CHECK(std::string(responseStruct->hosts[i].dcgmVersion) != "unknown");
-        CHECK(std::string(responseStruct->hosts[i].driverVersion) != "See nvidia-smi");
+        foundHostnames.insert(hostname);
+        CHECK(std::string(responseStruct->hosts[i].dcgmVersion) == (hostname == "compute04" ? "3.9.0" : "4.0.0"));
+        CHECK(std::string(responseStruct->hosts[i].driverVersion) == (hostname == "compute04" ? "600.10" : "615.27"));
     }
+    CHECK(foundHostnames == std::set<std::string> { "compute04", "compute05" });
 }
 
 TEST_CASE("StripMpiTimestamps preserves content whitespace [mndiag]")
@@ -2082,5 +2119,220 @@ TEST_CASE("StripMpiTimestamps preserves content whitespace [mndiag]")
     {
         auto result = StripMpiTimestamps("Mon Jul 20 09:42:51 2026<stdout>:");
         CHECK(result.empty());
+    }
+}
+
+TEST_CASE("BuildHostAliasMap: self-reported hostname matching [mndiag]")
+{
+    auto node = [](std::string reportedHostname) {
+        return nodeInfo_t { .dcgmVersion      = "4.0.0",
+                            .driverVersion    = "615.27",
+                            .reportedHostname = std::move(reportedHostname) };
+    };
+
+    auto noopResolver = [](std::string const &host) -> std::string {
+        return host;
+    };
+
+    SECTION("A self-reported hostname matches without consulting the resolver")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("compute-a");
+        nodeInfo["10.0.0.2"] = node("compute-b");
+
+        std::set<std::string> outputHosts = { "compute-a", "compute-b" };
+
+        bool resolverCalled   = false;
+        auto trackingResolver = [&resolverCalled](std::string const &host) -> std::string {
+            resolverCalled = true;
+            return host;
+        };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, trackingResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 2);
+        CHECK(aliasMap.at("compute-a") == "10.0.0.1");
+        CHECK(aliasMap.at("compute-b") == "10.0.0.2");
+        CHECK_FALSE(resolverCalled);
+    }
+
+    SECTION("A self-reported hostname match is case-insensitive")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("Compute-A");
+
+        std::set<std::string> outputHosts = { "compute-a" };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, noopResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 1);
+        CHECK(aliasMap.at("compute-a") == "10.0.0.1");
+    }
+
+    SECTION("A self-reported hostname match ignores a trailing root dot")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("compute-a.example.com.");
+
+        std::set<std::string> outputHosts = { "compute-a.example.com" };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, noopResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 1);
+        CHECK(aliasMap.at("compute-a.example.com") == "10.0.0.1");
+    }
+
+    SECTION("An ambiguous self-reported hostname produces no alias and still attempts resolution")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("compute-a");
+        nodeInfo["10.0.0.2"] = node("compute-a");
+
+        std::set<std::string> outputHosts = { "compute-a" };
+
+        bool resolverCalled   = false;
+        auto trackingResolver = [&resolverCalled](std::string const &host) -> std::string {
+            resolverCalled = true;
+            return host;
+        };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, trackingResolver);
+        CHECK(aliasMap.empty());
+        CHECK(resolverCalled);
+    }
+
+    SECTION("An empty self-reported hostname falls through to resolution")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("");
+
+        std::set<std::string> outputHosts = { "host-a.example.com" };
+
+        auto mockResolver = [](std::string const &host) -> std::string {
+            return host == "host-a.example.com" ? "10.0.0.1" : host;
+        };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, mockResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 1);
+        CHECK(aliasMap.at("host-a.example.com") == "10.0.0.1");
+    }
+
+    SECTION("Self-reported hostnames do not prevent resolving other hosts")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("compute-a");
+        nodeInfo["10.0.0.2"] = node("");
+
+        std::set<std::string> outputHosts = { "compute-a", "host-b.example.com" };
+
+        auto mockResolver = [](std::string const &host) -> std::string {
+            return host == "host-b.example.com" ? "10.0.0.2" : host;
+        };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, mockResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 2);
+        CHECK(aliasMap.at("compute-a") == "10.0.0.1");
+        CHECK(aliasMap.at("host-b.example.com") == "10.0.0.2");
+    }
+
+    SECTION("A self-reported hostname equal to its key yields no alias")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["compute-a"] = node("compute-a");
+        nodeInfo["10.0.0.2"]  = node("compute-b");
+
+        std::set<std::string> outputHosts = { "compute-a", "compute-b" };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, noopResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 1);
+        CHECK_FALSE(aliasMap.contains("compute-a"));
+        CHECK(aliasMap.at("compute-b") == "10.0.0.2");
+    }
+
+    SECTION("An exact key match is not overridden by another host's reported name")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["compute-a"] = node("");
+        nodeInfo["10.0.0.2"]  = node("compute-a");
+
+        std::set<std::string> outputHosts = { "compute-a" };
+
+        bool resolverCalled   = false;
+        auto trackingResolver = [&resolverCalled](std::string const &host) -> std::string {
+            resolverCalled = true;
+            return host;
+        };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, trackingResolver);
+        CHECK(aliasMap.empty());
+        CHECK_FALSE(resolverCalled);
+    }
+
+    SECTION("Two output hosts normalizing to one reported hostname claim it only once")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("compute-a");
+
+        std::set<std::string> outputHosts = { "compute-a", "Compute-A" };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, noopResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 1);
+        CHECK(aliasMap.begin()->second == "10.0.0.1");
+    }
+
+    SECTION("A host reporting the same name as its MPI node name is not treated as ambiguous")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = { .dcgmVersion      = "4.0.0",
+                                 .driverVersion    = "615.27",
+                                 .mpiNodeName      = "compute-a",
+                                 .reportedHostname = "compute-a" };
+
+        std::set<std::string> outputHosts = { "compute-a" };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, noopResolver);
+        CAPTURE(aliasMap.size());
+        REQUIRE(aliasMap.size() == 1);
+        CHECK(aliasMap.at("compute-a") == "10.0.0.1");
+    }
+
+    SECTION("A name claimed by one host's key and another host's reported name is ambiguous")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["compute-a"] = { .dcgmVersion = "4.0.0", .driverVersion = "615.27" };
+        nodeInfo["10.0.0.2"]  = { .dcgmVersion = "4.0.0", .driverVersion = "615.27", .reportedHostname = "Compute-A" };
+
+        std::set<std::string> outputHosts = { "COMPUTE-A" };
+
+        bool resolverCalled   = false;
+        auto trackingResolver = [&resolverCalled](std::string const &host) -> std::string {
+            resolverCalled = true;
+            return host;
+        };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, nodeInfo, trackingResolver);
+        CHECK(aliasMap.empty());
+        CHECK(resolverCalled);
+    }
+
+    SECTION("An empty output host set produces no alias")
+    {
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = node("compute-a");
+
+        auto aliasMap = BuildHostAliasMap({}, nodeInfo, noopResolver);
+        CHECK(aliasMap.empty());
+    }
+
+    SECTION("An empty node info map produces no alias")
+    {
+        std::set<std::string> outputHosts = { "compute-a" };
+
+        auto aliasMap = BuildHostAliasMap(outputHosts, {}, noopResolver);
+        CHECK(aliasMap.empty());
     }
 }

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -34,7 +35,6 @@
 #include <DcgmMutex.h>
 
 #include <DcgmCoreCommunication.h>
-
 #include <tests/DcgmSysmonTestUtils.h>
 
 using namespace DcgmNs;
@@ -302,6 +302,10 @@ struct FakeSysmonWatchTable
         meta.fieldId            = fieldId;
         meta.fieldType
             = (fieldId == DCGM_FI_DEV_CPU_VENDOR || fieldId == DCGM_FI_DEV_CPU_MODEL) ? DCGM_FT_STRING : DCGM_FT_DOUBLE;
+        if (fieldId == DCGM_FI_DEV_CPU_CLOCK_CURRENT || fieldId == DCGM_FI_DEV_CPU_CLOCK_HERTZ)
+        {
+            meta.fieldType = DCGM_FT_INT64;
+        }
         return true;
     }
 
@@ -1644,6 +1648,59 @@ TEST_CASE("DcgmModuleSysmon::ReadTemperature")
     CHECK(sysmon.ReadTemperature(5, DCGM_FI_DEV_CPU_TEMP_CRITICAL_CELSIUS) == 0.0);
 }
 
+SCENARIO("DcgmModuleSysmon: CPU clock watches preserve kHz and publish Hertz")
+{
+    auto const [kilohertz, hertz, sourceAvailable]
+        = GENERATE(table<int, int64_t, bool>({ { 0, 0, true },
+                                               { 1, 1000, true },
+                                               { 3000000, 3000000000LL, true },
+                                               { 2147483646, 2147483646000LL, true },
+                                               { 2147483647, 2147483647000LL, true },
+                                               { 0, DCGM_INT64_BLANK, false } }));
+    CAPTURE(kilohertz, sourceAvailable);
+    ScopedEnvVars envVars(SupportNonNvidiaCpuEnv, "1");
+    auto sourceDir = TempDir::Random("dcgm-clock-hertz-");
+    CapturedAppendSamples capturedSamples;
+    dcgmCoreCallbacks_t callbacks(dcgmCoreCallbacks_version, postRequestToCore, &capturedSamples, nullptr);
+    FakeSysmonSystemMonitor fakeSysmon;
+    FakeSysmonWatchTable fakeWatchTable;
+    TestDcgmModuleSysmon sysmon(callbacks, &fakeSysmon, &fakeWatchTable);
+    sysmon.m_coreSpeedBaseDir = sourceDir.Path().string();
+    auto const coreId         = CreateFakeCores(sysmon, CreateFakeCpu(sysmon), 1).front();
+
+    if (sourceAvailable)
+    {
+        std::filesystem::create_directories(sourceDir.Path() / "sys/devices/system/cpu");
+        REQUIRE(makeCpuFreqEntry(sysmon.m_coreSpeedBaseDir, coreId, kilohertz) == 0);
+    }
+
+    auto watchMsg = MakeWatchFieldsMessage(
+        DcgmWatcher(DcgmWatcherTypeClient, 9), DCGM_FE_CPU_CORE, coreId, DCGM_FI_DEV_CPU_CLOCK_CURRENT);
+    watchMsg.numFieldIds  = 2;
+    watchMsg.fieldIds[1]  = DCGM_FI_DEV_CPU_CLOCK_HERTZ;
+    auto const processing = ProcessWatchAndDrain(sysmon, watchMsg);
+    REQUIRE(processing.watchRet == DCGM_ST_OK);
+    REQUIRE(processing.barrierRet == DCGM_ST_OK);
+
+    auto buffer = GetCapturedAppendSamples(capturedSamples);
+    REQUIRE(buffer != nullptr);
+    dcgmBufferedFvCursor_t cursor = 0;
+    std::unordered_set<unsigned short> seenFields;
+    for (auto *fv = buffer->GetNextFv(&cursor); fv; fv = buffer->GetNextFv(&cursor))
+    {
+        REQUIRE((fv->fieldId == DCGM_FI_DEV_CPU_CLOCK_CURRENT || fv->fieldId == DCGM_FI_DEV_CPU_CLOCK_HERTZ));
+        CHECK(fv->fieldType == DCGM_FT_INT64);
+        CHECK(fv->status == DCGM_ST_OK);
+        CHECK(fv->entityGroupId == DCGM_FE_CPU_CORE);
+        CHECK(fv->entityId == coreId);
+        int64_t const expected
+            = sourceAvailable ? (fv->fieldId == DCGM_FI_DEV_CPU_CLOCK_CURRENT ? kilohertz : hertz) : DCGM_INT64_BLANK;
+        CHECK(fv->value.i64 == expected);
+        CHECK(seenFields.insert(fv->fieldId).second);
+    }
+    CHECK(seenFields.size() == 2);
+}
+
 TEST_CASE("DcgmModuleSysmon::ReadCoreSpeed")
 {
     ScopedEnvVars envVars(SupportNonNvidiaCpuEnv, "1");
@@ -1752,7 +1809,7 @@ TEST_CASE_METHOD(PauseResumeTestFixture, "DcgmModuleSysmon PauseResume Module re
         msg.header.version           = ~0;
         msg.header.moduleId          = DcgmModuleIdCore;
         msg.pause                    = true;
-        CHECK_THROWS_AS(sysmon.ProcessMessage(&msg.header), VersionMismatchException);
+        CHECK(sysmon.ProcessMessage(&msg.header) == DCGM_ST_VER_MISMATCH);
         CHECK_FALSE(sysmon.m_paused);
     }
 }
@@ -1778,9 +1835,577 @@ TEST_CASE_METHOD(PauseResumeTestFixture, "DcgmModuleSysmon PauseResume Module ac
     }
 }
 
-TEST_CASE("DcgmModuleSysmon::ProcessMessage rejects null moduleCommand")
+struct DcgmModuleSysmonTestFixture
 {
-    ScopedEnvVars envVars(SupportNonNvidiaCpuEnv, "1");
-    DcgmModuleSysmon sysmon(g_coreCallbacks);
-    CHECK(sysmon.ProcessMessage(nullptr) == DCGM_ST_BADPARAM);
+    static dcgm_sysmon_msg_create_fake_entities_t MakeCreateMessage(dcgm_field_entity_group_t groupToCreate,
+                                                                    unsigned int numToCreate)
+    {
+        dcgm_sysmon_msg_create_fake_entities_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_CREATE_FAKE_ENTITIES;
+        msg.header.version    = dcgm_sysmon_msg_create_fake_entities_version;
+        msg.header.length     = sizeof(msg);
+        msg.groupToCreate     = groupToCreate;
+        msg.numToCreate       = numToCreate;
+        return msg;
+    }
+
+    unsigned int CreateCpu()
+    {
+        auto msg       = MakeCreateMessage(DCGM_FE_CPU, 1);
+        auto const ret = sysmon.ProcessMessage(&msg.header);
+        if (ret != DCGM_ST_OK || msg.numCreated != 1)
+        {
+            throw std::runtime_error("Unable to create fake CPU");
+        }
+        return msg.ids[0];
+    }
+
+    unsigned int CreateCore(unsigned int cpuId)
+    {
+        auto msg                 = MakeCreateMessage(DCGM_FE_CPU_CORE, 1);
+        msg.parent.entityGroupId = DCGM_FE_CPU;
+        msg.parent.entityId      = cpuId;
+        auto const ret           = sysmon.ProcessMessage(&msg.header);
+        if (ret != DCGM_ST_OK || msg.numCreated != 1)
+        {
+            throw std::runtime_error("Unable to create fake CPU core");
+        }
+        return msg.ids[0];
+    }
+
+    dcgm_sysmon_msg_get_cpus_t GetCpus()
+    {
+        dcgm_sysmon_msg_get_cpus_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_GET_CPUS;
+        msg.header.version    = dcgm_sysmon_msg_get_cpus_version;
+        if (sysmon.ProcessMessage(&msg.header) != DCGM_ST_OK)
+        {
+            throw std::runtime_error("Unable to enumerate CPUs");
+        }
+        return msg;
+    }
+
+    static unsigned int GetCoreCount(dcgm_sysmon_msg_get_cpus_t const &cpus)
+    {
+        unsigned int count = 0;
+        for (unsigned int index = 0; index < cpus.cpuCount; ++index)
+        {
+            count += cpus.cpus[index].coreCount;
+        }
+        return count;
+    }
+
+    static dcgm_sysmon_msg_watch_fields_t MakeWatchMessage(dcgm_field_entity_group_t entityGroupId,
+                                                           dcgm_field_eid_t entityId,
+                                                           unsigned short fieldId)
+    {
+        dcgm_sysmon_msg_watch_fields_t msg {};
+        msg.header.moduleId              = DcgmModuleIdSysmon;
+        msg.header.subCommand            = DCGM_SYSMON_SR_WATCH_FIELDS;
+        msg.header.version               = dcgm_sysmon_msg_watch_fields_version;
+        msg.updateIntervalUsec           = 1000;
+        msg.maxKeepAge                   = 10.0;
+        msg.maxKeepSamples               = 1;
+        msg.watcher                      = DcgmWatcher(DcgmWatcherTypeClient, 77);
+        msg.numEntities                  = 1;
+        msg.entityPairs[0].entityGroupId = entityGroupId;
+        msg.entityPairs[0].entityId      = entityId;
+        msg.numFieldIds                  = 1;
+        msg.fieldIds[0]                  = fieldId;
+        return msg;
+    }
+
+    FakeSysmonSystemMonitor systemMonitor;
+    FakeSysmonWatchTable watchTable;
+    dcgmCoreCallbacks_t coreCallbacks { dcgmCoreCallbacks_version, postRequestToCore, nullptr, nullptr };
+    TestDcgmModuleSysmon sysmon { coreCallbacks, &systemMonitor, &watchTable };
+};
+
+SCENARIO_METHOD(DcgmModuleSysmonTestFixture, "DcgmModuleSysmon: rejects a null message")
+{
+    GIVEN("a null module command")
+    {
+        WHEN("the public dispatcher receives it")
+        {
+            auto const ret = sysmon.ProcessMessage(nullptr);
+            THEN("the public dispatcher rejects it")
+            {
+                CHECK(ret == DCGM_ST_BADPARAM);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(DcgmModuleSysmonTestFixture,
+                "DcgmModuleSysmon: fake entity messages create an enumerable CPU hierarchy")
+{
+    GIVEN("requests for two CPUs and two cores belonging to the first CPU")
+    {
+        auto createCpus  = MakeCreateMessage(DCGM_FE_CPU, 2);
+        auto createCores = MakeCreateMessage(DCGM_FE_CPU_CORE, 2);
+
+        WHEN("the entities are created and the hierarchy is enumerated")
+        {
+            auto const createCpusRet = sysmon.ProcessMessage(&createCpus.header);
+            REQUIRE(createCpus.numCreated == 2);
+            createCores.parent.entityGroupId = DCGM_FE_CPU;
+            createCores.parent.entityId      = createCpus.ids[0];
+            auto const createCoresRet        = sysmon.ProcessMessage(&createCores.header);
+            auto const getCpus               = GetCpus();
+
+            THEN("the public hierarchy contains both distinct CPUs and both distinct cores")
+            {
+                CHECK(createCpusRet == DCGM_ST_OK);
+                CHECK(createCoresRet == DCGM_ST_OK);
+                REQUIRE(createCores.numCreated == 2);
+                CHECK(createCpus.ids[0] != createCpus.ids[1]);
+                CHECK(createCores.ids[0] != createCores.ids[1]);
+
+                auto const createdCpu = std::find_if(getCpus.cpus,
+                                                     getCpus.cpus + getCpus.cpuCount,
+                                                     [&](auto const &cpu) { return cpu.cpuId == createCpus.ids[0]; });
+                REQUIRE(createdCpu != getCpus.cpus + getCpus.cpuCount);
+                CHECK(createdCpu->coreCount == 2);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(DcgmModuleSysmonTestFixture,
+                "DcgmModuleSysmon: fake entity messages reject unsupported creation domains without side effects")
+{
+    GIVEN("a CPU-core creation request with a GPU parent")
+    {
+        auto const before              = GetCpus();
+        auto badParent                 = MakeCreateMessage(DCGM_FE_CPU_CORE, 1);
+        badParent.parent.entityGroupId = DCGM_FE_GPU;
+        badParent.parent.entityId      = 0;
+
+        WHEN("the request is rejected")
+        {
+            auto const ret   = sysmon.ProcessMessage(&badParent.header);
+            auto const after = GetCpus();
+
+            THEN("no CPUs or cores are added")
+            {
+                CHECK(ret == DCGM_ST_BADPARAM);
+                CHECK(badParent.numCreated == 0);
+                CHECK(after.cpuCount == before.cpuCount);
+                CHECK(GetCoreCount(after) == GetCoreCount(before));
+            }
+        }
+    }
+
+    GIVEN("a fake GPU creation request")
+    {
+        auto const before = GetCpus();
+        auto unsupported  = MakeCreateMessage(DCGM_FE_GPU, 1);
+
+        WHEN("the unsupported entity group is rejected")
+        {
+            auto const ret   = sysmon.ProcessMessage(&unsupported.header);
+            auto const after = GetCpus();
+
+            THEN("no CPUs or cores are added")
+            {
+                CHECK(ret == DCGM_ST_NOT_SUPPORTED);
+                CHECK(unsupported.numCreated == 0);
+                CHECK(after.cpuCount == before.cpuCount);
+                CHECK(GetCoreCount(after) == GetCoreCount(before));
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(DcgmModuleSysmonTestFixture,
+                "DcgmModuleSysmon: watch messages validate counts, fields, and entity groups")
+{
+    GIVEN("a valid CPU-core watch followed by an unwatch")
+    {
+        auto const coreId = CreateCore(CreateCpu());
+        auto watch        = MakeWatchMessage(DCGM_FE_CPU_CORE, coreId, DCGM_FI_DEV_CPU_UTIL_USER_RATIO);
+        dcgm_sysmon_msg_unwatch_fields_t unwatch {};
+        unwatch.header.moduleId   = DcgmModuleIdSysmon;
+        unwatch.header.subCommand = DCGM_SYSMON_SR_UNWATCH_FIELDS;
+        unwatch.header.version    = dcgm_sysmon_msg_unwatch_fields_version;
+        unwatch.watcher           = watch.watcher;
+
+        WHEN("the watch and unwatch are processed")
+        {
+            auto const watchRet   = sysmon.ProcessMessage(&watch.header);
+            auto const subscribed = watchTable.GetIsSubscribed(DCGM_FE_CPU_CORE, coreId, watch.fieldIds[0]);
+            auto const unwatchRet = sysmon.ProcessMessage(&unwatch.header);
+
+            THEN("the subscription is added and then removed")
+            {
+                CHECK(watchRet == DCGM_ST_OK);
+                CHECK(subscribed);
+                CHECK(unwatchRet == DCGM_ST_OK);
+                CHECK_FALSE(watchTable.GetIsSubscribed(DCGM_FE_CPU_CORE, coreId, watch.fieldIds[0]));
+            }
+        }
+    }
+
+    GIVEN("a CPU-core watch with zero fields")
+    {
+        auto const coreId   = CreateCore(CreateCpu());
+        auto invalid        = MakeWatchMessage(DCGM_FE_CPU_CORE, coreId, DCGM_FI_DEV_CPU_UTIL_USER_RATIO);
+        invalid.numFieldIds = 0;
+
+        WHEN("the watch is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&invalid.header);
+            THEN("it is rejected without subscribing")
+            {
+                CHECK(ret == DCGM_ST_BADPARAM);
+                CHECK_FALSE(watchTable.GetIsSubscribed(DCGM_FE_CPU_CORE, coreId, invalid.fieldIds[0]));
+            }
+        }
+    }
+
+    GIVEN("a CPU-core watch for an ignored field")
+    {
+        auto const coreId = CreateCore(CreateCpu());
+        auto invalid      = MakeWatchMessage(DCGM_FE_CPU_CORE, coreId, DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+        watchTable.IgnoreField(invalid.fieldIds[0]);
+
+        WHEN("the watch is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&invalid.header);
+            THEN("it is rejected without subscribing")
+            {
+                CHECK(ret == DCGM_ST_BADPARAM);
+                CHECK_FALSE(watchTable.GetIsSubscribed(DCGM_FE_CPU_CORE, coreId, invalid.fieldIds[0]));
+            }
+        }
+    }
+
+    GIVEN("a watch for a GPU entity")
+    {
+        auto invalid = MakeWatchMessage(DCGM_FE_GPU, 0, DCGM_FI_DEV_CPU_UTIL_USER_RATIO);
+        WHEN("the watch is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&invalid.header);
+            THEN("the group is skipped without subscribing")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK_FALSE(watchTable.GetIsSubscribed(DCGM_FE_GPU, 0, invalid.fieldIds[0]));
+            }
+        }
+    }
+
+    GIVEN("a valid CPU watch")
+    {
+        auto const cpuId = CreateCpu();
+        auto watch       = MakeWatchMessage(DCGM_FE_CPU, cpuId, DCGM_FI_DEV_CPU_UTIL_USER_RATIO);
+        WHEN("the watch is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&watch.header);
+            THEN("the CPU is subscribed")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(watchTable.GetIsSubscribed(DCGM_FE_CPU, cpuId, watch.fieldIds[0]));
+            }
+        }
+    }
+}
+
+
+SCENARIO_METHOD(DcgmModuleSysmonTestFixture,
+                "DcgmModuleSysmon: public routing validates non-hardware message contracts")
+{
+    GIVEN("a command for the wrong module")
+    {
+        dcgm_module_command_header_t msg {};
+        msg.moduleId   = DcgmModuleIdNvSwitch;
+        msg.subCommand = DCGM_SYSMON_SR_GET_CPUS;
+
+        WHEN("the public dispatcher receives it")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg);
+
+            THEN("the command is rejected before the task runner is used")
+            {
+                CHECK(ret == DCGM_ST_BADPARAM);
+            }
+        }
+    }
+
+    GIVEN("an unknown Sysmon subcommand")
+    {
+        dcgm_module_command_header_t msg {};
+        msg.moduleId   = DcgmModuleIdSysmon;
+        msg.subCommand = 0xFFFF;
+
+        WHEN("the public dispatcher receives it")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg);
+
+            THEN("function-not-found is returned")
+            {
+                CHECK(ret == DCGM_ST_FUNCTION_NOT_FOUND);
+            }
+        }
+    }
+
+    GIVEN("an unknown core subcommand")
+    {
+        dcgm_module_command_header_t msg {};
+        msg.moduleId   = DcgmModuleIdCore;
+        msg.subCommand = DCGM_CORE_SR_MARK_MODULES_RELOADABLE + 99;
+
+        WHEN("the public dispatcher receives it")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg);
+
+            THEN("function-not-found is returned")
+            {
+                CHECK(ret == DCGM_ST_FUNCTION_NOT_FOUND);
+            }
+        }
+    }
+
+    GIVEN("core logging and client-disconnect notifications")
+    {
+        dcgm_core_msg_logging_changed_t logging {};
+        logging.header.moduleId   = DcgmModuleIdCore;
+        logging.header.subCommand = DCGM_CORE_SR_LOGGING_CHANGED;
+        logging.header.version    = dcgm_core_msg_logging_changed_version;
+
+        dcgm_core_msg_client_disconnect_t disconnect {};
+        disconnect.header.moduleId   = DcgmModuleIdCore;
+        disconnect.header.subCommand = DCGM_CORE_SR_CLIENT_DISCONNECT;
+        disconnect.header.version    = dcgm_core_msg_client_disconnect_version;
+        disconnect.connectionId      = 0x42;
+
+        WHEN("the notifications are processed through the public dispatcher")
+        {
+            auto const loggingRet    = sysmon.ProcessMessage(&logging.header);
+            auto const disconnectRet = sysmon.ProcessMessage(&disconnect.header);
+
+            THEN("both no-hardware notifications are accepted")
+            {
+                CHECK(loggingRet == DCGM_ST_OK);
+                CHECK(disconnectRet == DCGM_ST_OK);
+                CHECK(disconnect.connectionId == 0x42);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(DcgmModuleSysmonTestFixture,
+                "DcgmModuleSysmon: entity status and fake entity messages expose validation results")
+{
+    GIVEN("created CPU and CPU-core entities")
+    {
+        auto const cpuId  = CreateCpu();
+        auto const coreId = CreateCore(cpuId);
+
+        dcgm_sysmon_msg_get_entity_status_t cpuStatus {};
+        cpuStatus.header.moduleId   = DcgmModuleIdSysmon;
+        cpuStatus.header.subCommand = DCGM_SYSMON_SR_GET_ENTITY_STATUS;
+        cpuStatus.header.version    = dcgm_sysmon_msg_get_entity_status_version;
+        cpuStatus.entityGroupId     = DCGM_FE_CPU;
+        cpuStatus.entityId          = cpuId;
+
+        auto coreStatus          = cpuStatus;
+        coreStatus.entityGroupId = DCGM_FE_CPU_CORE;
+        coreStatus.entityId      = coreId;
+
+        WHEN("their status is requested")
+        {
+            auto const cpuRet  = sysmon.ProcessMessage(&cpuStatus.header);
+            auto const coreRet = sysmon.ProcessMessage(&coreStatus.header);
+
+            THEN("both entities report an OK status")
+            {
+                CHECK(cpuRet == DCGM_ST_OK);
+                CHECK(cpuStatus.entityStatus == DcgmEntityStatusOk);
+                CHECK(coreRet == DCGM_ST_OK);
+                CHECK(coreStatus.entityStatus == DcgmEntityStatusOk);
+            }
+        }
+    }
+
+    GIVEN("entity status requests for unsupported and missing entities")
+    {
+        dcgm_sysmon_msg_get_entity_status_t gpuStatus {};
+        gpuStatus.header.moduleId   = DcgmModuleIdSysmon;
+        gpuStatus.header.subCommand = DCGM_SYSMON_SR_GET_ENTITY_STATUS;
+        gpuStatus.header.version    = dcgm_sysmon_msg_get_entity_status_version;
+        gpuStatus.entityGroupId     = DCGM_FE_GPU;
+        gpuStatus.entityId          = 0;
+        gpuStatus.entityStatus      = DcgmEntityStatusOk;
+
+        dcgm_sysmon_msg_get_entity_status_t coreStatus = gpuStatus;
+        coreStatus.entityGroupId                       = DCGM_FE_CPU_CORE;
+        coreStatus.entityId                            = DCGM_MAX_NUM_CPU_CORES;
+
+        WHEN("the public dispatcher processes the requests")
+        {
+            auto const gpuRet  = sysmon.ProcessMessage(&gpuStatus.header);
+            auto const coreRet = sysmon.ProcessMessage(&coreStatus.header);
+
+            THEN("unsupported groups and missing cores leave status unknown while preserving dispatcher success")
+            {
+                CHECK(gpuRet == DCGM_ST_OK);
+                CHECK(gpuStatus.entityStatus == DcgmEntityStatusUnknown);
+                CHECK(coreRet == DCGM_ST_OK);
+                CHECK(coreStatus.entityStatus == DcgmEntityStatusUnknown);
+            }
+        }
+    }
+
+    GIVEN("a fake-CPU request that asks for no entities")
+    {
+        dcgm_sysmon_msg_create_fake_entities_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_CREATE_FAKE_ENTITIES;
+        msg.header.version    = dcgm_sysmon_msg_create_fake_entities_version;
+        msg.groupToCreate     = DCGM_FE_CPU;
+        msg.numToCreate       = 0;
+        msg.numCreated        = 7;
+
+        WHEN("the public dispatcher processes it")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg.header);
+
+            THEN("the request is a no-op and clears the caller-visible result count")
+            {
+                CHECK(ret == DCGM_ST_OK);
+                CHECK(msg.numCreated == 0);
+            }
+        }
+    }
+}
+
+
+SCENARIO_METHOD(DcgmModuleSysmonTestFixture,
+                "DcgmModuleSysmon: task-runner messages reject unsupported versions through the public dispatcher")
+{
+    GIVEN("a get-cpus request with an unsupported version")
+    {
+        dcgm_sysmon_msg_get_cpus_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_GET_CPUS;
+        msg.header.version    = GENERATE(dcgm_sysmon_msg_get_cpus_version - 1, dcgm_sysmon_msg_get_cpus_version + 1);
+        CAPTURE(msg.header.version);
+        msg.cpuCount = 99;
+
+        WHEN("the request is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg.header);
+            THEN("the version guard rejects it before populating the payload")
+            {
+                CHECK(ret == DCGM_ST_VER_MISMATCH);
+                CHECK(msg.cpuCount == 99);
+            }
+        }
+    }
+
+    GIVEN("a watch-fields request with an unsupported version")
+    {
+        dcgm_sysmon_msg_watch_fields_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_WATCH_FIELDS;
+        msg.header.version
+            = GENERATE(dcgm_sysmon_msg_watch_fields_version - 1, dcgm_sysmon_msg_watch_fields_version + 1);
+        CAPTURE(msg.header.version);
+        msg.numEntities                  = 1;
+        msg.entityPairs[0].entityGroupId = DCGM_FE_CPU;
+        msg.entityPairs[0].entityId      = 0;
+        msg.numFieldIds                  = 1;
+        msg.fieldIds[0]                  = DCGM_FI_DEV_CPU_UTIL_USER_RATIO;
+
+        WHEN("the request is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg.header);
+            THEN("the version guard rejects it without creating a watch")
+            {
+                CHECK(ret == DCGM_ST_VER_MISMATCH);
+                CHECK_FALSE(watchTable.GetIsSubscribed(DCGM_FE_CPU, 0, msg.fieldIds[0]));
+            }
+        }
+    }
+
+    GIVEN("an unwatch-fields request with an unsupported version")
+    {
+        auto const cpuId = CreateCpu();
+        auto watch       = MakeWatchMessage(DCGM_FE_CPU, cpuId, DCGM_FI_DEV_CPU_UTIL_USER_RATIO);
+        watch.watcher    = DcgmWatcher(DcgmWatcherTypeClient, 0x77);
+        REQUIRE(sysmon.ProcessMessage(&watch.header) == DCGM_ST_OK);
+        REQUIRE(watchTable.GetIsSubscribed(DCGM_FE_CPU, cpuId, watch.fieldIds[0]));
+
+        dcgm_sysmon_msg_unwatch_fields_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_UNWATCH_FIELDS;
+        msg.header.version
+            = GENERATE(dcgm_sysmon_msg_unwatch_fields_version - 1, dcgm_sysmon_msg_unwatch_fields_version + 1);
+        CAPTURE(msg.header.version);
+        msg.watcher = DcgmWatcher(DcgmWatcherTypeClient, 0x77);
+
+        WHEN("the request is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg.header);
+            THEN("the version guard rejects it without removing the existing watch")
+            {
+                CHECK(ret == DCGM_ST_VER_MISMATCH);
+                CHECK(msg.watcher.connectionId == 0x77);
+                CHECK(watchTable.GetIsSubscribed(DCGM_FE_CPU, cpuId, watch.fieldIds[0]));
+            }
+        }
+    }
+
+    GIVEN("an entity-status request with an unsupported version")
+    {
+        dcgm_sysmon_msg_get_entity_status_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_GET_ENTITY_STATUS;
+        msg.header.version
+            = GENERATE(dcgm_sysmon_msg_get_entity_status_version - 1, dcgm_sysmon_msg_get_entity_status_version + 1);
+        CAPTURE(msg.header.version);
+        msg.entityGroupId = DCGM_FE_CPU;
+        msg.entityId      = 0;
+        msg.entityStatus  = DcgmEntityStatusOk;
+
+        WHEN("the request is processed")
+        {
+            auto const ret = sysmon.ProcessMessage(&msg.header);
+            THEN("the version guard rejects it before rewriting status")
+            {
+                CHECK(ret == DCGM_ST_VER_MISMATCH);
+                CHECK(msg.entityStatus == DcgmEntityStatusOk);
+            }
+        }
+    }
+
+    GIVEN("a fake-entity request with an unsupported version")
+    {
+        auto const before = GetCpus();
+        dcgm_sysmon_msg_create_fake_entities_t msg {};
+        msg.header.moduleId   = DcgmModuleIdSysmon;
+        msg.header.subCommand = DCGM_SYSMON_SR_CREATE_FAKE_ENTITIES;
+        msg.header.version    = GENERATE(dcgm_sysmon_msg_create_fake_entities_version - 1,
+                                         dcgm_sysmon_msg_create_fake_entities_version + 1);
+        CAPTURE(msg.header.version);
+        msg.groupToCreate = DCGM_FE_CPU;
+        msg.numToCreate   = 1;
+        msg.numCreated    = 0;
+
+        WHEN("the request is processed")
+        {
+            auto const ret   = sysmon.ProcessMessage(&msg.header);
+            auto const after = GetCpus();
+            THEN("the version guard rejects it before creating entities")
+            {
+                CHECK(ret == DCGM_ST_VER_MISMATCH);
+                CHECK(msg.numCreated == 0);
+                CHECK(msg.ids[0] == 0U);
+                CHECK(after.cpuCount == before.cpuCount);
+                CHECK(GetCoreCount(after) == GetCoreCount(before));
+            }
+        }
+    }
 }

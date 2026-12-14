@@ -49,8 +49,6 @@ NVML_INJECTION_ENTRY_POINT(nvmlDeviceInjectForFollowingCalls,
 
 NVML_INJECTION_ENTRY_POINT(nvmlDeviceReset, nvmlDeviceReset, (nvmlDevice_t nvmlDevice), "(%p)", nvmlDevice)
 
-NVML_INJECTION_ENTRY_POINT(nvmlCreateDevice, nvmlCreateDevice, (unsigned int index), "(%u)", index)
-
 NVML_INJECTION_ENTRY_POINT(nvmlGetFuncCallCount,
                            nvmlGetFuncCallCount,
                            (injectNvmlFuncCallCounts_t * funcCallCounts),

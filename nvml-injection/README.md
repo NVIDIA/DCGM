@@ -48,9 +48,13 @@ Please note that the YAML file path depends on your system.
 ### Event wait injection
 
 `nvmlEventSetWait_v2` and `nvmlEventSetWait_v3` read events from
-`/run/nvml-injection/event.yaml`. The `uuid` field is required. Other fields use the names from
-`nvmlEventData_t` and `nvmlEventSetWait_v3_t` and default to zero when omitted; MIG instance IDs default to
-`NVML_GPU_INSTANCE_ID_ANY` and `NVML_COMPUTE_INSTANCE_ID_ANY`.
+`/run/nvml-injection/event.yaml`, and `nvmlSystemEventSetWait` reads GPU bind
+and unbind events from `/run/nvml-injection/sys-event.yaml`. Set
+`DCGM_NVML_INJECTION_FOLDER` to read both from another folder, for example to
+keep processes that run at the same time from taking each other's events. The
+`uuid` field is required. Other fields use the names from `nvmlEventData_t` and
+`nvmlEventSetWait_v3_t` and default to zero when omitted; MIG instance IDs
+default to `NVML_GPU_INSTANCE_ID_ANY` and `NVML_COMPUTE_INSTANCE_ID_ANY`.
 
 ```yaml
 uuid: GPU-26a0ce63-ce32-b34e-acf2-5a0273328ee5
@@ -64,8 +68,8 @@ severity: 40
 logLevel: 50
 ```
 
-V3 also accepts an `events` sequence (or the sequence directly at the YAML root). Events are returned in order,
-one per successful wait. Each event can
+Both wait versions also accept an `events` sequence (or the sequence directly at the YAML root). Events are returned in order,
+one per successful wait. V3 events can
 include context metadata and raw payload bytes for `nvmlEventSetGetContextCount_v1`,
 `nvmlEventSetGetContextInfo_v1`, and `nvmlEventSetGetContextData_v1`:
 

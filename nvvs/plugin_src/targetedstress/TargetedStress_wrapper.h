@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "CudaCommon.h"
-#include "CudaCommonAnyPtr.hpp"
+#include "CudaCommonAnyRef.hpp"
 #include "CudaCommonAnyUniquePtr.hpp"
 #include "DcgmError.h"
 #include "DcgmRecorder.h"
@@ -99,7 +99,7 @@ typedef struct cperf_stream_t
 class CPerfDevice : public PluginDevice
 {
 public:
-    CublasOpsAnyPtr cublasOps;
+    CublasOpsAnyRef cublasOps;
     int Nstreams; /* Number of stream[] entries that are valid */
     cperf_stream_t streams[TS_MAX_STREAMS_PER_DEVICE];
 
@@ -113,10 +113,10 @@ public:
                 unsigned int ndi,
                 const char *pciBusId,
                 Plugin *p,
-                DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                DcgmNs::DcgmOpsAnyRef dcgmOps,
                 dcgmHandle_t handle,
-                CudaOpsAnyPtr cudaOps,
-                CublasOpsAnyPtr cublasOps)
+                CudaOpsAnyRef cudaOps,
+                CublasOpsAnyRef cublasOps)
         : PluginDevice(testName, ndi, pciBusId, p, dcgmOps, handle, cudaOps)
         , cublasOps(cublasOps)
         , Nstreams(0)
@@ -132,7 +132,7 @@ public:
     {
         if (allocatedCublasHandle)
         {
-            cublasOps->cublasDestroy_v2(cublasHandle);
+            cublasOps.cublasDestroy_v2(cublasHandle);
             cublasHandle          = 0;
             allocatedCublasHandle = 0;
         }
@@ -141,51 +141,51 @@ public:
         {
             cperf_stream_p cpStream = &streams[i];
 
-            cudaError_t cuSt = cudaOps->cudaStreamDestroy(cpStream->cudaStream);
+            cudaError_t cuSt = cudaOps.cudaStreamDestroy(cpStream->cudaStream);
             if (cuSt != cudaSuccess)
             {
-                DCGM_LOG_ERROR << "cudaStreamDestroy returned " << cudaOps->cudaGetErrorString(cuSt);
+                DCGM_LOG_ERROR << "cudaStreamDestroy returned " << cudaOps.cudaGetErrorString(cuSt);
             }
 
 
             if (cpStream->hostA)
             {
-                cudaOps->cudaFreeHost(cpStream->hostA);
+                cudaOps.cudaFreeHost(cpStream->hostA);
                 cpStream->hostA = 0;
             }
             if (cpStream->hostB)
             {
-                cudaOps->cudaFreeHost(cpStream->hostB);
+                cudaOps.cudaFreeHost(cpStream->hostB);
                 cpStream->hostB = 0;
             }
             if (cpStream->hostC)
             {
-                cudaOps->cudaFreeHost(cpStream->hostC);
+                cudaOps.cudaFreeHost(cpStream->hostC);
                 cpStream->hostC = 0;
             }
 
             if (cpStream->deviceA)
             {
-                cudaOps->cudaFree(cpStream->deviceA);
+                cudaOps.cudaFree(cpStream->deviceA);
                 cpStream->deviceA = 0;
             }
             if (cpStream->deviceB)
             {
-                cudaOps->cudaFree(cpStream->deviceB);
+                cudaOps.cudaFree(cpStream->deviceB);
                 cpStream->deviceB = 0;
             }
             if (cpStream->deviceC)
             {
-                cudaOps->cudaFree(cpStream->deviceC);
+                cudaOps.cudaFree(cpStream->deviceC);
                 cpStream->deviceC = 0;
             }
 
             for (int j = 0; j < cpStream->NeventsInitalized; j++)
             {
-                cudaOps->cudaEventDestroy(cpStream->beforeCopyH2D[j]);
-                cudaOps->cudaEventDestroy(cpStream->beforeGemm[j]);
-                cudaOps->cudaEventDestroy(cpStream->beforeCopyD2H[j]);
-                cudaOps->cudaEventDestroy(cpStream->afterCopyD2H[j]);
+                cudaOps.cudaEventDestroy(cpStream->beforeCopyH2D[j]);
+                cudaOps.cudaEventDestroy(cpStream->beforeGemm[j]);
+                cudaOps.cudaEventDestroy(cpStream->beforeCopyD2H[j]);
+                cudaOps.cudaEventDestroy(cpStream->afterCopyD2H[j]);
             }
         }
         Nstreams = 0;
@@ -202,7 +202,7 @@ public:
                  CudaOpsAnyUniquePtr cudaOps,
                  CublasOpsAnyUniquePtr cublasOps,
                  CudaCommonAnyUniquePtr cudaCommon,
-                 NvvsCommon *nvvsCommon);
+                 NvvsCommon &nvvsCommon);
     virtual ~ConstantPerf();
 
     /*************************************************************************/

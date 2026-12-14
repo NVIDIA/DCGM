@@ -244,9 +244,9 @@ public:
     DcgmLogging(const DcgmLogging &other)            = delete;
     DcgmLogging &operator=(const DcgmLogging &other) = delete;
 
-    static dcgmReturn_t init(const char *logFile,
-                             const DcgmLoggingSeverity_t severity,
-                             const DcgmLoggingSeverity_t consoleSeverity = DcgmLoggingSeverityNone)
+    static dcgmReturn_t init(char const *logFile,
+                             DcgmLoggingSeverity_t const severity,
+                             DcgmLoggingSeverity_t const consoleSeverity = DcgmLoggingSeverityNone)
     {
         PreparedStatePtr preparedState;
         auto const result = Prepare(logFile, severity, consoleSeverity, preparedState);
@@ -342,8 +342,7 @@ public:
 
     static std::string getConfiguredLogFilePath()
     {
-        if (!IsReady() || !singletonInstance.m_fileLoggerInitialized.load(std::memory_order_acquire)
-            || singletonInstance.m_preparedState->m_configuredPath == DCGM_LOGGING_CONSTANT_HYPHEN)
+        if (!IsReady() || !singletonInstance.m_fileLoggerInitialized.load(std::memory_order_acquire))
         {
             return {};
         }

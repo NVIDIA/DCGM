@@ -29,6 +29,7 @@
 #define CPU_VENDOR_MODEL_GLOB_PATH      "/sys/devices/soc*/soc_id"
 #define CPU_CORE_SLIBLINGS_GLOB_PATTERN "/sys/devices/system/cpu/cpu*/topology/core_siblings"
 #define CPU_NODE_RANGE_PATH             "/sys/devices/system/node/has_cpu"
+#define CPU_SMBIOS_TABLE_PATH           "/sys/firmware/dmi/tables/DMI"
 
 class CpuHelpers
 {
@@ -57,6 +58,7 @@ public:
 private:
     void ReadPhysicalCpuIds();
     void FillVendorAndModelIfNvidiaCpuPresent();
+    void FillVendorAndModelFromSmbios();
     [[nodiscard]] std::optional<std::tuple<unsigned int, unsigned int>> GetFirstLastSystemNodes() const;
 
     std::vector<dcgm_field_eid_t> m_cpuIds;

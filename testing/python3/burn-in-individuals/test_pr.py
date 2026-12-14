@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import GroupPolicy
 import sys
 from ctypes import *
 import time
@@ -22,6 +23,7 @@ import dcgm_structs  # noqa: E402
 import dcgm_fields  # noqa: E402
 import dcgmvalue  # noqa: E402
 import dcgm_structs_internal  # noqa: E402
+
 
 global callbackCalled
 callbackCalled = False
@@ -131,17 +133,17 @@ assert (ret == dcgm_structs.DCGM_ST_OK), "Failed to set configuration for the gr
 dcgm_agent.dcgmStatusClear(statusHandle)
 helper_verify_power_value_standalone(handle, groupId, powerLimit_set)
 
-ret = dcgm_agent.dcgmPolicySet(handle, groupId, newPolicy, statusHandle)
+dcgmPolicy = GroupPolicy.GroupPolicy(handle, groupId)
+ret = dcgmPolicy.Set(newPolicy, statusHandle)
 assert (ret == dcgm_structs.DCGM_ST_OK)
 
 time.sleep(5)  # give the policy manager a chance to start
 
-requestId = dcgm_agent.dcgmPolicyRegister_v2(
-    handle,
-    groupId,
-    dcgm_structs.DCGM_POLICY_COND_MAX_PAGES_RETIRED,
-    c_callback,
-    0)
+requestId = dcgmPolicy.Register_v2(dcgm_structs.DCGM_POLICY_COND_MAX_PAGES_RETIRED,
+                                   c_callback,
+                                   0
+                                   )
+
 assert (requestId is not None)
 
 # inject an error into page retirement

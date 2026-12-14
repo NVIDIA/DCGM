@@ -39,58 +39,83 @@ use std::time::Duration;
 
 #[cfg(not(test))]
 unsafe extern "C" {
-    /// The NVVS process sets this when plugin work should stop.
+    /// Query whether NVVS has requested CPU SDC cancellation, excluding GPU temperature stops.
     ///
     /// Input: none. Output: nonzero when the plugin should stop, or zero when work may continue.
-    fn nvvs_main_should_stop_load() -> i32;
+    fn nvvs_cpu_sdc_should_stop_load() -> i32;
 }
 
 #[cfg(test)]
 static MAIN_SHOULD_STOP_FOR_TESTS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// Environment variable that, when set, skips the SDC binary permission check.
 const ENV_CPU_SDC_SKIP_BIN_PERMISSION_CHECK: &str = "DCGM_CPU_SDC_SKIP_BIN_PERMISSION_CHECK";
+/// Environment variable overriding the path of the SDC binary.
 const ENV_CPU_SDC_BIN_PATH: &str = "DCGM_CPU_SDC_BIN_PATH";
+/// Environment variable that disables the heartbeat timeout when set to a true value.
 const ENV_CPU_SDC_HEARTBEAT_TIMEOUT_DISABLED: &str = "DCGM_CPU_SDC_HEARTBEAT_TIMEOUT_DISABLED";
+/// Environment variable overriding the heartbeat timeout, in seconds.
 const ENV_CPU_SDC_HEARTBEAT_TIMEOUT_SECONDS: &str = "DCGM_CPU_SDC_HEARTBEAT_TIMEOUT_SECONDS";
+/// Environment variable naming the DCGM home directory used for SDC log files.
 const ENV_DCGM_HOME_DIR: &str = "DCGM_HOME_DIR";
+/// Environment variable passed through to the mocked SDC binary: path of the canned output to return.
 const ENV_MOCKED_SDC_RETURN_PATH: &str = "DCGM_MOCKED_SDC_RETURN_PATH";
+/// Environment variable passed through to the mocked SDC binary: exit code to return.
 const ENV_MOCKED_SDC_EXIT_CODE: &str = "DCGM_MOCKED_SDC_EXIT_CODE";
+/// Environment variable passed through to the mocked SDC binary: interval, in seconds, between simulated missed heartbeats.
 const ENV_MOCKED_SDC_MISSED_HEARTBEAT_INTERVAL_SEC: &str = "DCGM_MOCKED_SDC_MISSED_HEARTBEAT_INTERVAL_SEC";
+/// Environment variables forwarded to the SDC binary.
 const ENV_PASSTHROUGH: &[&str] = &[
     ENV_MOCKED_SDC_RETURN_PATH,
     ENV_MOCKED_SDC_EXIT_CODE,
     ENV_MOCKED_SDC_MISSED_HEARTBEAT_INTERVAL_SEC,
 ];
+/// File name of the SDC binary stdout log.
 const SDC_STDOUT_LOG_FILENAME: &str = "dcgm_sdc_stdout.log";
+/// File name of the SDC binary stderr log.
 const SDC_STDERR_LOG_FILENAME: &str = "dcgm_sdc_stderr.log";
+/// Textual `true` accepted for boolean settings.
 const SDC_BOOLEAN_TRUE: &str = "true";
+/// Numeric `1` accepted as `true` for boolean settings.
 const SDC_BOOLEAN_TRUE_NUMERIC: &str = "1";
+/// Textual `false` accepted for boolean settings.
 const SDC_BOOLEAN_FALSE: &str = "false";
+/// Numeric `0` accepted as `false` for boolean settings.
 const SDC_BOOLEAN_FALSE_NUMERIC: &str = "0";
+/// Device type reported by the SDC binary for CPUs.
 const SDC_DEVICE_TYPE_CPU: &str = "cpu";
+/// Device ID reported by the SDC binary when a result is not tied to a specific device.
 const SDC_DEVICE_ID_UNDEFINED: &str = "undefined";
+/// Test status reported by the SDC binary for a passing test.
 const SDC_TEST_STATUS_PASS: &str = "pass";
+/// Test status reported by the SDC binary for a failing test.
 const SDC_TEST_STATUS_FAIL: &str = "fail";
+/// SDC binary argument that enables heartbeat messages.
 const SDC_ARG_ENABLE_HEARTBEAT: &str = "--enable-heartbeat";
+/// SDC binary argument that precedes the configuration file path.
 const SDC_ARG_CONFIG_PATH: &str = "--config-path";
+/// Prefix prepended to the SDC test details when reporting an error.
 const SDC_ERROR_DETAILS_PREFIX: &str = "Error: ";
+/// Default heartbeat timeout, in seconds.
 const DEFAULT_HEARTBEAT_TIMEOUT_SECONDS: u64 = 60;
 
+/// Placeholder SDC binary path used when [`ENV_CPU_SDC_BIN_PATH`] is not set.
 pub const DEFAULT_SDC_BINARY_PATH: &str = "/path/to/real/sdc";
 
 /// Reports whether NVVS has requested that the plugin stop its current work.
 ///
-/// Input: none. Output: `true` when the NVVS stop flag is set; otherwise `false`.
+/// Input: none. Output: `true` for cancellation that applies to CPU SDC; otherwise `false`.
 fn should_stop_main_thread() -> bool {
     #[cfg(test)]
     {
-        MAIN_SHOULD_STOP_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) != 0
+        const GPU_TEMPERATURE_STOP_BIT: i32 = 1 << 1;
+        (MAIN_SHOULD_STOP_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) & !GPU_TEMPERATURE_STOP_BIT) != 0
     }
 
     #[cfg(not(test))]
     {
         // SAFETY: NVVS exports this C ABI shim for the lifetime of the loaded plugin.
-        unsafe { nvvs_main_should_stop_load() != 0 }
+        unsafe { nvvs_cpu_sdc_should_stop_load() != 0 }
     }
 }
 
@@ -1191,7 +1216,14 @@ mod tests {
                         })
                     })
             })
-            .returning(move |_, fd3_message_handler| {
+            .returning(move |config, fd3_message_handler| {
+                let stop_requested = config.stop_requested.as_ref().expect("SDC should provide cancellation callback");
+                for (stop_bits, expected_stop) in [(0, false), (2, false), (1, true), (3, true), (4, true), (6, true)] {
+                    let previous = MAIN_SHOULD_STOP_FOR_TESTS.swap(stop_bits, std::sync::atomic::Ordering::Relaxed);
+                    let actual_stop = stop_requested();
+                    MAIN_SHOULD_STOP_FOR_TESTS.store(previous, std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(actual_stop, expected_stop, "CPU SDC cancellation for stop bits {stop_bits}");
+                }
                 fd3_message_handler.handle_fd3_message(payload.clone());
                 Ok(ChildExitStatus {
                     exit_code,

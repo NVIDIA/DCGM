@@ -23,6 +23,7 @@
 #include <FileHandle.hpp>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <fmt/format.h>
@@ -80,6 +81,29 @@ struct DcgmStaticRange
 
 namespace DcgmNs::Utils
 {
+/**
+ * Convert a finite, nonnegative double to int64_t, truncating the fractional part.
+ *
+ * @param[in] value Value to convert.
+ * @return The converted integer, or std::nullopt for nonfinite, negative, or out-of-range values.
+ */
+[[nodiscard]] std::optional<int64_t> TryDoubleToNonnegativeInt64(double value) noexcept;
+
+/** Convert Hz to whole MHz, preserving int64 blank/error values.
+ *
+ * @param[in] hz Clock frequency in Hz.
+ * @return Frequency in MHz, truncating toward zero, or the unchanged int64 sentinel.
+ */
+[[nodiscard]] int64_t ConvertHzToMHz(int64_t hz);
+
+/** Convert a ratio to a whole percentage, preserving blank/error values.
+ *
+ * @param[in] ratio Signed ratio or FP64 sentinel.
+ * @return Percentage rounded to the nearest integer (ties away from zero), the corresponding int64 sentinel,
+ *         or DCGM_INT64_BLANK for nonfinite/out-of-range results.
+ */
+[[nodiscard]] int64_t ConvertRatioToPercent(double ratio);
+
 template <class Container, class Pred>
 auto EraseIf(Container &container, Pred pred) -> typename Container::size_type
 {

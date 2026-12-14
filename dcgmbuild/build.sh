@@ -17,13 +17,63 @@
 
 set -o errexit -o pipefail -o nounset
 
+# Override this as desired, but if you want to be able to reuse caches from the
+# CI jobs, we need to match the CI value
+export JOBS="${JOBS:-16}" # The CI fallback is 8, try that if you get cache misses
+
 if [[ ${DEBUG_BUILD_SCRIPT:-} -eq 1 ]]; then
     PS4='$LINENO: ' # to see line numbers
     set -x          # to enable debugging
     set -v          # to see actual lines and not just side effects
 fi
 
-[[ $# -eq 0 ]] || export ARCHITECTURES="$(IFS=,; echo "$*")"
+usage()
+{
+    echo "Usage: $0 [STAGE] [--arch ARCHITECTURE]..." >&2
+}
+
+# Check CLI
+STAGE='dcgmbuild'
+STAGE_SPECIFIED='false'
+ARCH_FLAGS=()
+while [[ $# -gt 0 ]]
+do
+    case $1 in
+        --arch)
+            if [[ $# -lt 2 || $2 == -* ]]
+            then
+                echo "$0: --arch requires an architecture" >&2
+                usage
+                exit 2
+            fi
+            ARCH_FLAGS+=("$2")
+            shift 2
+            ;;
+        --*)
+            echo "$0: unknown argument: $1" >&2
+            usage
+            exit 2
+            ;;
+        *)
+            if [[ $STAGE_SPECIFIED == 'true' ]]
+            then
+                echo "$0: multiple stages specified: $STAGE and $1" >&2
+                usage
+                exit 2
+            fi
+            STAGE=$1
+            STAGE_SPECIFIED='true'
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#ARCH_FLAGS[@]} -eq 0 ]]
+then
+    ARCH_FLAGS=(x86_64 aarch64)
+fi
+export ARCHITECTURES="$(IFS=,; echo "${ARCH_FLAGS[*]}")"
+
 
 BAKE_ARGS=()
 
@@ -46,4 +96,5 @@ then
     export GIT_REFERENCE="$(git rev-parse --abbrev-ref HEAD)"
 fi
 
-docker buildx bake "${BAKE_ARGS[@]}"
+
+docker buildx bake "${BAKE_ARGS[@]}" "$STAGE"

@@ -26,7 +26,7 @@ files:
   #   destination_dir: common
   #   class_name: FingerprintStore
   #   policies: {}
-  - generator_type: any_ptr
+  - generator_type: any_ref
     filepath: common/DcgmOps/DcgmOps.h
     destination_dir: common/DcgmOps
     class_name: DcgmOps
@@ -36,7 +36,7 @@ files:
     destination_dir: common/DcgmOps
     class_name: DcgmOps
     policies:
-      with_any_ptr_accessor: true
+      with_any_ref_accessor: true
   - generator_type: any_ptr
     filepath: dcgmlib/src/DcgmVgpuOps.cpp
     destination_dir: dcgmlib/src
@@ -83,7 +83,7 @@ files:
     destination_dir: common/UserCredentials
     class_name: UserCredentialsOps
     policies: {}
-  - generator_type: any_ptr
+  - generator_type: any_ref
     filepath: common/CudaOps/CudaOps.hpp
     destination_dir: common/CudaOps
     class_name: CudaOps
@@ -93,8 +93,8 @@ files:
     destination_dir: common/CudaOps
     class_name: CudaOps
     policies:
-      with_any_ptr_accessor: true
-  - generator_type: any_ptr
+      with_any_ref_accessor: true
+  - generator_type: any_ref
     filepath: common/CublasOps/CublasOps.hpp
     destination_dir: common/CublasOps
     class_name: CublasOps
@@ -104,8 +104,8 @@ files:
     destination_dir: common/CublasOps
     class_name: CublasOps
     policies:
-      with_any_ptr_accessor: true
-  - generator_type: any_ptr
+      with_any_ref_accessor: true
+  - generator_type: any_ref
     filepath: nvvs/plugin_src/cuda_common/CudaCommon.h
     destination_dir: nvvs/plugin_src/cuda_common
     class_name: CudaCommon
@@ -115,7 +115,7 @@ files:
     destination_dir: nvvs/plugin_src/cuda_common
     class_name: CudaCommon
     policies:
-      with_any_ptr_accessor: true
+      with_any_ref_accessor: true
   - generator_type: any_unique_ptr
     filepath: common/CudaWorker/CudaWorkerThread.hpp
     destination_dir: common/CudaWorker

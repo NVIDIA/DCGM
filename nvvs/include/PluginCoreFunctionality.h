@@ -18,7 +18,7 @@
 #include <memory>
 #include <vector>
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmRecorder.h>
 #include <IgnoreErrorCodesHelper.h>
 #include <NvvsCommon.h>
@@ -31,7 +31,7 @@ class HangDetectMonitor;
 class PluginCoreFunctionality
 {
 public:
-    PluginCoreFunctionality(DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon);
+    PluginCoreFunctionality(DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon);
     PluginCoreFunctionality(PluginCoreFunctionality &&other) noexcept;
 
     /********************************************************************/
@@ -95,9 +95,9 @@ public:
     void SetHangDetectMonitor(HangDetectMonitor *monitor);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;              //!< DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;              //!< DCGM API interface.
     std::unique_ptr<DcgmRecorder> m_dcgmRecorder; //!< DCGM stats recording interface object.
-    NvvsCommon *m_nvvsCommon;                     //!< NVVS common state
+    NvvsCommon &m_nvvsCommon;                     //!< NVVS common state
     HangDetectMonitor *m_hangDetectMonitor = nullptr;
     std::vector<dcgmDiagPluginEntityInfo_v1> m_entityInfos;
     bool m_initialized;

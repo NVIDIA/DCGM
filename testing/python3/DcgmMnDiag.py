@@ -18,6 +18,7 @@ from ctypes import *
 from dcgm_structs import *
 import dcgm_agent
 import dcgm_structs
+import test_utils
 
 
 class DcgmMnDiag:
@@ -58,7 +59,8 @@ class DcgmMnDiag:
             for i, host in enumerate(hostList):
                 if i >= self._maxHosts:
                     break
-                host_bytes = host.encode('utf-8')
+                host_bytes = test_utils.hostengine_host_entry(
+                    host).encode('utf-8')
                 # Zero-fill the array first
                 self.runMnDiagInfo.hostList[i][:] = b'\0' * \
                     dcgm_structs.DCGM_MAX_STR_LENGTH
@@ -98,7 +100,7 @@ class DcgmMnDiag:
                 f"{dcgm_structs.DCGM_MAX_STR_LENGTH}")
 
         # Convert string to bytes and copy to the correct host slot
-        host_bytes = hostname.encode('utf-8')
+        host_bytes = test_utils.hostengine_host_entry(hostname).encode('utf-8')
         for i, b in enumerate(host_bytes):
             self.runMnDiagInfo.hostList[self.numHosts][i] = b
 

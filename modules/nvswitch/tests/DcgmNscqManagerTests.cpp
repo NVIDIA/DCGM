@@ -22,6 +22,11 @@
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
 
+#include <cstdint>
+#include <limits>
+#include <string_view>
+#include <type_traits>
+
 using namespace DcgmNs;
 
 namespace
@@ -67,8 +72,8 @@ TEST_CASE("FieldIdFind")
     GIVEN("an unknown field ID")
     {
         auto const invalidFieldId = GENERATE(DCGM_FI_SYSTEM_FIELD_UNKNOWN,
-                                             static_cast<unsigned short>(DCGM_FI_FIRST_NVSWITCH_FIELD_ID - 1),
-                                             static_cast<unsigned short>(DCGM_FI_LAST_NVSWITCH_FIELD_ID + 1),
+                                             static_cast<unsigned short>(DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID - 1),
+                                             static_cast<unsigned short>(DCGM_FI_SYSTEM_NVSWITCH_LAST_ID + 1),
                                              DCGM_FI_DEV_GPU_TEMP_CELSIUS);
         CAPTURE(invalidFieldId);
 
@@ -95,6 +100,8 @@ SCENARIO("FieldDefinitions: maps every supported NvSwitch field to observable NS
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_TEMP_SHUTDOWN_CELSIUS),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL),
         FIELD_DEF(DCGM_FI_DEV_SXID_FATAL_ERROR),
         FIELD_DEF(DCGM_FI_DEV_SXID_NON_FATAL_ERROR),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_REPLAY_ERROR_TOTAL),
@@ -104,6 +111,8 @@ SCENARIO("FieldDefinitions: maps every supported NvSwitch field to observable NS
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_ECC_ERROR_TOTAL),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_FATAL_ERRORS),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_NON_FATAL_ERRORS),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_CRC_ERROR_L0_TOTAL),
@@ -150,11 +159,14 @@ SCENARIO("FieldDefinitions: maps every supported NvSwitch field to observable NS
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_REMOTE_LINK_ID),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_LINK_REMOTE_LINK_SID),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_UUID),
-        FIELD_DEF(DCGM_FI_DEV_GPU_UUID),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_REV),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_DVDD),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS),
+        FIELD_DEF(DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_POWER_VDD_WATTS),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_POWER_DVDD_WATTS),
         FIELD_DEF(DCGM_FI_DEV_NVSWITCH_POWER_HVDD_WATTS),
@@ -199,6 +211,12 @@ TEST_CASE("FieldDefinitions: update functions select the expected NSCQ dispatch 
     }
     static constexpr std::array cases {
         UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_TEMP_CELSIUS, UpdateNvSwitchScalarFieldType),
+        UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS, UpdateNvSwitchScalarFieldType),
+        UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS, UpdateNvSwitchScalarFieldType),
+        UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL, UpdateNvSwitchScalarFieldType),
+        UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL, UpdateNvSwitchScalarFieldType),
+        UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL, UpdateLinkScalarFieldType),
+        UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL, UpdateLinkScalarFieldType),
         UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_LINK_REPLAY_ERROR_TOTAL, UpdateLinkScalarFieldType),
         UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_LINK_FATAL_ERRORS, UpdateLinkVectorFieldType),
         UPDATE_FUNC_CASE(DCGM_FI_DEV_NVSWITCH_LINK_CRC_ERROR_L0_TOTAL, UpdateLaneScalarFieldType),
@@ -212,6 +230,17 @@ TEST_CASE("FieldDefinitions: update functions select the expected NSCQ dispatch 
         REQUIRE(field != nullptr);
         CHECK(field->UpdateFunc() == testCase.expected);
     }
+}
+
+TEST_CASE("FieldDefinitions: switch byte totals use the aggregate NSCQ throughput path")
+{
+    auto const fieldId = GENERATE(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL, DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL);
+    CAPTURE(fieldId);
+
+    auto const field = FieldIdFind(fieldId);
+    REQUIRE(field != nullptr);
+    REQUIRE(field->NscqPath() != nullptr);
+    CHECK(std::string_view(field->NscqPath()) == nscq_nvswitch_nvlink_throughput_counters);
 }
 
 TEST_CASE("FieldDefinitions: storage wrappers extract field-specific NSCQ members")
@@ -256,6 +285,86 @@ TEST_CASE("FieldDefinitions: storage wrappers extract field-specific NSCQ member
     CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_POWER_VDD_WATTS>(power).value == 999);
     CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_POWER_DVDD_WATTS>(power).value == 1000);
     CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_POWER_HVDD_WATTS>(power).value == 1001);
+}
+
+TEST_CASE("FieldDefinitions: voltage volts storage scales millivolts to volts")
+{
+    auto const millivolts = GENERATE(uint32_t { 0 },
+                                     uint32_t { 1 },
+                                     uint32_t { 555 },
+                                     uint32_t { 1000 },
+                                     std::numeric_limits<uint32_t>::max() - 1U,
+                                     std::numeric_limits<uint32_t>::max());
+    CAPTURE(millivolts);
+
+    nscq_nvlink_voltage_info_t voltage {};
+    voltage.voltage_mvolt = millivolts;
+
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT>(voltage).value == millivolts);
+
+    double const expectedVolts = static_cast<double>(millivolts) / 1000.0;
+    CHECK_THAT(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS>(voltage).value,
+               Catch::Matchers::WithinULP(expectedVolts, 1));
+}
+
+TEST_CASE("FieldDefinitions: IDDQ amps storage scales milliamps to amperes")
+{
+    auto const [iddqMilliAmps, iddqRevMilliAmps, iddqDvddMilliAmps] = GENERATE(table<uint32_t, uint32_t, uint32_t>({
+        { 0U, 1U, 2U },
+        { 1U, 0U, 1000U },
+        { 555U, 1000U, 1U },
+        { 1000U, 555U, 0U },
+        { std::numeric_limits<uint32_t>::max() - 1U, std::numeric_limits<uint32_t>::max(), 0U },
+        { std::numeric_limits<uint32_t>::max(), 0U, std::numeric_limits<uint32_t>::max() - 1U },
+    }));
+    CAPTURE(iddqMilliAmps, iddqRevMilliAmps, iddqDvddMilliAmps);
+
+    nscq_nvlink_current_info_t current {};
+    current.iddq      = iddqMilliAmps;
+    current.iddq_rev  = iddqRevMilliAmps;
+    current.iddq_dvdd = iddqDvddMilliAmps;
+
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ>(current).value == iddqMilliAmps);
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_REV>(current).value == iddqRevMilliAmps);
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_DVDD>(current).value == iddqDvddMilliAmps);
+
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS>(current).value
+          == static_cast<double>(iddqMilliAmps) / 1000.0);
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS>(current).value
+          == static_cast<double>(iddqRevMilliAmps) / 1000.0);
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS>(current).value
+          == static_cast<double>(iddqDvddMilliAmps) / 1000.0);
+}
+
+SCENARIO("FieldDefinitions: NvSwitch byte totals convert representable NSCQ Mibits to bytes")
+{
+    GIVEN("NSCQ throughput counters reported in Mibits")
+    {
+        auto const value = GENERATE(uint64_t { 0 },
+                                    uint64_t { 1 },
+                                    uint64_t { 111 },
+                                    (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) >> 17) - 1ull,
+                                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) >> 17);
+        CAPTURE(value);
+        nscq_link_throughput_t const in { .rx = value, .tx = value };
+
+        WHEN("the Tx and Rx byte-total storage wrappers are constructed")
+        {
+            FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL> const txOut(in);
+            FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL> const rxOut(in);
+            FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL> const switchTxOut(in);
+            FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL> const switchRxOut(in);
+
+            THEN("each direction is published as Mibits << 17")
+            {
+                auto const expected = static_cast<int64_t>(value << 17);
+                CHECK(txOut.value == expected);
+                CHECK(rxOut.value == expected);
+                CHECK(switchTxOut.value == expected);
+                CHECK(switchRxOut.value == expected);
+            }
+        }
+    }
 }
 
 SCENARIO("DcgmNscqManager: unsupported field updates publish blanks through the base helper")
@@ -1447,4 +1556,20 @@ SCENARIO("DcgmNscqManager: link-state APIs update fake switch state deterministi
             CHECK(nsm.UpdateFatalErrorsAllSwitches() == DCGM_ST_OK);
         }
     }
+}
+
+TEST_CASE("FieldDefinitions: NvSwitch UUID reads the switch UUID NSCQ path per switch")
+{
+    STATIC_REQUIRE(std::is_same_v<FieldIdControlType<DCGM_FI_DEV_NVSWITCH_UUID>::nscqFieldType, nscq_uuid_t const *>);
+
+    auto const field = FieldIdFind(DCGM_FI_DEV_NVSWITCH_UUID);
+    REQUIRE(field != nullptr);
+    REQUIRE(field->NscqPath() != nullptr);
+    CHECK(std::string_view(field->NscqPath()) == nscq_nvswitch_uuid);
+    CHECK(field->UpdateFunc() == UpdateNvSwitchScalarFieldType<DCGM_FI_DEV_NVSWITCH_UUID>::updateFunc);
+
+    constexpr nscq_uuid_t c_uuid {
+        .bytes = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff }
+    };
+    CHECK(FieldIdStorageType<DCGM_FI_DEV_NVSWITCH_UUID>(&c_uuid).Str() == "0x00112233445566778899aabbccddeeff");
 }

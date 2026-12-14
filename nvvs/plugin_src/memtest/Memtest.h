@@ -45,8 +45,8 @@
 #include "MemoryChunkManager.h"
 #include "memtest_wrapper.h"
 #include "misc.h"
-#include <CudaCommonAnyPtr.hpp>
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaCommonAnyRef.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <DcgmThread/DcgmThread.h>
 #include <NvvsDeviceList.h>
 
@@ -142,10 +142,10 @@ public:
     Memtest(TestParameters *testParameters,
             MemtestPlugin *plugin,
             dcgmHandle_t handle,
-            DcgmNs::DcgmOpsAnyPtr dcgmOps,
-            CudaOpsAnyPtr cudaOps,
-            CudaCommonAnyPtr cudaCommon,
-            NvvsCommon *nvvsCommon);
+            DcgmNs::DcgmOpsAnyRef dcgmOps,
+            CudaOpsAnyRef const &cudaOps,
+            CudaCommonAnyRef cudaCommon,
+            NvvsCommon &nvvsCommon);
     ~Memtest();
 
     /*************************************************************************/
@@ -239,10 +239,10 @@ private:
     MemtestPlugin *m_plugin;          /* Which plugin we're running as part of. This will be
                                   a pointer to a Memtest instance */
     dcgmHandle_t m_handle;            /* DCGM connection handle */
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;  /* DCGM API interface */
-    CudaOpsAnyPtr m_cudaOps;          //!< CUDA API interface.
-    CudaCommonAnyPtr m_cudaCommon;    /* CUDA error/reporting helper */
-    NvvsCommon *m_nvvsCommon;         /* NVVS common state */
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;  /* DCGM API interface */
+    CudaOpsAnyRef m_cudaOps;          //!< CUDA API interface.
+    CudaCommonAnyRef m_cudaCommon;    /* CUDA error/reporting helper */
+    NvvsCommon &m_nvvsCommon;         /* NVVS common state */
     TestParameters *m_testParameters; /* Parameters for this test, passed in from
                                          the framework. DO NOT FREE */
 
@@ -273,8 +273,8 @@ private:
     size_t m_numChunks;                 /* Number of memory chunks to use */
     MemoryChunkManager m_memoryManager; /* RAII memory chunk manager */
     MemtestGpuResults &m_gpuResults;    /* Shared per-run GPU result state */
-    CudaOpsAnyPtr m_cudaOps;            //!< CUDA API interface.
-    CudaCommonAnyPtr m_cudaCommon;      /* CUDA error/reporting helper */
+    CudaOpsAnyRef m_cudaOps;            //!< CUDA API interface.
+    CudaCommonAnyRef m_cudaCommon;      /* CUDA error/reporting helper */
 
     /*************************************************************************/
     int RunTests(MemoryChunkManager const &memoryManager);
@@ -286,8 +286,8 @@ public:
                   MemtestPlugin &plugin,
                   DcgmRecorder &dr,
                   MemtestGpuResults &gpuResults,
-                  CudaOpsAnyPtr cudaOps,
-                  CudaCommonAnyPtr cudaCommon);
+                  CudaOpsAnyRef cudaOps,
+                  CudaCommonAnyRef cudaCommon);
 
     /*************************************************************************/
     virtual ~MemtestWorker() /* Virtual to satisfy ancient compiler */

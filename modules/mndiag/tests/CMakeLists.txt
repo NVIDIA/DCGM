@@ -25,10 +25,16 @@ target_sources(mndiag_tests
         MnDiagMpiMnubergemmRunnerTests.cpp
         MnDiagMpiNvloomRunnerTests.cpp
         MnDiagMpiNvbandwidthRunnerTests.cpp
+        MnDiagMpiUbergemm2RunnerTests.cpp
+        MnDiagUbergemm2WorkloadBuilderTests.cpp
         MnDiagTempDirTests.cpp
+        MnDiagWorkloadFileTests.cpp
         MnDiagStateMachineTests.cpp
         MnDiagProcessUtilsTests.cpp
         MnDiagManagerTests.cpp
+        MnDiagConnectionManagerTests.cpp
+        MnDiagRemoteOpsTests.cpp
+        MnDiagSkuConfigTests.cpp
         DcgmModuleMnDiagTests.cpp
 )
 
@@ -58,6 +64,8 @@ target_link_libraries(mndiag_tests
         modules_objects
         mndiag_interface
         mock_mndiag
+        yaml-cpp::yaml-cpp
+        jsoncpp_static
 )
 
 # Add only necessary system libraries

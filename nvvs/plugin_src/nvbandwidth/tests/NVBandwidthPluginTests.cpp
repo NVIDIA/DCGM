@@ -53,7 +53,7 @@ public:
     using NVBandwidthPlugin::m_dcgmRecorderInitialized;
     using NVBandwidthPlugin::WaitForMemoryCopyIdle;
 
-    WrapperNVBandwidthPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon *nvvsCommon)
+    WrapperNVBandwidthPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon &nvvsCommon)
         : NVBandwidthPlugin(handle, std::move(dcgmOps), nvvsCommon)
     {}
     void WrapperGo(std::string const &testName,
@@ -130,7 +130,7 @@ TEST_CASE_METHOD(NVBandwidthPluginTestFixture, "NVBandwidthPlugin: AttemptToRead
     using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
     using DcgmNs::NvBandwidth::TestCaseStatus;
     WrapperNVBandwidthPlugin wnvbp(
-        (dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon); // we don't need a real DCGM handle
+        (dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon); // we don't need a real DCGM handle
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityListUptr = std::make_unique<dcgmDiagPluginEntityList_v1>();
     dcgmDiagPluginEntityList_v1 &entityList                     = *entityListUptr;
 
@@ -160,7 +160,7 @@ TEST_CASE_METHOD(NVBandwidthPluginTestFixture, "NVBandwidthPlugin: AttemptToRead
     using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
     using DcgmNs::NvBandwidth::TestCaseStatus;
     WrapperNVBandwidthPlugin wnvbp(
-        (dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon); // we don't need a real DCGM handle
+        (dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon); // we don't need a real DCGM handle
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityListUptr = std::make_unique<dcgmDiagPluginEntityList_v1>();
     dcgmDiagPluginEntityList_v1 &entityList                     = *entityListUptr;
 
@@ -195,7 +195,7 @@ TEST_CASE_METHOD(NVBandwidthPluginTestFixture, "NVBandwidthPlugin: Restore CUDA_
         ConfigureLatestValues(*mockDcgmOps);
         WrapperNVBandwidthPlugin wnvbp((dcgmHandle_t)1,
                                        std::move(mockDcgmOpsUnique),
-                                       &nvvsCommon); // we don't need a real DCGM handle
+                                       nvvsCommon); // we don't need a real DCGM handle
         std::unique_ptr<dcgmDiagPluginEntityList_v1> entityListUptr = std::make_unique<dcgmDiagPluginEntityList_v1>();
         dcgmDiagPluginEntityList_v1 &entityList                     = *entityListUptr;
 
@@ -224,7 +224,7 @@ TEST_CASE_METHOD(NVBandwidthPluginTestFixture, "NVBandwidthPlugin: m_dcgmRecorde
 {
     using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
     ConfigureLatestValues(*mockDcgmOps);
-    WrapperNVBandwidthPlugin wnvbp((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    WrapperNVBandwidthPlugin wnvbp((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     SECTION("Initialized to true after construction")
     {
@@ -243,7 +243,7 @@ TEST_CASE_METHOD(NVBandwidthPluginTestFixture, "NVBandwidthPlugin: negative test
     using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
     constexpr unsigned int gpuId = 0;
     ConfigureLatestValues(*mockDcgmOps, DCGM_ST_GENERIC_ERROR);
-    WrapperNVBandwidthPlugin wnvbp((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    WrapperNVBandwidthPlugin wnvbp((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon);
     std::string const testName = wnvbp.WrapperGetNvBandwidthTestName();
 
     dcgmDiagPluginEntityList_v1 entityList {};
@@ -274,7 +274,7 @@ TEST_CASE_METHOD(NVBandwidthPluginTestFixture, "NVBandwidthPlugin: negative test
 TEST_CASE_METHOD(NVBandwidthPluginTestFixture, "NVBandwidthPlugin: negative test for DCGM_FR_TEST_DISABLED")
 {
     using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
-    WrapperNVBandwidthPlugin wnvbp((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    WrapperNVBandwidthPlugin wnvbp((dcgmHandle_t)1, std::move(mockDcgmOpsUnique), nvvsCommon);
     std::string const testName = wnvbp.WrapperGetNvBandwidthTestName();
 
     dcgmDiagPluginEntityList_v1 entityList {};

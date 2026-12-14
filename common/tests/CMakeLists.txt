@@ -28,8 +28,10 @@ target_sources(commontests
         DcgmUtilitiesTests.cpp
         TimeLibTests.cpp
         DcgmLogging.cpp
+        LogHelpersTests.cpp
         EntityListHelpersTests.cpp
         WildcardTests.cpp
+        ProcFdCloseOnExecTests.cpp
         MigTests.cpp
         CpuHelpersTests.cpp
         LsHwTests.cpp
@@ -41,6 +43,7 @@ target_sources(commontests
         DcgmChildProcessManagerTests.cpp
         UriParserTests.cpp
         PermissionCheckTests.cpp
+        PciBusIdTests.cpp
         DcgmMutexTests.cpp
         DcgmStatusTests.cpp
         DcgmFvBufferTests.cpp

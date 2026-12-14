@@ -31,7 +31,8 @@
 #define DCGM_HEALTH_SR_CHECK_V5              9
 #define DCGM_HEALTH_SR_GET_SUPPORTED_SYSTEMS 10
 #define DCGM_HEALTH_SR_SET_SYSTEMS_V3        11
-#define DCGM_HEALTH_SR_COUNT                 12 /* Keep as last entry and 1 greater */
+#define DCGM_HEALTH_SR_CLEAR_XID_HISTORY     12
+#define DCGM_HEALTH_SR_COUNT                 13 /* Keep as last entry and 1 greater */
 
 /*****************************************************************************/
 /* Subrequest message definitions */
@@ -130,6 +131,20 @@ typedef struct dcgm_health_msg_check_gpus_t
 #define dcgm_health_msg_check_gpus_version2 MAKE_DCGM_VERSION(dcgm_health_msg_check_gpus_v2, 2)
 #define dcgm_health_msg_check_gpus_version  dcgm_health_msg_check_gpus_version2
 typedef dcgm_health_msg_check_gpus_v2 dcgm_health_msg_check_gpus_t;
+
+/*****************************************************************************/
+/**
+ * Subrequest DCGM_HEALTH_SR_CLEAR_XID_HISTORY
+ */
+typedef struct dcgm_health_msg_clear_xid_history_v1
+{
+    dcgm_module_command_header_t header; /* Command header */
+
+    unsigned int numGpuIds;                    /*  IN: Number of populated entries in gpuIds */
+    unsigned int gpuIds[DCGM_MAX_NUM_DEVICES]; /*  IN: GPU IDs whose XID history should be cleared */
+} dcgm_health_msg_clear_xid_history_v1;
+
+#define dcgm_health_msg_clear_xid_history_version1 MAKE_DCGM_VERSION(dcgm_health_msg_clear_xid_history_v1, 1)
 
 /*****************************************************************************/
 

@@ -104,7 +104,7 @@ class MockMndiagController:
                     "d=$(mktemp -d /tmp/mndiag_setup.XXXXXXXX) && "
                     "echo $d && { which mpirun || true; }"],
                 retries=self.SSH_MAX_RETRIES, delay=self.SSH_RETRY_DELAY,
-                check=True, capture_output=True, text=True)
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             lines = setup_res.stdout.strip().split('\n')
             remote_tmp = lines[-2] if len(lines) >= 2 else lines[-1]
             mpirun_path = lines[-1] if len(lines) >= 2 else ""
@@ -118,6 +118,7 @@ class MockMndiagController:
                 f"export PATH={nvidia_smi_dir}:$PATH",
                 f"export DCGM_MNDIAG_SUPPORTED_SKUS={node['sku']} ",
                 'export NVML_INJECTION_MODE=True',
+                'export DCGM_ENABLE_TEST_FUNCTIONALITY=1',
                 f'export NVML_YAML_FILE={node["nvml_injection_yaml_file_path"]}',
             ]
 
@@ -224,6 +225,7 @@ class MockMndiagController:
                 self.BINARY_PATH_ENV,
                 'DCGM_MNDIAG_SUPPORTED_SKUS',
                 'NVML_INJECTION_MODE',
+                'DCGM_ENABLE_TEST_FUNCTIONALITY',
                 'NVML_YAML_FILE')
             sed_command = ';'.join((f'/{env}/d' for env in envs))
 
@@ -242,7 +244,7 @@ class MockMndiagController:
                         f"rm -f {q_mock} {q_nvsmi} {q_counter} || rc=$?; "
                         f'if [ -f {q_env} ]; then sed -i "{sed_command}" {q_env} || rc=$?; fi; '
                         f"exit $rc"],
-                    capture_output=True, text=True)
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
                 if result.returncode == 0:
                     last_err = None
                     break
@@ -286,7 +288,7 @@ class MockMndiagController:
             result = subprocess.run(
                 ["nvidia-smi", "-i", "0", "--query-gpu=driver_version",
                  "--format=csv,noheader"],
-                capture_output=True, text=True)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             if result.returncode == 0 and result.stdout.strip():
                 driver_versions.add(result.stdout.strip())
         except Exception as e:
@@ -303,8 +305,8 @@ class MockMndiagController:
                      f"{username}@{ip}",
                      "nvidia-smi -i 0 --query-gpu=driver_version "
                      "--format=csv,noheader"],
-                    capture_output=True,
-                    text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    universal_newlines=True,
                     timeout=self.DRIVER_VERSION_QUERY_TIMEOUT_SECONDS)
                 if result.returncode == 0 and result.stdout.strip():
                     driver_versions.add(result.stdout.strip())

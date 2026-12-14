@@ -31,7 +31,7 @@ class Allowlist
 {
     /***************************PUBLIC***********************************/
 public:
-    Allowlist(NvvsCommon *nvvsCommon, const ConfigFileParser_v2 &configFileParser);
+    Allowlist(NvvsCommon &nvvsCommon, const ConfigFileParser_v2 &configFileParser);
     ~Allowlist();
 
     // getters
@@ -60,7 +60,7 @@ private:
     void FillMap();
 
     //! NVVS common state
-    NvvsCommon *m_nvvsCommon;
+    NvvsCommon &m_nvvsCommon;
 
     /* YAML config parser
      */

@@ -519,8 +519,8 @@ public:
                    std::string("fieldId"),
                    std::string("Profiling FieldId"),
                    std::string("Valid value for the FieldId is a comma-separated list of"),
-                   std::string("integers between " xstr(DCGM_FI_PROF_FIRST_ID) " and " xstr(
-                       DCGM_FI_PROF_LAST_ID) " or 'all' or 'nvlink' or 'nonvlink'"),
+                   std::string("integers between " xstr(DCGM_FI_PROF_FIELD_FIRST_ID) " and " xstr(
+                       DCGM_FI_PROF_FIELD_LAST_ID) " or 'all' or 'nvlink' or 'nonvlink'"),
 
                    [this](decltype(m_fieldIds) & /* arg */, const decltype(m_fieldIds)::ArgType &value) {
                        if (!m_snapshotReady)

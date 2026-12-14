@@ -172,3 +172,15 @@ def test_dcgm_vgpu_config_set_validate(handle, gpuIds):
 @test_utils.run_only_with_nvml()
 def test_dcgm_vgpu_config_get_validate(handle, gpuIds):
     helper_dcgm_vgpu_config_get_validate(handle)
+
+
+def test_dcgm_config_wrapper_version_layouts():
+    trampoline()
+
+
+def test_dcgm_device_attributes_wrapper_version_layouts():
+    trampoline()
+
+
+def test_dcgm_pid_info_wrapper_version_layouts():
+    trampoline()

@@ -81,6 +81,25 @@ bool DcgmNs::EqualsAsciiCaseInsensitive(std::string_view lhs, std::string_view r
 
 namespace DcgmNs
 {
+bool IsValidDiagFilename(std::string_view filename)
+{
+    if (filename.empty() || filename.size() >= DCGM_PATH_LEN || filename.front() == '.' || filename.front() == '-'
+        || filename.find("..") != std::string_view::npos)
+    {
+        return false;
+    }
+
+    for (char const ch : filename)
+    {
+        if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-' || ch == '.')
+        {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 std::vector<std::string_view> Split(std::string_view value, char const separator)
 {
     std::vector<std::string_view> result;

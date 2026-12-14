@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+
 #
 # Copyright (c) 2023-2026, NVIDIA CORPORATION.  All rights reserved.
 #
@@ -2544,7 +2545,6 @@ def write_linux_defs(output_dir, func_dict):
         'nvmlInitWithFlags',
         'nvmlErrorString',
         'nvmlShutdown',
-        'nvmlCreateDevice',
         'nvmlDeviceInject',
         'nvmlDeviceInjectForFollowingCalls',
         'nvmlDeviceReset',

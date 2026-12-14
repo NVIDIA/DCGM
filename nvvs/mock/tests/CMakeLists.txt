@@ -19,6 +19,7 @@ endif()
 add_executable(nvvsMockTests)
 target_sources(nvvsMockTests
     PRIVATE
+        MockDcgmRecorderTests.cpp
         MockDcgmSystemTests.cpp
 )
 

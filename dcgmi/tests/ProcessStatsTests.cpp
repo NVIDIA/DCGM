@@ -38,31 +38,31 @@ namespace detail
 inline void FillPidSingleInfo(dcgmPidSingleInfo_t &info, unsigned int gpuId)
 {
     info.gpuId                    = gpuId;
-    info.energyConsumed           = 9000;
-    info.pcieRxBandwidth          = { 1000000, 3000000, 2000000 };
-    info.pcieTxBandwidth          = { 2000000, 4000000, 3000000 };
+    info.energyConsumed           = 9.0;
+    info.pcieRxBandwidth          = { 1000000000LL, 3000000000LL, 2000000000LL };
+    info.pcieTxBandwidth          = { 2000000000LL, 4000000000LL, 3000000000LL };
     info.pcieReplays              = 3;
-    info.startTime                = 1000000;
-    info.endTime                  = 4000000;
+    info.startTime                = 1700000000.0;
+    info.endTime                  = 1700000003.0;
     info.maxGpuMemoryUsed         = 123456;
     info.eccDoubleBit             = 2;
     info.numXidCriticalErrors     = 1;
-    info.xidCriticalErrorsTs[0]   = 2000000;
+    info.xidCriticalErrorsTs[0]   = 1700000001.0;
     info.numOtherComputePids      = 1;
     info.otherComputePids[0]      = 111;
     info.numOtherGraphicsPids     = 1;
     info.otherGraphicsPids[0]     = 222;
-    info.processUtilization       = { 777, 55.0, 66.0 };
-    info.smUtilization            = { 10, 30, 20 };
-    info.memoryUtilization        = { 20, 40, 30 };
-    info.memoryClock              = { 1000, 1200, 1100 };
-    info.smClock                  = { 800, 1000, 900 };
-    info.powerViolationTime       = 1000000;
-    info.thermalViolationTime     = 500000;
-    info.reliabilityViolationTime = 0;
-    info.boardLimitViolationTime  = 0;
-    info.lowUtilizationTime       = 0;
-    info.syncBoostTime            = 0;
+    info.processUtilization       = { 777, 0.55, 0.66 };
+    info.smUtilization            = { 0.1, 0.3, 0.2 };
+    info.memoryUtilization        = { 0.2, 0.4, 0.3 };
+    info.memoryClock              = { 1000000000, 1200000000, 1100000000 };
+    info.smClock                  = { 800000000, 1000000000, 900000000 };
+    info.powerViolationTime       = 0.001;
+    info.thermalViolationTime     = 0.0005;
+    info.reliabilityViolationTime = 0.003;
+    info.boardLimitViolationTime  = 0.003;
+    info.lowUtilizationTime       = 0.003;
+    info.syncBoostTime            = 0.003;
     info.overallHealth            = DCGM_HEALTH_RESULT_WARN;
     info.incidentCount            = 1;
     info.systems[0].system        = DCGM_HEALTH_WATCH_PCIE;
@@ -109,7 +109,7 @@ namespace
 struct ProcessStatsTestFixture
 {
     ProcessStatsTestFixture()
-        : dcgmOps(&mockDcgmOps)
+        : dcgmOps(mockDcgmOps)
         , stats(dcgmOps)
     {
         dcgmPidInfo_t pidInfo {};
@@ -121,8 +121,17 @@ struct ProcessStatsTestFixture
         mockDcgmOps.m_processStatsState.jobInfo = jobInfo;
     }
 
+    static void CheckDisplayValue(std::string const &output, std::string const &label, std::string const &value)
+    {
+        auto const start = output.find(label);
+        REQUIRE(start != std::string::npos);
+        auto const row = output.substr(start, output.find('\n', start) - start);
+        CAPTURE(label, row);
+        CHECK(row.find(value) != std::string::npos);
+    }
+
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
     ProcessStats stats;
 };
 } //namespace
@@ -280,6 +289,58 @@ TEST_CASE_METHOD(ProcessStatsTestFixture, "ProcessStats::ViewProcessStats")
         auto output = capture.str();
         CHECK(output.find("GPU ID: 3") != std::string::npos);
         CHECK(output.find("Process Utilization") != std::string::npos);
+        CHECK(output.find("Avg: 900, Max: 1000, Min: 800") != std::string::npos);
+        CHECK(output.find("Avg: 20, Max: 30, Min: 10") != std::string::npos);
+        CheckDisplayValue(output, "Energy Consumed (Joules)", "9");
+        CheckDisplayValue(output, "Total Execution Time (sec)", "3");
+        CheckDisplayValue(output, "XID (Hr:Min:Sec since start)", "0:00:01");
+        CheckDisplayValue(output, "PCIe Rx Bandwidth", "Avg: 2000, Max: 3000, Min: 1000");
+        CheckDisplayValue(output, "PCIe Tx Bandwidth", "Avg: 3000, Max: 4000, Min: 2000");
+        CheckDisplayValue(output, "Avg SM Utilization (%)", "55");
+        CheckDisplayValue(output, "Due to - Power (%)", "0.0333333");
+        CheckDisplayValue(output, "       - Thermal (%)", "0.0166667");
+        CheckDisplayValue(output, "       - Reliability (%)", "0.1");
+        CheckDisplayValue(output, "       - Board Limit (%)", "0.1");
+        CheckDisplayValue(output, "       - Low Utilization (%)", "0.1");
+        CheckDisplayValue(output, "       - Sync Boost (%)", "0.1");
+    }
+
+    SECTION("PCIe display preserves error sentinels")
+    {
+        auto const value
+            = GENERATE(DCGM_INT64_BLANK, DCGM_INT64_NOT_FOUND, DCGM_INT64_NOT_SUPPORTED, DCGM_INT64_NOT_PERMISSIONED);
+        CAPTURE(value);
+        auto &record           = mockDcgmOps.m_processStatsState.pidInfo.gpus[0];
+        record.pcieRxBandwidth = { value, value, value };
+        record.pcieTxBandwidth = { value, value, value };
+        CoutCapture capture;
+        CHECK(stats.ViewProcessStats(handle, 7, 1234, true) == DCGM_ST_OK);
+        CheckDisplayValue(capture.str(), "PCIe Rx Bandwidth", "Avg: N/A, Max: N/A, Min: N/A");
+        CheckDisplayValue(capture.str(), "PCIe Tx Bandwidth", "Avg: N/A, Max: N/A, Min: N/A");
+    }
+
+    SECTION("Ratio conversion rounds percentages and preserves error sentinels")
+    {
+        auto const [ratio, display]
+            = GENERATE(Catch::Generators::table<double, std::string>({ { 0.0, "0" },
+                                                                       { 0.12499999999999999, "12" },
+                                                                       { 0.125, "13" },
+                                                                       { 0.12500000000000003, "13" },
+                                                                       { 0.29, "29" },
+                                                                       { 0.28999999999999937, "29" },
+                                                                       { 0.289, "29" },
+                                                                       { 0.281, "28" },
+                                                                       { 1.0, "100" },
+                                                                       { DCGM_FP64_BLANK, "N/A" },
+                                                                       { DCGM_FP64_NOT_FOUND, "N/A" },
+                                                                       { DCGM_FP64_NOT_SUPPORTED, "N/A" },
+                                                                       { DCGM_FP64_NOT_PERMISSIONED, "N/A" } }));
+        CAPTURE(ratio);
+        auto &record         = mockDcgmOps.m_processStatsState.pidInfo.gpus[0];
+        record.smUtilization = { ratio, ratio, ratio };
+        CoutCapture capture;
+        CHECK(stats.ViewProcessStats(handle, 7, 1234, true) == DCGM_ST_OK);
+        CheckDisplayValue(capture.str(), "SM Utilization (%)", "Avg: " + display);
     }
 
     SECTION("Not watched")

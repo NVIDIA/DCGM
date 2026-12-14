@@ -75,7 +75,7 @@ static std::string BuildFullPathToPtx()
 }
 
 /*****************************************************************************/
-CudaWorkerThread::CudaWorkerThread(CudaOpsAnyPtr cudaOps, FieldWorkerFactoryAnyUniquePtr fieldWorkerFactory)
+CudaWorkerThread::CudaWorkerThread(CudaOpsAnyRef cudaOps, FieldWorkerFactoryAnyUniquePtr fieldWorkerFactory)
     : m_cudaOps(cudaOps)
     , m_fieldWorkerFactory(std::move(fieldWorkerFactory))
 {
@@ -169,7 +169,7 @@ dcgmReturn_t CudaWorkerThread::LoadModule(void)
 {
     CUresult cuSt;
 
-    cuSt = m_cudaOps->cuCtxSetCurrent(m_cudaDevice.m_context);
+    cuSt = m_cudaOps.cuCtxSetCurrent(m_cudaDevice.m_context);
     if (cuSt)
     {
         DCGM_LOG_ERROR << "cuCtxSetCurrent failed. cuSt: " << cuSt;
@@ -179,7 +179,7 @@ dcgmReturn_t CudaWorkerThread::LoadModule(void)
     /* Load our cuda module so we can find all of the functions */
     auto ptxFileName = BuildFullPathToPtx();
 
-    cuSt = m_cudaOps->cuModuleLoad(&m_cudaDevice.m_module, ptxFileName.c_str());
+    cuSt = m_cudaOps.cuModuleLoad(&m_cudaDevice.m_module, ptxFileName.c_str());
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda module DcgmProfTesterKernels.ptx. cuSt: " << cuSt;
@@ -187,7 +187,7 @@ dcgmReturn_t CudaWorkerThread::LoadModule(void)
     }
 
     /* Load functions from our cuda module */
-    cuSt = m_cudaOps->cuModuleGetFunction(&m_cudaDevice.m_cuFuncWaitNs, m_cudaDevice.m_module, "waitNs");
+    cuSt = m_cudaOps.cuModuleGetFunction(&m_cudaDevice.m_cuFuncWaitNs, m_cudaDevice.m_module, "waitNs");
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function waitNs. cuSt: " << cuSt;
@@ -195,7 +195,7 @@ dcgmReturn_t CudaWorkerThread::LoadModule(void)
     }
 
     /* Load functions from our cuda module */
-    cuSt = m_cudaOps->cuModuleGetFunction(&m_cudaDevice.m_cuFuncDoWorkFP64, m_cudaDevice.m_module, "doWorkloadFP64");
+    cuSt = m_cudaOps.cuModuleGetFunction(&m_cudaDevice.m_cuFuncDoWorkFP64, m_cudaDevice.m_module, "doWorkloadFP64");
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function doWorkloadFP64. cuSt: " << cuSt;
@@ -203,7 +203,7 @@ dcgmReturn_t CudaWorkerThread::LoadModule(void)
     }
 
     /* Load functions from our cuda module */
-    cuSt = m_cudaOps->cuModuleGetFunction(&m_cudaDevice.m_cuFuncDoWorkFP32, m_cudaDevice.m_module, "doWorkloadFP32");
+    cuSt = m_cudaOps.cuModuleGetFunction(&m_cudaDevice.m_cuFuncDoWorkFP32, m_cudaDevice.m_module, "doWorkloadFP32");
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function doWorkloadFP32. cuSt: " << cuSt;
@@ -211,7 +211,7 @@ dcgmReturn_t CudaWorkerThread::LoadModule(void)
     }
 
     /* Load functions from our cuda module */
-    cuSt = m_cudaOps->cuModuleGetFunction(&m_cudaDevice.m_cuFuncDoWorkFP16, m_cudaDevice.m_module, "doWorkloadFP16");
+    cuSt = m_cudaOps.cuModuleGetFunction(&m_cudaDevice.m_cuFuncDoWorkFP16, m_cudaDevice.m_module, "doWorkloadFP16");
     if (cuSt)
     {
         DCGM_LOG_ERROR << "Unable to load cuda function doWorkloadFP16. cuSt: " << cuSt;
@@ -257,12 +257,12 @@ dcgmReturn_t CudaWorkerThread::Init(CUdevice device)
 namespace
 {
 std::string FmtCudaError(std::string_view call,
-                         CudaOpsAnyPtr cudaOps,
+                         CudaOpsAnyRef cudaOps,
                          CUresult const cuSt,
                          std::optional<CUdevice> const device = std::nullopt)
 {
     char const *errStr = "";
-    cudaOps->cuGetErrorString(cuSt, &errStr);
+    cudaOps.cuGetErrorString(cuSt, &errStr);
 
     if (device.has_value())
     {
@@ -282,20 +282,20 @@ dcgmReturn_t CudaWorkerThread::AttachToCudaDeviceFromTaskThread(CUdevice device)
     int st;
     CUresult cuSt;
 
-    if (cuSt = m_cudaOps->cuInit(0); cuSt != CUDA_SUCCESS)
+    if (cuSt = m_cudaOps.cuInit(0); cuSt != CUDA_SUCCESS)
     {
         LOG_CUDA_ERROR("cuInit", cuSt);
         return DCGM_ST_GENERIC_ERROR;
     }
 
-    if (cuSt = m_cudaOps->cuDeviceGet(&m_cudaDevice.m_device, device); cuSt != CUDA_SUCCESS)
+    if (cuSt = m_cudaOps.cuDeviceGet(&m_cudaDevice.m_device, device); cuSt != CUDA_SUCCESS)
     {
         LOG_CUDA_ERROR("cuDeviceGet", cuSt, device);
         return DCGM_ST_GENERIC_ERROR;
     }
 
     /* Do per-device initialization. */
-    if (cuSt = m_cudaOps->cuCtxCreate_v2(&m_cudaDevice.m_context, CU_CTX_SCHED_BLOCKING_SYNC, m_cudaDevice.m_device);
+    if (cuSt = m_cudaOps.cuCtxCreate_v2(&m_cudaDevice.m_context, CU_CTX_SCHED_BLOCKING_SYNC, m_cudaDevice.m_device);
         cuSt != CUDA_SUCCESS)
     {
         LOG_CUDA_ERROR("cuCtxCreate_v2", cuSt, m_cudaDevice.m_device);
@@ -315,7 +315,7 @@ dcgmReturn_t CudaWorkerThread::AttachToCudaDeviceFromTaskThread(CUdevice device)
 
     for (auto const &[value, cuDevAttr] : attributes)
     {
-        if (cuSt = m_cudaOps->cuDeviceGetAttribute(value, cuDevAttr, m_cudaDevice.m_device); cuSt != CUDA_SUCCESS)
+        if (cuSt = m_cudaOps.cuDeviceGetAttribute(value, cuDevAttr, m_cudaDevice.m_device); cuSt != CUDA_SUCCESS)
         {
             LOG_CUDA_ERROR(fmt::format("cuDeviceGetAttribute({})", cuDevAttr), cuSt, m_cudaDevice.m_device);
         }

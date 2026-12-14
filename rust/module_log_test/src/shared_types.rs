@@ -14,21 +14,35 @@
  * limitations under the License.
  */
 
-#![allow(dead_code, reason = "testing code")]
+#![allow(
+    dead_code,
+    reason = "testing code"
+)]
 
+/// C logging callback that receives a borrowed [`Record`] valid only for the duration of the call.
 pub type LoggerCallbackFp = unsafe extern "C" fn(arg1: *const Record);
+/// Optional host-engine appender callback passed to the plugin at initialization.
 #[allow(non_camel_case_types, reason = "mimicking nvvs plugin code")]
 pub type hostEngineAppenderCallbackFp_t = ::std::option::Option<LoggerCallbackFp>;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Hash)]
+/// C-layout log record passed to the host callback.
 pub struct Record {
+    /// NUL-terminated log message.
     pub message: *const ::std::os::raw::c_char,
+    /// NUL-terminated name of the emitting function or module.
     pub func: *const ::std::os::raw::c_char,
+    /// NUL-terminated source file path.
     pub file: *const ::std::os::raw::c_char,
+    /// Optional associated object pointer (unused here, null).
     pub object: *const ::std::os::raw::c_void,
+    /// Source line number.
     pub line: usize,
+    /// Id of the emitting thread.
     pub tid: ::std::os::raw::c_uint,
+    /// Severity value derived from the record level.
     pub severity: u32,
+    /// Timestamp in milliseconds since the Unix epoch.
     pub time: usize,
 }

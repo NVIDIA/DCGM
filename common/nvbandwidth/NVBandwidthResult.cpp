@@ -83,10 +83,23 @@ std::optional<Matrix> ParseJson(Json::Value const &root, DcgmNs::JsonSerialize::
 
     for (auto const &row : root)
     {
+        if (!row.isArray() || row.empty())
+        {
+            log_error("bandwidth_matrix row is either empty or not an array: {}", Json::FastWriter {}.write(row));
+            return std::nullopt;
+        }
+
         std::vector<float> rowData;
         for (auto const &value : row)
         {
-            if (value.isString() && value.asString() == "N/A")
+            if (!value.isString())
+            {
+                log_error("bandwidth_matrix value is not a string: {}", Json::FastWriter {}.write(value));
+                return std::nullopt;
+            }
+
+            auto const valueString = value.asString();
+            if (valueString == "N/A")
             {
                 // If the value is "N/A", convert it to NaN
                 rowData.emplace_back(std::numeric_limits<float>::quiet_NaN());
@@ -96,7 +109,14 @@ std::optional<Matrix> ParseJson(Json::Value const &root, DcgmNs::JsonSerialize::
                 try
                 {
                     // Convert the value to a floating-point number
-                    rowData.emplace_back(std::stof(value.asString()));
+                    std::size_t parsedLength = 0;
+                    auto const parsedValue   = std::stof(valueString, &parsedLength);
+                    if (parsedLength != valueString.size())
+                    {
+                        log_error("bandwidth_matrix value is not a complete floating-point string: '{}'", valueString);
+                        return std::nullopt;
+                    }
+                    rowData.emplace_back(parsedValue);
                 }
                 catch (std::invalid_argument const &e)
                 {
@@ -113,12 +133,6 @@ std::optional<Matrix> ParseJson(Json::Value const &root, DcgmNs::JsonSerialize::
                     return std::nullopt;
                 }
             }
-        }
-
-        // Got [] but no data elements inside the brackets
-        if (rowData.empty())
-        {
-            return std::nullopt;
         }
 
         matrix.data.emplace_back(std::move(rowData));
@@ -209,7 +223,7 @@ std::optional<TestCase> ParseJson(Json::Value const &root, DcgmNs::JsonSerialize
         testCase.avg = root["average"].asFloat();
     }
 
-    if (root.isMember("bandwidth_matrix") && root["bandwidth_matrix"].isArray())
+    if (root.isMember("bandwidth_matrix"))
     {
         auto optBandwidthMatrix = DcgmNs::JsonSerialize::TryDeserialize<Matrix>(root["bandwidth_matrix"]);
         if (optBandwidthMatrix.has_value())

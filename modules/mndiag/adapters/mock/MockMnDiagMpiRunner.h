@@ -151,6 +151,8 @@ public:
     std::optional<std::pair<std::string, std::string>> m_mockLogFileNames;
     dcgmReturn_t m_mockPopulateResponseResult { DCGM_ST_OK };
     std::expected<void, dcgmReturn_t> m_mockBatchResult {};
+    std::expected<std::optional<MnDiagWorkload>, dcgmReturn_t> m_mockWorkload { std::nullopt };
+    std::chrono::seconds m_mockStartupAllowance { 60 };
     // Mock behavior
     bool m_shouldExecuteMnDiagCallback { true };
 
@@ -190,6 +192,12 @@ public:
             return std::unexpected(m_mockConstructResult);
         }
         return {};
+    }
+
+    std::expected<std::optional<MnDiagWorkload>, dcgmReturn_t> PrepareWorkload(
+        dcgmRunMnDiag_t const & /*params*/) override
+    {
+        return m_mockWorkload;
     }
 
     std::expected<void, dcgmReturn_t> RunBatch(dcgmRunMnDiag_t const & /*params*/,
@@ -248,6 +256,16 @@ public:
         return m_mockStopResult;
     }
 
+    /**
+     * Handle a non-destructive MPI stop request.
+     *
+     * @return The stop result configured for this mock runner.
+     */
+    dcgmReturn_t RequestStopMpiProcess() override
+    {
+        return m_mockStopResult;
+    }
+
     dcgmReturn_t PopulateResponse(void *responseStruct, nodeInfoMap_t const &nodeInfo) override
     {
         MockMnDiagMpiRunnerRegistry::IncrementCounter(m_runnerId,
@@ -295,6 +313,11 @@ public:
         dcgmRunMnDiag_t const & /* params */) const override
     {
         return std::chrono::milliseconds(0);
+    }
+
+    std::chrono::seconds GetStartupAllowance() const noexcept override
+    {
+        return m_mockStartupAllowance;
     }
 
     dcgmReturn_t GetTestBinaryPath(std::string &path) const override
@@ -353,11 +376,16 @@ public:
     // ID of last created runner
     size_t m_lastRunnerId { 0 };
 
+    // GEMM binary passed to the last CreateMpiRunner call
+    std::optional<DcgmNs::MnDiag::MnDiagUbergemmBin> m_lastUbergemmBin;
+
     std::unique_ptr<MnDiagMpiRunnerBase> CreateMpiRunner(DcgmCoreProxyBase & /* coreProxy */,
                                                          dcgmMultinodeTestType_t /* testType */,
-                                                         uid_t /* effectiveUid */) override
+                                                         uid_t /* effectiveUid */,
+                                                         DcgmNs::MnDiag::MnDiagUbergemmBin ubergemmBin) override
     {
         m_createMpiRunnerCount++;
+        m_lastUbergemmBin = ubergemmBin;
         if (m_returnNullNext)
         {
             m_returnNullNext = false;
@@ -367,7 +395,9 @@ public:
         // Reset the runner's stats which are tracked in a singleton registry
         runner->Reset();
         runner->SetMockTestBinaryPath(m_mockTestBinaryPath);
-        runner->m_mockBatchResult = m_mockBatchResult;
+        runner->m_mockBatchResult      = m_mockBatchResult;
+        runner->m_mockWorkload         = m_mockWorkload;
+        runner->m_mockStartupAllowance = m_mockStartupAllowance;
 
         m_lastRunnerId = static_cast<MockMnDiagMpiRunner *>(runner.get())->GetRunnerId();
         return runner;
@@ -388,6 +418,16 @@ public:
         m_mockBatchResult = batchResult;
     }
 
+    void SetMockWorkload(std::expected<std::optional<MnDiagWorkload>, dcgmReturn_t> workload)
+    {
+        m_mockWorkload = std::move(workload);
+    }
+
+    void SetMockStartupAllowance(std::chrono::seconds startupAllowance)
+    {
+        m_mockStartupAllowance = startupAllowance;
+    }
+
     /**
      * @brief Get stats for the last created runner
      *
@@ -403,13 +443,18 @@ public:
     {
         m_createMpiRunnerCount = 0;
         m_lastRunnerId         = 0;
+        m_lastUbergemmBin      = std::nullopt;
         m_returnNullNext       = false;
         m_mockTestBinaryPath   = "";
         m_mockBatchResult      = {};
+        m_mockWorkload         = std::nullopt;
+        m_mockStartupAllowance = std::chrono::seconds(60);
     }
 
 private:
     bool m_returnNullNext { false };
     std::string m_mockTestBinaryPath;
     std::expected<void, dcgmReturn_t> m_mockBatchResult {};
+    std::expected<std::optional<MnDiagWorkload>, dcgmReturn_t> m_mockWorkload { std::nullopt };
+    std::chrono::seconds m_mockStartupAllowance { 60 };
 };

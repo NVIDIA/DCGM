@@ -20,11 +20,34 @@
 #include <dcgm_api_export.h>
 #include <dcgm_structs.h>
 
+#include <fmt/format.h>
+
+#include <cstdlib>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace
+{
+/* Environment variable that must be set in the hostengine's environment to enable test-only functionality. It is
+ * read once, when the module is constructed, as getenv() is not safe to call while another thread changes the
+ * environment. */
+constexpr char const *c_enableTestFunctionalityEnvVar = "DCGM_ENABLE_TEST_FUNCTIONALITY";
+} //namespace
+
+
 /*****************************************************************************/
 DcgmModuleHealth::DcgmModuleHealth(dcgmCoreCallbacks_t &dcc)
     : DcgmModuleWithCoreProxy(dcc)
+    , m_testFunctionalityEnabled(std::getenv(c_enableTestFunctionalityEnvVar) != nullptr)
 {
-    mpHealthWatch = std::make_unique<DcgmHealthWatch>(dcc);
+    std::vector<DcgmNs::ErrorThresholds::Threshold> thresholds;
+    if (auto const ret = m_coreProxy.GetErrorThresholds(thresholds); ret != DCGM_ST_OK)
+    {
+        throw std::runtime_error(fmt::format("Failed to get the DCGM error thresholds. Error: {}", errorString(ret)));
+    }
+
+    mpHealthWatch = std::make_unique<DcgmHealthWatch>(dcc, std::move(thresholds));
 }
 
 /*****************************************************************************/
@@ -208,6 +231,34 @@ dcgmReturn_t DcgmModuleHealth::ProcessCheckGpus(dcgm_health_msg_check_gpus_t *ms
 }
 
 /*****************************************************************************/
+dcgmReturn_t DcgmModuleHealth::ProcessClearXidHistory(dcgm_health_msg_clear_xid_history_v1 *msg)
+{
+    if (!m_testFunctionalityEnabled)
+    {
+        log_error("Clearing XID history is a test-only function; set {} in the hostengine environment to enable it",
+                  c_enableTestFunctionalityEnvVar);
+        return DCGM_ST_NO_PERMISSION;
+    }
+
+    dcgmReturn_t dcgmReturn = CheckVersion(&msg->header, dcgm_health_msg_clear_xid_history_version1);
+    if (DCGM_ST_OK != dcgmReturn)
+    {
+        return dcgmReturn; /* Logging handled by helper method */
+    }
+
+    if (msg->numGpuIds < 1 || msg->numGpuIds > DCGM_MAX_NUM_DEVICES)
+    {
+        DCGM_LOG_ERROR << "Bad numGpuIds: " << msg->numGpuIds;
+        return DCGM_ST_BADPARAM;
+    }
+
+    // One call for all of them, so a concurrent health check sees all of the history cleared, or none.
+    mpHealthWatch->ClearXidHistory(std::span<dcgm_field_eid_t const>(msg->gpuIds, msg->numGpuIds));
+
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
 dcgmReturn_t DcgmModuleHealth::ProcessGroupRemoved(dcgm_core_msg_group_removed_t *msg)
 {
     dcgmReturn_t dcgmReturn = CheckVersion(&msg->header, dcgm_core_msg_group_removed_version);
@@ -255,6 +306,10 @@ dcgmReturn_t DcgmModuleHealth::ProcessCoreMessage(dcgm_module_command_header_t *
 
         case DCGM_CORE_SR_FIELD_VALUES_UPDATED:
             ProcessFieldValuesUpdated((dcgm_core_msg_field_values_updated_t *)moduleCommand);
+            break;
+
+        case DCGM_CORE_SR_GROUP_REMOVED:
+            retSt = ProcessGroupRemoved((dcgm_core_msg_group_removed_t *)moduleCommand);
             break;
 
         case DCGM_CORE_SR_PAUSE_RESUME:
@@ -323,6 +378,10 @@ dcgmReturn_t DcgmModuleHealth::ProcessMessage(dcgm_module_command_header_t *modu
 
             case DCGM_HEALTH_SR_CHECK_GPUS:
                 retSt = ProcessCheckGpus((dcgm_health_msg_check_gpus_t *)moduleCommand);
+                break;
+
+            case DCGM_HEALTH_SR_CLEAR_XID_HISTORY:
+                retSt = ProcessClearXidHistory(reinterpret_cast<dcgm_health_msg_clear_xid_history_v1 *>(moduleCommand));
                 break;
 
             default:

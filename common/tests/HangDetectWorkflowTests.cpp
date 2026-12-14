@@ -36,6 +36,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -144,25 +145,37 @@ public:
     bool Execute() override
     {
         m_ready.wait();
-        m_mutex.lock();
+        std::lock_guard<std::mutex> lock(m_mutex);
         return true;
     }
 
     bool InitiateHang() override
     {
         m_mutex.lock();
-        m_ready.count_down();
+        m_isHangInitiated = true;
+        ReleaseWorker();
         return true;
     }
 
     void ReleaseHang() override
     {
-        m_mutex.unlock();
+        ReleaseWorker();
+        if (std::exchange(m_isHangInitiated, false))
+        {
+            m_mutex.unlock();
+        }
     }
 
 private:
+    void ReleaseWorker()
+    {
+        std::call_once(m_releaseWorkerOnce, [this]() { m_ready.count_down(); });
+    }
+
     std::mutex m_mutex;
     std::latch m_ready { 1 };
+    std::once_flag m_releaseWorkerOnce;
+    bool m_isHangInitiated = false;
 };
 
 class HangCharMethod : public HangMethod
@@ -192,19 +205,26 @@ public:
         bool success = ConfigureHangchar(HangcharOption::Timeout, 5) && ConfigureHangchar(HangcharOption::Enable, 1);
         if (success)
         {
-            m_ready.count_down();
+            ReleaseWorker();
         }
         return success;
     }
 
     void ReleaseHang() override
     {
+        ReleaseWorker();
         ConfigureHangchar(HangcharOption::Enable, 0);
         ConfigureHangchar(HangcharOption::Timeout, 0);
     }
 
 private:
+    void ReleaseWorker()
+    {
+        std::call_once(m_releaseWorkerOnce, [this]() { m_ready.count_down(); });
+    }
+
     std::latch m_ready { 1 };
+    std::once_flag m_releaseWorkerOnce;
 };
 
 /**
@@ -346,10 +366,30 @@ public:
     }
 };
 
+bool CanReadTaskStat(pid_t pid, pid_t tid)
+{
+    // A sandbox may expose procfs from a different PID namespace, where numeric paths can refer to unrelated tasks.
+    // Verify that procfs uses our PID namespace before trusting those paths.
+    std::ifstream selfStat("/proc/self/stat");
+    pid_t procfsPid {};
+    if (!(selfStat >> procfsPid) || procfsPid != getpid())
+    {
+        return false;
+    }
+
+    std::ifstream taskStat(fmt::format("/proc/{}/task/{}/stat", pid, tid));
+    return taskStat.good();
+}
+
 } // namespace
 
 TEST_CASE("HangDetectWorkflow::Process Monitoring")
 {
+    if (!CanReadTaskStat(getpid(), gettid()))
+    {
+        SKIP("Numeric procfs task paths are unavailable in this PID namespace");
+    }
+
     // These differ from the global constants to ensure this test works reliably
     std::chrono::milliseconds constexpr PROCESS_TEST_MONITOR_INTERVAL = 100ms;
     std::chrono::milliseconds constexpr PROCESS_TEST_MONITOR_EXPIRY   = 1s;
@@ -502,6 +542,11 @@ TEST_CASE("HangDetectWorkflow::Process Monitoring")
         FAIL("Test process failed to initialize");
     }
 
+    if (!CanReadTaskStat(controlPid, controlPid) || !CanReadTaskStat(testPid, testPid))
+    {
+        SKIP("Numeric procfs child paths are unavailable in this PID namespace");
+    }
+
     TestHangDetectHandler handler;
     HangDetectTest detector;
     HangDetectMonitor monitor(detector, PROCESS_TEST_MONITOR_INTERVAL, PROCESS_TEST_MONITOR_EXPIRY);
@@ -587,9 +632,25 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Thread Monitoring"
             hangMethod->Execute();
         });
 
+        std::once_flag releaseThreadsOnce;
+        auto releaseThreads = [&]() {
+            std::call_once(releaseThreadsOnce, [&]() { threadsRegistered.count_down(); });
+        };
+        auto cleanup = DcgmNs::Defer([&]() {
+            m_monitor.StopMonitoring();
+            shouldStop = true;
+            releaseThreads();
+            hangMethod->ReleaseHang();
+        });
+
         threadStarted.wait();
         REQUIRE(controlTid != -1);
         REQUIRE(testTid != -1);
+
+        if (!CanReadTaskStat(getpid(), controlTid) || !CanReadTaskStat(getpid(), testTid))
+        {
+            SKIP("Numeric procfs task paths are unavailable in this PID namespace");
+        }
 
         auto result = m_detector.RegisterTask(getpid(), controlTid);
         REQUIRE(result == DCGM_ST_OK);
@@ -610,7 +671,7 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Thread Monitoring"
             FAIL("Failed to initiate hang method");
         }
 
-        threadsRegistered.count_down();
+        releaseThreads();
 
         // Start monitoring
         REQUIRE(m_monitor.StartMonitoring() == DCGM_ST_OK);
@@ -632,10 +693,6 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Thread Monitoring"
 
         REQUIRE(controlExpired == DCGM_ST_OK);
         REQUIRE(testExpired == DCGM_ST_TIMEOUT);
-
-        m_monitor.StopMonitoring();
-        shouldStop = true;
-        hangMethod->ReleaseHang();
     };
 
     SECTION("Using Mutex Deadlock")
@@ -682,6 +739,11 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Process State Filt
         threadStarted.wait();
         REQUIRE(testTid != -1);
 
+        if (!CanReadTaskStat(getpid(), testTid))
+        {
+            SKIP("Numeric procfs task paths are unavailable in this PID namespace");
+        }
+
         REQUIRE(m_detector.RegisterTask(getpid(), testTid) == DCGM_ST_OK);
 
         method->InitiateHang();
@@ -717,12 +779,18 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Process State Filt
         std::latch threadStarted(1);
         std::latch hangStarted(1);
         std::latch threadRegistered(1);
+        std::atomic<bool> shouldStartHang { false };
 
         std::jthread testThread([&]() {
             testTid = gettid();
             threadStarted.count_down();
             pthread_setname_np(pthread_self(), "hangchar_test");
             threadRegistered.wait();
+
+            if (!shouldStartHang.load())
+            {
+                return;
+            }
 
             // Configure hangchar for kernel-space hang
             if (!ConfigureHangchar(HangcharOption::Timeout, 10) || !ConfigureHangchar(HangcharOption::Enable, 1))
@@ -741,17 +809,36 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Process State Filt
             }
         });
 
+        std::once_flag releaseThreadOnce;
+        auto releaseThread = [&]() {
+            std::call_once(releaseThreadOnce, [&]() { threadRegistered.count_down(); });
+        };
+        auto cleanup = DcgmNs::Defer([&]() {
+            m_monitor.StopMonitoring();
+            shouldStartHang = false;
+            releaseThread();
+            ConfigureHangchar(HangcharOption::Enable, 0);
+            ConfigureHangchar(HangcharOption::Timeout, 0);
+        });
+
         threadStarted.wait();
         REQUIRE(testTid != -1);
 
+        if (!CanReadTaskStat(getpid(), testTid))
+        {
+            SKIP("Numeric procfs task paths are unavailable in this PID namespace");
+        }
+
         REQUIRE(m_detector.RegisterTask(getpid(), testTid) == DCGM_ST_OK);
-        threadRegistered.count_down();
+        shouldStartHang = true;
+        releaseThread();
 
         REQUIRE(m_monitor.StartMonitoring() == DCGM_ST_OK);
 
         std::this_thread::sleep_for(SLEEP_MEDIUM);
 
-        hangStarted.wait();
+        bool const didHangStart = WaitFor([&]() { return hangStarted.try_wait(); }, WAIT_TIMEOUT_SHORT);
+        REQUIRE(didHangStart);
 
         bool hangReported = WaitFor(
             [&]() -> bool {
@@ -811,16 +898,6 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Process State Filt
             std::lock_guard<std::mutex> lock(g_hangReportStateMutex);
             REQUIRE(g_hangReportState.reports.size() == 1);
         }
-
-        // Cleanup
-        m_monitor.StopMonitoring();
-        ConfigureHangchar(HangcharOption::Enable, 0);
-        ConfigureHangchar(HangcharOption::Timeout, 0);
-
-        if (testThread.joinable())
-        {
-            testThread.join();
-        }
     }
 
     SECTION("Default behavior reports all hangs")
@@ -851,6 +928,11 @@ TEST_CASE_METHOD(HangDetectWorkflowTest, "HangDetectWorkflow::Process State Filt
 
         threadStarted.wait();
         REQUIRE(testTid != -1);
+
+        if (!CanReadTaskStat(getpid(), testTid))
+        {
+            SKIP("Numeric procfs task paths are unavailable in this PID namespace");
+        }
 
         REQUIRE(m_detector.RegisterTask(getpid(), testTid) == DCGM_ST_OK);
 
@@ -905,6 +987,11 @@ TEST_CASE("HangDetectWorkflow::Reporting with Real Hangs")
 
     threadStarted.wait();
     REQUIRE(workerTid != -1);
+
+    if (!CanReadTaskStat(getpid(), workerTid))
+    {
+        SKIP("Numeric procfs task paths are unavailable in this PID namespace");
+    }
 
     REQUIRE(detector.RegisterTask(getpid(), workerTid) == DCGM_ST_OK);
 

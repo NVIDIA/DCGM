@@ -20,7 +20,7 @@
 
 #include <DcgmLogging.h>
 #include <DcgmOps.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmSettings.h>
 
 #include <cerrno>
@@ -75,7 +75,7 @@ int main(int argc, char *argv[])
 
     try
     {
-        result = CommandLineParser::ProcessCommandLine(argc, argv, &dcgmOps);
+        result = CommandLineParser::ProcessCommandLine(argc, argv, dcgmOps);
     }
     catch (std::exception &e)
     {

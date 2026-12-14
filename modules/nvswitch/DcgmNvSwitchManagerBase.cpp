@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@
 
 #include <DcgmLogging.h>
 #include <DcgmSettings.h>
+#include <dcgm_fields_internal.hpp>
 
 #include "FieldIds.h"
 #include "NvSwitchData.h"
@@ -219,10 +220,10 @@ dcgmReturn_t DcgmNvSwitchManagerBase::WatchField(const dcgm_field_entity_group_t
 
     for (unsigned int i = 0; i < numFieldIds; i++)
     {
-        if (((fieldIds[i] < DCGM_FI_FIRST_NVSWITCH_FIELD_ID) || (fieldIds[i] > DCGM_FI_LAST_NVSWITCH_FIELD_ID))
-            && ((fieldIds[i] < DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID)
-                || (fieldIds[i] > DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID))
-            && (fieldIds[i] != DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION))
+        if (!DCGM_FIELD_IS_NVSWITCH_MODULE_OWNED(fieldIds[i])
+            && ((fieldIds[i] < DCGM_FI_SYSTEM_CONNECTX_FIRST_ID) || (fieldIds[i] > DCGM_FI_SYSTEM_CONNECTX_LAST_ID))
+            && fieldIds[i] != DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND
+            && fieldIds[i] != DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND)
         {
             log_debug("Skipping watching non supported field {}", fieldIds[i]);
         }

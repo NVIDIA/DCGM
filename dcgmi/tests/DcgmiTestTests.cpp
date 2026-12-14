@@ -122,7 +122,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache injection parses values 
     GIVEN("a cache injection command with an integer field")
     {
         TestInjectCache command(
-            "localhost", c_injectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), 5, "250", &mockDcgmOps);
+            "localhost", c_injectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), 5, "250", mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -146,7 +146,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache injection parses values 
     GIVEN("a cache injection command with an unsupported binary field")
     {
         TestInjectCache command(
-            "localhost", c_injectGpuId, std::to_string(DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS), 0, "1", &mockDcgmOps);
+            "localhost", c_injectGpuId, std::to_string(DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS), 0, "1", mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -166,7 +166,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache injection parses values 
     {
         mockDcgmOps.m_cacheManagerState.injectReturn = DCGM_ST_BADPARAM;
         TestInjectCache command(
-            "localhost", c_injectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), 0, "300", &mockDcgmOps);
+            "localhost", c_injectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), 0, "300", mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -190,7 +190,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache introspection displays f
     GIVEN("a cache introspection command for one GPU and one numeric field")
     {
         TestIntrospectCache command(
-            "localhost", c_introspectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), false, &mockDcgmOps);
+            "localhost", c_introspectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), false, mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -219,7 +219,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache introspection displays f
     {
         mockDcgmOps.m_cacheManagerState.fieldInfoReturn = DCGM_ST_BADPARAM;
         TestIntrospectCache command(
-            "localhost", c_introspectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), false, &mockDcgmOps);
+            "localhost", c_introspectGpuId, std::to_string(DCGM_FI_DEV_BOARD_POWER_WATTS), false, mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -238,7 +238,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache introspection displays f
     GIVEN("a cache introspection command with a valid field-group index")
     {
         TestIntrospectCache command(
-            "localhost", c_introspectGpuId, std::to_string(c_fieldGroupId) + ",1", false, &mockDcgmOps);
+            "localhost", c_introspectGpuId, std::to_string(c_fieldGroupId) + ",1", false, mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -263,7 +263,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache introspection displays f
                                     c_introspectGpuId,
                                     std::to_string(c_fieldGroupId) + "," + std::to_string(c_fieldGroupSize),
                                     false,
-                                    &mockDcgmOps);
+                                    mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -294,7 +294,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "DcgmiTest: cache introspection displays f
                        std::string("1,-1"),
                        std::string("1,0x"));
         CAPTURE(fieldSelector);
-        TestIntrospectCache command("localhost", c_introspectGpuId, fieldSelector, false, &mockDcgmOps);
+        TestIntrospectCache command("localhost", c_introspectGpuId, fieldSelector, false, mockDcgmOps);
         CoutCapture capture;
 
         WHEN("the command executes")
@@ -317,7 +317,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "ModulesPauseResume: reports pause and res
 
     GIVEN("a pause command")
     {
-        TestModulesPauseResume command("localhost", true, &mockDcgmOps);
+        TestModulesPauseResume command("localhost", true, mockDcgmOps);
         WHEN("the command succeeds")
         {
             auto result = command.RunWithHandle(handle);
@@ -333,7 +333,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "ModulesPauseResume: reports pause and res
 
     GIVEN("a resume command")
     {
-        TestModulesPauseResume command("localhost", false, &mockDcgmOps);
+        TestModulesPauseResume command("localhost", false, mockDcgmOps);
         WHEN("the command succeeds")
         {
             auto result = command.RunWithHandle(handle);
@@ -350,7 +350,7 @@ SCENARIO_METHOD(DcgmiTestTestFixture, "ModulesPauseResume: reports pause and res
     GIVEN("a pause command that fails")
     {
         mockDcgmOps.m_hostEngineState.pauseTelemetryReturn = DCGM_ST_PAUSED;
-        TestModulesPauseResume command("localhost", true, &mockDcgmOps);
+        TestModulesPauseResume command("localhost", true, mockDcgmOps);
         WHEN("the command executes")
         {
             auto result = command.RunWithHandle(handle);

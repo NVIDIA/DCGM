@@ -22,8 +22,10 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
 #include <fmt/format.h>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <vector>
 
@@ -79,7 +81,7 @@ dcgmHandle_t ConnectMockDcgmOps(DcgmNs::MockDcgmOps &mockDcgmOps)
 dcgmDeviceAttributes_t MakeGpuAttributes(std::string const &uuid)
 {
     dcgmDeviceAttributes_t attributes {};
-    attributes.version = dcgmDeviceAttributes_version3;
+    attributes.version = dcgmDeviceAttributes_version4;
     SafeCopyTo(attributes.identifiers.uuid, uuid.c_str());
     return attributes;
 }
@@ -96,7 +98,7 @@ std::string ParseEntityList(DcgmNs::MockDcgmOps &mockDcgmOps,
                             std::string const &entityIds,
                             std::vector<dcgmGroupEntityPair_t> &entityList)
 {
-    return DcgmNs::EntityListWithMigAndUuidParser(dcgmHandle, entityIds, entityList, &mockDcgmOps);
+    return DcgmNs::EntityListWithMigAndUuidParser(dcgmHandle, entityIds, entityList, mockDcgmOps);
 }
 
 std::vector<dcgmGroupEntityPair_t> ParseEntityList(DcgmNs::MockDcgmOps &mockDcgmOps,
@@ -308,7 +310,7 @@ TEST_CASE("TryParseEntityList")
 
         AddMockedGpu(mockDcgmOps, 3, gpuUuid);
 
-        auto [entityList, rejectedId] = DcgmNs::TryParseEntityList(dcgmHandle, gpuUuid, &mockDcgmOps);
+        auto [entityList, rejectedId] = DcgmNs::TryParseEntityList(dcgmHandle, gpuUuid, mockDcgmOps);
 
         REQUIRE(entityList.size() == 1);
         REQUIRE(entityList[0].entityId == 3);
@@ -669,6 +671,50 @@ TEST_CASE("EntityListWithMigAndUuidParser")
         auto const dcgmHandle = ConnectMockDcgmOps(mockDcgmOps);
 
         auto entityList = ParseEntityList(mockDcgmOps, dcgmHandle, "");
+        CHECK(entityList.empty());
+    }
+
+    SECTION("CPU wildcard expands to the CPUs reported by the hostengine")
+    {
+        auto mockDcgmOpsPtr   = std::make_unique<DcgmNs::MockDcgmOps>();
+        auto &mockDcgmOps     = *mockDcgmOpsPtr;
+        auto const dcgmHandle = ConnectMockDcgmOps(mockDcgmOps);
+
+        std::vector<dcgm_field_eid_t> const c_cpuIds { 0, 1 };
+        for (auto const cpuId : c_cpuIds)
+        {
+            mockDcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_CPU, cpuId }));
+        }
+
+        auto entityList = ParseEntityList(mockDcgmOps, dcgmHandle, "cpu:*");
+        std::vector<dcgm_field_eid_t> cpuIds;
+        for (auto const &entity : entityList)
+        {
+            CHECK(entity.entityGroupId == DCGM_FE_CPU);
+            cpuIds.push_back(entity.entityId);
+        }
+        std::ranges::sort(cpuIds);
+        CHECK(cpuIds == c_cpuIds);
+    }
+
+    SECTION("CPU wildcard is empty when the hostengine CPU query fails")
+    {
+        auto mockDcgmOpsPtr   = std::make_unique<DcgmNs::MockDcgmOps>();
+        auto &mockDcgmOps     = *mockDcgmOpsPtr;
+        auto const dcgmHandle = ConnectMockDcgmOps(mockDcgmOps);
+        mockDcgmOps.AddMockedEntity(DcgmNs::MockDcgmEntity({ DCGM_FE_CPU, 0 }));
+
+        auto entityList = ParseEntityList(mockDcgmOps, dcgmHandle + 1, "cpu:*");
+        CHECK(entityList.empty());
+    }
+
+    SECTION("CPU wildcard is empty when the hostengine reports no CPUs")
+    {
+        auto mockDcgmOpsPtr   = std::make_unique<DcgmNs::MockDcgmOps>();
+        auto &mockDcgmOps     = *mockDcgmOpsPtr;
+        auto const dcgmHandle = ConnectMockDcgmOps(mockDcgmOps);
+
+        auto entityList = ParseEntityList(mockDcgmOps, dcgmHandle, "cpu:*");
         CHECK(entityList.empty());
     }
 

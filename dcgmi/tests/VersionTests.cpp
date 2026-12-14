@@ -58,13 +58,13 @@ public:
 struct VersionTestFixture
 {
     VersionTestFixture()
-        : dcgmOps(&mockDcgmOps)
+        : dcgmOps(mockDcgmOps)
     {
         mockDcgmOps.m_hostEngineState.rawBuildInfo = RawBuildInfo();
     }
 
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
 };
 } //namespace
 

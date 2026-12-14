@@ -19,13 +19,16 @@ endif()
 add_executable(bw_checkertests)
 target_sources(bw_checkertests
     PRIVATE
-        BwCheckerTests.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/BwCheckerTests.cpp"
 )
+
+target_compile_definitions(bw_checkertests PRIVATE DCGM_BW_CHECKER_TESTS)
 
 target_link_options(bw_checkertests PRIVATE -rdynamic)
 
 target_link_libraries(bw_checkertests
     PRIVATE
+        mock_cuda_ops
         jsoncpp_static
         Catch2::Catch2WithMain
         common_interface

@@ -19,8 +19,8 @@ endif()
 add_executable(targetedpowertests)
 target_sources(targetedpowertests
     PRIVATE
-        TargetedPower_wrapperTests.cpp
-        ../TargetedPower_wrapper.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/TargetedPower_wrapperTests.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/TargetedPowerWrapperTests.cpp"
 )
 
 target_link_libraries(targetedpowertests
@@ -33,6 +33,7 @@ target_link_libraries(targetedpowertests
         mock_cublas_ops
         mock_common
         mock_dcgm_ops
+        mock_nvvs
 )
 target_link_libraries(targetedpowertests PUBLIC nvvs_interface)
 target_link_libraries(targetedpowertests PRIVATE yaml-cpp::yaml-cpp jsoncpp_static rt dl)

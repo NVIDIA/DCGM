@@ -19,15 +19,19 @@
 #include <DcgmBuildInfo.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <MockDcgmOps.h>
-#include <NvvsCommon.h>
+#include <MockDcgmRecorder.h>
 #include <ScopedEnvVars.hpp>
 #include <ScopedWorkingDirectory.hpp>
 #include <TempDir.hpp>
 #include <TempExecutable.hpp>
 
-#include <catch2/catch_all.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <optional>
 
 
@@ -37,7 +41,7 @@ class PluginCommonTestPlugin : public Plugin
 {
 public:
     explicit PluginCommonTestPlugin(DcgmNs::DcgmOpsAnyUniquePtr dcgmOps)
-        : Plugin(dcgmOps.AsAnyPtr())
+        : Plugin(dcgmOps.AsAnyRef())
         , m_dcgmOpsUnique(std::move(dcgmOps))
     {}
 
@@ -61,33 +65,21 @@ struct PluginCommonTestFixture
 
     std::unique_ptr<DcgmNs::MockDcgmOps> mockDcgmOpsUnique;
     DcgmNs::MockDcgmOps *mockDcgmOps;
-    NvvsCommon nvvsCommon;
     PluginCommonTestPlugin plugin;
 };
-} // namespace
 
-class MockDcgmRecorder : public DcgmRecorder
+struct PluginCommonCudaDriverTestFixture
 {
-public:
-    MockDcgmRecorder(DcgmNs::MockDcgmOps &dcgmOps, NvvsCommon *nvvsCommon)
-        : DcgmRecorder(dcgmOps.m_handleId, &dcgmOps, nvvsCommon)
-    {}
+    MockDcgmRecorder recorder;
 
-    dcgmReturn_t mockReturnValue = DCGM_ST_OK;
-    int64_t mockDriverVersion    = 12000; // 12.0
-
-    dcgmReturn_t GetCurrentFieldValue(unsigned int /* gpuId */,
-                                      unsigned short /* fieldId */,
-                                      dcgmFieldValue_v2 &value,
-                                      unsigned int /* flags */) override
+    void ConfigureCudaDriverVersion(unsigned int gpuId, dcgmReturn_t ret, int64_t driverVersion = 0)
     {
-        if (mockReturnValue == DCGM_ST_OK)
-        {
-            value.value.i64 = mockDriverVersion;
-        }
-        return mockReturnValue;
+        dcgmFieldValue_v2 value {};
+        value.value.i64 = driverVersion;
+        recorder.SetCurrentFieldValue(gpuId, DCGM_FI_CUDA_DRIVER_VERSION, ret, value);
     }
 };
+} // namespace
 
 dcgmDiagPluginEntityList_v1 MakeGpuEntityList(unsigned int count)
 {
@@ -102,9 +94,59 @@ dcgmDiagPluginEntityList_v1 MakeGpuEntityList(unsigned int count)
     return entityList;
 }
 
-TEST_CASE_METHOD(PluginCommonTestFixture, "SetCudaDriverMajorVersion", "[PluginCommon]")
+SCENARIO("PluginCommon: RunTest requires a test name, entity list, and plugin state", "[PluginCommon]")
 {
-    MockDcgmRecorder recorder(*mockDcgmOps, &nvvsCommon);
+    enum class MissingArgument
+    {
+        TestName,
+        EntityInfo,
+        UserData
+    };
+    auto const missingArgument
+        = GENERATE(MissingArgument::TestName, MissingArgument::EntityInfo, MissingArgument::UserData);
+    auto const numParameters = GENERATE(0U, 1U);
+    CAPTURE(missingArgument, numParameters);
+
+    dcgmDiagPluginEntityList_v1 entityInfo {};
+    dcgmDiagPluginTestParameter_t parameter {};
+    int userData {};
+
+    CHECK(
+        DcgmNs::Nvvs::ValidateRunTestParameters(missingArgument == MissingArgument::TestName ? nullptr : "test",
+                                                numParameters,
+                                                &parameter,
+                                                missingArgument == MissingArgument::EntityInfo ? nullptr : &entityInfo,
+                                                missingArgument == MissingArgument::UserData ? nullptr : &userData)
+        == DCGM_ST_BADPARAM);
+}
+
+SCENARIO("PluginCommon: RunTest permits a null parameter array only for zero parameters", "[PluginCommon]")
+{
+    static constexpr auto maxParameterCount                   = std::numeric_limits<unsigned int>::max();
+    auto const [numParameters, hasParameters, expectedStatus] = GENERATE(
+        Catch::Generators::table<unsigned int, bool, dcgmReturn_t>({ { 0U, false, DCGM_ST_OK },
+                                                                     { 0U, true, DCGM_ST_OK },
+                                                                     { 1U, false, DCGM_ST_BADPARAM },
+                                                                     { 1U, true, DCGM_ST_OK },
+                                                                     { 3U, false, DCGM_ST_BADPARAM },
+                                                                     { 3U, true, DCGM_ST_OK },
+                                                                     { maxParameterCount - 1, false, DCGM_ST_BADPARAM },
+                                                                     { maxParameterCount - 1, true, DCGM_ST_OK },
+                                                                     { maxParameterCount, false, DCGM_ST_BADPARAM },
+                                                                     { maxParameterCount, true, DCGM_ST_OK } }));
+    CAPTURE(numParameters, hasParameters);
+
+    dcgmDiagPluginEntityList_v1 entityInfo {};
+    std::array<dcgmDiagPluginTestParameter_t, 3> parameters {};
+    int userData {};
+
+    CHECK(DcgmNs::Nvvs::ValidateRunTestParameters(
+              "test", numParameters, hasParameters ? parameters.data() : nullptr, &entityInfo, &userData)
+          == expectedStatus);
+}
+
+SCENARIO_METHOD(PluginCommonCudaDriverTestFixture, "PluginCommon: SetCudaDriverMajorVersion", "[PluginCommon]")
+{
     unsigned int defaultVersion = 11;
 
     struct TestCase
@@ -124,8 +166,7 @@ TEST_CASE_METHOD(PluginCommonTestFixture, "SetCudaDriverMajorVersion", "[PluginC
     {
         SECTION(tc.name)
         {
-            recorder.mockReturnValue            = tc.mockReturn;
-            recorder.mockDriverVersion          = tc.mockDriverVer;
+            ConfigureCudaDriverVersion(0, tc.mockReturn, tc.mockDriverVer);
             unsigned int cudaDriverMajorVersion = 0;
 
             auto result = SetCudaDriverMajorVersion(recorder, 0, defaultVersion, cudaDriverMajorVersion);
@@ -133,6 +174,20 @@ TEST_CASE_METHOD(PluginCommonTestFixture, "SetCudaDriverMajorVersion", "[PluginC
             REQUIRE(result == tc.expectedResult);
             REQUIRE(cudaDriverMajorVersion == tc.expectedMajorVersion);
         }
+    }
+
+    SECTION("queries the requested GPU")
+    {
+        ConfigureCudaDriverVersion(1, DCGM_ST_OK, 12050);
+        unsigned int cudaDriverMajorVersion = 0;
+
+        REQUIRE(SetCudaDriverMajorVersion(recorder, 1, defaultVersion, cudaDriverMajorVersion) == DCGM_ST_OK);
+        REQUIRE(cudaDriverMajorVersion == 12);
+
+        cudaDriverMajorVersion = 0;
+        REQUIRE(SetCudaDriverMajorVersion(recorder, 0, defaultVersion, cudaDriverMajorVersion)
+                == DCGM_ST_NOT_SUPPORTED);
+        REQUIRE(cudaDriverMajorVersion == defaultVersion);
     }
 }
 
@@ -218,10 +273,8 @@ TEST_CASE_METHOD(PluginCommonTestFixture,
     }
 }
 
-TEST_CASE_METHOD(PluginCommonTestFixture, "GetCudaDriverVersions", "[PluginCommon]")
+SCENARIO_METHOD(PluginCommonCudaDriverTestFixture, "PluginCommon: GetCudaDriverVersions", "[PluginCommon]")
 {
-    MockDcgmRecorder recorder(*mockDcgmOps, &nvvsCommon);
-
     struct TestCase
     {
         std::string name;
@@ -246,8 +299,7 @@ TEST_CASE_METHOD(PluginCommonTestFixture, "GetCudaDriverVersions", "[PluginCommo
     {
         SECTION(tc.name)
         {
-            recorder.mockReturnValue   = tc.mockReturn;
-            recorder.mockDriverVersion = tc.mockDriverVer;
+            ConfigureCudaDriverVersion(0, tc.mockReturn, tc.mockDriverVer);
 
             auto result = GetCudaDriverVersions(recorder, 0);
 
@@ -263,11 +315,24 @@ TEST_CASE_METHOD(PluginCommonTestFixture, "GetCudaDriverVersions", "[PluginCommo
             }
         }
     }
+
+    SECTION("queries the requested GPU")
+    {
+        ConfigureCudaDriverVersion(1, DCGM_ST_OK, 12030);
+
+        auto result = GetCudaDriverVersions(recorder, 1);
+        REQUIRE(result.has_value());
+        REQUIRE(result->first == 12);
+        REQUIRE(result->second == 3);
+
+        auto other = GetCudaDriverVersions(recorder, 0);
+        REQUIRE_FALSE(other.has_value());
+        REQUIRE(other.error() == DCGM_ST_NOT_SUPPORTED);
+    }
 }
 
-TEST_CASE_METHOD(PluginCommonTestFixture, "SetCudaDriverVersions", "[PluginCommon]")
+SCENARIO_METHOD(PluginCommonCudaDriverTestFixture, "PluginCommon: SetCudaDriverVersions", "[PluginCommon]")
 {
-    MockDcgmRecorder recorder(*mockDcgmOps, &nvvsCommon);
     unsigned int defaultMajorVersion = 11;
     unsigned int defaultMinorVersion = 50;
 
@@ -308,8 +373,7 @@ TEST_CASE_METHOD(PluginCommonTestFixture, "SetCudaDriverVersions", "[PluginCommo
     {
         SECTION(tc.name)
         {
-            recorder.mockReturnValue            = tc.mockReturn;
-            recorder.mockDriverVersion          = tc.mockDriverVer;
+            ConfigureCudaDriverVersion(0, tc.mockReturn, tc.mockDriverVer);
             unsigned int cudaDriverMajorVersion = 0;
             unsigned int cudaDriverMinorVersion = 0;
 
@@ -323,24 +387,30 @@ TEST_CASE_METHOD(PluginCommonTestFixture, "SetCudaDriverVersions", "[PluginCommo
     }
 }
 
-TEST_CASE_METHOD(PluginCommonTestFixture, "SetCudaDriverVersions parameter validation", "[PluginCommon]")
+SCENARIO_METHOD(PluginCommonCudaDriverTestFixture,
+                "PluginCommon: SetCudaDriverVersions parameter validation",
+                "[PluginCommon]")
 {
-    MockDcgmRecorder recorder(*mockDcgmOps, &nvvsCommon);
-    recorder.mockReturnValue   = DCGM_ST_OK;
-    recorder.mockDriverVersion = 12030; // 12.3
-
     SECTION("Different GPU IDs work correctly")
     {
+        ConfigureCudaDriverVersion(1, DCGM_ST_OK, 12030);
         unsigned int major = 0, minor = 0;
         auto result = SetCudaDriverVersions(recorder, 1, 11, 50, major, minor);
         REQUIRE(result == DCGM_ST_OK);
         REQUIRE(major == 12);
         REQUIRE(minor == 3);
+
+        major  = 0;
+        minor  = 0;
+        result = SetCudaDriverVersions(recorder, 0, 11, 50, major, minor);
+        REQUIRE(result == DCGM_ST_NOT_SUPPORTED);
+        REQUIRE(major == 11);
+        REQUIRE(minor == 50);
     }
 
     SECTION("Zero default versions are handled correctly")
     {
-        recorder.mockReturnValue = DCGM_ST_NOT_SUPPORTED;
+        ConfigureCudaDriverVersion(0, DCGM_ST_NOT_SUPPORTED);
         unsigned int major = 99, minor = 99; // Initialize to non-zero to verify they're set
 
         auto result = SetCudaDriverVersions(recorder, 0, 0, 0, major, minor);
@@ -383,16 +453,16 @@ TEST_CASE_METHOD(PluginCommonTestFixture, "CUDA compatibility reads architecture
     unsigned int constexpr gpuId = 7;
 
     mockDcgmOps->m_discoveryState.chipArchitectureCallCount = 0;
-    CHECK(GetCompatibleCudaMajorVersionForGpu(mockDcgmOps, mockDcgmOps->m_handleId, gpuId, 0, 0) == 0);
+    CHECK(GetCompatibleCudaMajorVersionForGpu(*mockDcgmOps, mockDcgmOps->m_handleId, gpuId, 0, 0) == 0);
     CHECK(mockDcgmOps->m_discoveryState.chipArchitectureCallCount == 0);
 
     mockDcgmOps->m_discoveryState.chipArchitecture = DCGM_CHIP_ARCH_PASCAL;
-    CHECK(GetCompatibleCudaMajorVersionForGpu(mockDcgmOps, mockDcgmOps->m_handleId, gpuId, 13, 0) == 12);
+    CHECK(GetCompatibleCudaMajorVersionForGpu(*mockDcgmOps, mockDcgmOps->m_handleId, gpuId, 13, 0) == 12);
     CHECK(mockDcgmOps->m_discoveryState.lastGpuId == gpuId);
     CHECK(mockDcgmOps->m_discoveryState.lastHandle == mockDcgmOps->m_handleId);
 
     mockDcgmOps->m_discoveryState.chipArchitectureReturn = DCGM_ST_NOT_SUPPORTED;
-    CHECK(GetCompatibleCudaMajorVersionForGpu(mockDcgmOps, mockDcgmOps->m_handleId, gpuId, 13, 0) == 13);
+    CHECK(GetCompatibleCudaMajorVersionForGpu(*mockDcgmOps, mockDcgmOps->m_handleId, gpuId, 13, 0) == 13);
 }
 
 TEST_CASE_METHOD(PluginCommonTestFixture, "GetDefaultSearchPaths", "[PluginCommon]")

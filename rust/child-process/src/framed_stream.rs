@@ -14,9 +14,12 @@
  * limitations under the License.
  */
 
+//! Length-delimited framing helpers for child FD streams.
+
 use tokio::io::AsyncRead;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 
+/// Maximum accepted frame payload size in bytes.
 const MAX_FRAME_LENGTH: usize = 64 * 1024;
 
 /// Builds a length-delimited codec using a 4-byte little-endian length prefix.

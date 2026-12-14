@@ -17,6 +17,7 @@ import dcgm_agent_internal
 import dcgm_agent
 import logger
 import test_utils
+from test_globals import DCGM_ALT_PORT_A
 import dcgm_fields
 import dcgm_errors
 import apps
@@ -37,8 +38,6 @@ from ctypes import *
 import sys
 import os
 import pprint
-import pwd
-import stat
 from subprocess import Popen, PIPE
 from sys import stdout
 import json
@@ -55,6 +54,211 @@ import dcgm_nvml
 import re
 
 
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_with_injection_nvml_using_specific_sku('A100x4-and-DGX.yaml')
+def test_dcgm_diag_relative_hostengine_log_path_survives_cwd_change():
+    module_dir = os.path.dirname(os.path.abspath(dcgm_structs.__file__))
+    library_dir = os.path.abspath(utils.get_testing_framework_library_path())
+    script = r"""
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+import dcgm_structs
+dcgm_structs._dcgmInit(sys.argv[2])
+import dcgm_agent
+import DcgmDiag
+
+dcgm_agent.dcgmInit()
+try:
+    handle = dcgm_agent.dcgmStartEmbedded_v2(
+        dcgm_structs.DCGM_OPERATION_MODE_AUTO,
+        logFile="hostengine.log",
+        severity=dcgm_structs.DcgmLoggingSeverityDebug)
+    assert os.path.isfile(os.path.join(sys.argv[3], "hostengine.log"))
+    os.chdir(sys.argv[4])
+    diag = DcgmDiag.DcgmDiag(
+        gpuIds=[dcgm_agent.dcgmGetAllDevices(handle)[0]], testNamesStr="1")
+    diag.SetDebugLogFile("cwd-stable.log")
+    diag.SetDebugLevel(5)
+    try:
+        diag.Execute(handle)
+    except dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_NVVS_ERROR):
+        pass
+finally:
+    dcgm_agent.dcgmShutdown()
+
+expected = os.path.join(sys.argv[3], "nvvs", "cwd-stable.log")
+assert os.path.isfile(expected), "Diagnostic log missing at " + expected
+for wrong in (os.path.join(sys.argv[4], "cwd-stable.log"),
+              os.path.join(sys.argv[4], "nvvs", "cwd-stable.log"),
+              os.path.join(sys.argv[4], "hostengine.log")):
+    assert not os.path.exists(wrong), "Log followed changed cwd: " + wrong
+"""
+    with tempfile.TemporaryDirectory(prefix="dcgm_diag_cwd_") as workdir:
+        initial_dir = os.path.join(workdir, "initial")
+        later_dir = os.path.join(workdir, "later")
+        os.mkdir(initial_dir)
+        os.mkdir(later_dir)
+        env = os.environ.copy()
+        env["DCGM_HOME_DIR"] = initial_dir
+        for name in ("__DCGM_DBG_FILE", "__DCGM_DBG_LVL"):
+            env.pop(name, None)
+        env["NVVS_BIN_PATH"] = os.path.abspath(env.get(
+            "NVVS_BIN_PATH", os.path.join(module_dir, "apps", "nvvs")))
+        result = subprocess.run(
+            [sys.executable, "-c", script, module_dir, library_dir,
+             initial_dir, later_dir],
+            cwd=initial_dir, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_with_injection_nvml_using_specific_sku('A100x4-and-DGX.yaml')
+def test_dcgm_diag_console_hostengine_log_destinations():
+    module_dir = os.path.dirname(os.path.abspath(dcgm_structs.__file__))
+    library_dir = os.path.abspath(utils.get_testing_framework_library_path())
+    script = r"""
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+import dcgm_structs
+dcgm_structs._dcgmInit(sys.argv[2])
+import dcgm_agent
+import DcgmDiag
+
+dcgm_agent.dcgmInit()
+try:
+    handle = dcgm_agent.dcgmStartEmbedded_v2(
+        dcgm_structs.DCGM_OPERATION_MODE_AUTO,
+        logFile="-", severity=dcgm_structs.DcgmLoggingSeverityDebug)
+    gpu_id = dcgm_agent.dcgmGetAllDevices(handle)[0]
+    filename = sys.argv[3]
+    diag = DcgmDiag.DcgmDiag(gpuIds=[gpu_id], testNamesStr="1")
+    diag.SetDebugLogFile(filename)
+    diag.SetDebugLevel(5)
+    if filename == "console-disk.log":
+        try:
+            diag.Execute(handle)
+        except dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_BADPARAM):
+            pass
+        else:
+            raise AssertionError("Console hostengine accepted a disk filename")
+    else:
+        response = diag.Execute(handle)
+        assert response.numTests > 0, filename
+finally:
+    dcgm_agent.dcgmShutdown()
+
+assert not os.path.exists("console-disk.log")
+assert not os.path.exists(os.path.join("nvvs", "console-disk.log"))
+"""
+    with tempfile.TemporaryDirectory(prefix="dcgm_diag_console_") as workdir:
+        env = os.environ.copy()
+        env["DCGM_HOME_DIR"] = workdir
+        for name in ("__DCGM_DBG_FILE", "__DCGM_DBG_LVL",
+                     "__NVVS_DBG_FILE", "__NVVS_DBG_LVL"):
+            env.pop(name, None)
+        env["NVVS_BIN_PATH"] = os.path.abspath(env.get(
+            "NVVS_BIN_PATH", os.path.join(module_dir, "apps", "nvvs")))
+        for index, filename in enumerate(("", "-", "console-disk.log")):
+            case_dir = os.path.join(workdir, str(index))
+            os.mkdir(case_dir)
+            env["DCGM_HOME_DIR"] = case_dir
+            result = subprocess.run(
+                [sys.executable, "-c", script, module_dir, library_dir, filename],
+                cwd=case_dir, env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+            output = result.stdout + result.stderr
+            assert result.returncode == 0, (filename, output)
+            if filename == "-":
+                assert "Initialized NVVS logger, version:" in result.stdout, output
+            elif filename == "console-disk.log":
+                assert "Launched external command" not in result.stdout, output
+
+
+@skip_test_if_no_dcgm_nvml()
+@test_utils.run_with_injection_nvml_using_specific_sku('A100x4-and-DGX.yaml')
+def test_dcgm_diag_rejects_invalid_nvvs_log_directory():
+    module_dir = os.path.dirname(os.path.abspath(dcgm_structs.__file__))
+    library_dir = os.path.abspath(utils.get_testing_framework_library_path())
+    script = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import dcgm_structs
+dcgm_structs._dcgmInit(sys.argv[2])
+import dcgm_agent
+import DcgmDiag
+
+dcgm_agent.dcgmInit()
+try:
+    handle = dcgm_agent.dcgmStartEmbedded_v2(
+        dcgm_structs.DCGM_OPERATION_MODE_AUTO,
+        logFile=sys.argv[3], severity=dcgm_structs.DcgmLoggingSeverityDebug)
+    gpu_id = dcgm_agent.dcgmGetAllDevices(handle)[0]
+    for filename in ("", "blocked.log"):
+        diag = DcgmDiag.DcgmDiag(gpuIds=[gpu_id], testNamesStr="1")
+        diag.SetDebugLogFile(filename)
+        diag.SetDebugLevel(5)
+        try:
+            diag.Execute(handle)
+        except dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_GENERIC_ERROR):
+            pass
+        else:
+            raise AssertionError("Invalid log directory accepted: " + filename)
+finally:
+    dcgm_agent.dcgmShutdown()
+"""
+    with tempfile.TemporaryDirectory(prefix="dcgm_diag_invalid_log_") as workdir:
+        for obstacle in ("file", "symlink"):
+            case_dir = os.path.join(workdir, obstacle)
+            log_dir = os.path.join(case_dir, "logs")
+            home_dir = os.path.join(case_dir, "home")
+            cwd_dir = os.path.join(case_dir, "cwd")
+            target_dir = os.path.join(case_dir, "target")
+            for directory in (log_dir, home_dir, cwd_dir, target_dir):
+                os.makedirs(directory)
+            nvvs_dir = os.path.join(log_dir, "nvvs")
+            if obstacle == "file":
+                with open(nvvs_dir, "w") as obstruction:
+                    obstruction.write("blocked diagnostic directory")
+            else:
+                os.symlink(target_dir, nvvs_dir)
+            log_path = os.path.join(log_dir, "hostengine.log")
+            env = os.environ.copy()
+            env["DCGM_HOME_DIR"] = home_dir
+            for name in ("__DCGM_DBG_FILE", "__DCGM_DBG_LVL",
+                         "__NVVS_DBG_FILE", "__NVVS_DBG_LVL"):
+                env.pop(name, None)
+            env["NVVS_BIN_PATH"] = os.path.abspath(env.get(
+                "NVVS_BIN_PATH", os.path.join(module_dir, "apps", "nvvs")))
+            result = subprocess.run(
+                [sys.executable, "-c", script, module_dir, library_dir, log_path],
+                cwd=cwd_dir, env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+            output = result.stdout + result.stderr
+            assert result.returncode == 0, (obstacle, output)
+            with open(log_path) as hostengine_log:
+                log_content = hostengine_log.read()
+            assert log_content, (obstacle, output)
+            assert "Launched external command" not in log_content, log_content
+            target_entries = os.listdir(target_dir)
+            assert not target_entries, (obstacle, target_entries)
+            for directory in (home_dir, cwd_dir):
+                for filename in ("nvvs.log", "blocked.log"):
+                    assert not os.path.exists(
+                        os.path.join(directory, filename))
+                    assert not os.path.exists(
+                        os.path.join(directory, "nvvs", filename))
+            if obstacle == "file":
+                assert os.path.isfile(nvvs_dir), nvvs_dir
+                with open(nvvs_dir) as obstruction:
+                    assert obstruction.read() == "blocked diagnostic directory"
+            else:
+                assert os.path.islink(nvvs_dir), nvvs_dir
+                assert os.readlink(nvvs_dir) == target_dir, nvvs_dir
+
+
 def _is_eris_diag_inforom_failure(args, stdout_lines):
     INFOROM_FAILURE_STRING = 'nvmlDeviceValidateInforom for nvml device'
     if not option_parser.options.eris:
@@ -66,119 +270,76 @@ def _is_eris_diag_inforom_failure(args, stdout_lines):
     return False
 
 
-def test_dcgmi_logging_preserves_symlink_parent_path():
-    executable = os.path.abspath(
-        apps.DcgmiApp.paths[utils.platform_identifier])
-    with tempfile.TemporaryDirectory(prefix="dcgmi_log_path_") as log_dir:
-        real_dir = os.path.join(log_dir, "real")
-        os.makedirs(os.path.join(real_dir, "sub"))
-        os.symlink(os.path.join(real_dir, "sub"),
-                   os.path.join(log_dir, "link"))
-        for is_absolute in (False, True):
-            basename = "absolute.log" if is_absolute else "relative.log"
-            log_path = os.path.join("link", "..", basename)
-            if is_absolute:
-                log_path = os.path.join(log_dir, log_path)
-            env = os.environ.copy()
-            env["__DCGM_DBG_FILE"] = log_path
-            env["__DCGM_DBG_LVL"] = "INFO"
-            result = subprocess.run(
-                [executable, "--help"], cwd=log_dir, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=10)
-            assert result.returncode == 0, result.stderr
-            expected_log = os.path.join(real_dir, basename)
-            assert os.path.isfile(expected_log), expected_log
-            assert not os.path.exists(os.path.join(log_dir, basename))
-            with open(expected_log, "r") as log_file:
-                assert "Initialized DCGMI logger" in log_file.read()
+def test_dcgm_diag_supported_run_versions():
+    versions = (
+        (dcgm_structs.dcgmRunDiag_version7, dcgm_structs.c_dcgmRunDiag_v7),
+        (dcgm_structs.dcgmRunDiag_version8, dcgm_structs.c_dcgmRunDiag_v8),
+        (dcgm_structs.dcgmRunDiag_version9, dcgm_structs.c_dcgmRunDiag_v9),
+        (dcgm_structs.dcgmRunDiag_version10, dcgm_structs.c_dcgmRunDiag_v10),
+        (dcgm_structs.dcgmRunDiag_version11, dcgm_structs.c_dcgmRunDiag_v10),
+        (dcgm_structs.dcgmRunDiag_version12, dcgm_structs.c_dcgmRunDiag_v12),
+    )
+    for version, structure in versions:
+        diagnostic = DcgmDiag.DcgmDiag(version=version)
+        assert diagnostic.version == version
+        assert isinstance(diagnostic.GetStruct(), structure)
 
 
-def test_dcgm_diag_rejects_unsupported_run_versions():
+def test_dcgm_diag_stats_filename():
     for version in (dcgm_structs.dcgmRunDiag_version7,
                     dcgm_structs.dcgmRunDiag_version8,
                     dcgm_structs.dcgmRunDiag_version9):
-        with test_utils.assert_raises(ValueError):
-            DcgmDiag.DcgmDiag(version=version)
-    for version in (dcgm_structs.dcgmRunDiag_version10,
-                    dcgm_structs.dcgmRunDiag_version11):
         diagnostic = DcgmDiag.DcgmDiag(version=version)
+        original = diagnostic.GetStruct()
+        originalBytes = bytes(original)
+        try:
+            diagnostic.SetStatsFilename('stats')
+        except ValueError as error:
+            assert str(
+                error) == "Statistics filenames require dcgmRunDiag version 10 or newer"
+        else:
+            raise AssertionError(
+                "Legacy request accepted a statistics filename")
         assert diagnostic.version == version
-        assert isinstance(diagnostic.GetStruct(),
-                          dcgm_structs.c_dcgmRunDiag_v10)
-
-
-def test_dcgm_embedded_reports_logging_init_failure_with_missing_cwd():
-    module_dir = os.path.dirname(os.path.abspath(dcgm_structs.__file__))
-    library_dir = os.path.abspath(utils.get_testing_framework_library_path())
-    script = """
-import os
-import sys
-sys.path.insert(0, sys.argv[1])
-import dcgm_agent
-import dcgm_structs
-dcgm_structs._dcgmInit(sys.argv[2])
-dcgm_agent.dcgmInit()
-os.rmdir(os.getcwd())
-try:
-    dcgm_agent.dcgmStartEmbedded_v2(
-        dcgm_structs.DCGM_OPERATION_MODE_AUTO, logFile="./hostengine.log")
-except dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_INIT_ERROR):
-    pass
-else:
-    raise AssertionError("Expected logging initialization to fail")
-dcgm_agent.dcgmShutdown()
-"""
-    workdir = tempfile.mkdtemp(prefix="dcgm_removed_cwd_")
-    env = os.environ.copy()
-    env.pop("DCGM_HOME_DIR", None)
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", script, module_dir, library_dir],
-            cwd=workdir, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
-    finally:
-        if os.path.exists(workdir):
-            os.rmdir(workdir)
-    assert result.returncode == 0, result.stderr
-
-
-@test_utils.run_only_as_root()
-@test_utils.with_service_account("dcgm-tests-service-account")
-def test_dcgmi_diag_reuses_existing_nvvs_directory_for_service_account():
-    account = "dcgm-tests-service-account"
-    with tempfile.TemporaryDirectory(prefix="dcgmi_nvvs_") as log_dir:
-        os.chmod(log_dir, 0o755)
-        nvvs_dir = os.path.join(log_dir, "nvvs")
-        os.mkdir(nvvs_dir, 0o755)
-        assert os.stat(nvvs_dir).st_uid == os.geteuid()
-
-        host_basename = "h" * (150 - len(log_dir) - len("/.log")) + ".log"
-        host_log = os.path.join(log_dir, host_basename)
-        assert len(host_log) == 150
-
-        @test_utils.run_with_standalone_host_engine(
-            30,
-            heArgs=["--service-account", account, "--log-filename",
-                    host_log, "--home-dir", nvvs_dir])
-        @test_utils.run_only_with_live_gpus()
-        def run_diag(handle, gpuIds):
-            status, stdout_lines, stderr_lines = test_utils.run_dcgmi_command(
-                ["diag", "--run", "1", "-i",
-                    str(gpuIds[0]), "--log-filename", "service.log"],
-                timeout_seconds=30,
-                validate=True)
-            assert status == dcgm_structs.DCGM_ST_OK, (
-                stdout_lines, stderr_lines)
-            assert os.path.isfile(os.path.join(nvvs_dir, "service.log"))
-
-        run_diag(handle=None, gpuIds=None)
-
-        owner = pwd.getpwnam(account)
-        directory = os.stat(nvvs_dir)
-        assert directory.st_uid == owner.pw_uid
-        assert directory.st_gid == owner.pw_gid
-        assert stat.S_IMODE(directory.st_mode) == 0o700
+        assert diagnostic.GetStruct() is original
+        assert bytes(diagnostic.GetStruct()) == originalBytes
+    diagnostic = DcgmDiag.DcgmDiag()
+    for name in ('a', 'ab', 'job-123_stats', 'stats.json', 'a' * 126, 'a' * 127):
+        diagnostic.SetStatsFilename(name)
+        assert diagnostic.version == dcgm_structs.dcgmRunDiag_version12
+        assert diagnostic.GetStruct().statsPrefix == name
+    for name in ('', '.', '..', '-', '-bad', '.hidden', 'a..b', '/tmp/stats',
+                 'sub/stats', 'sub\\stats', 'a b', 'a\x00b', 'caf\u00e9', 'a' * 128, 'a' * 129):
+        with test_utils.assert_raises(ValueError):
+            diagnostic.SetStatsFilename(name)
+        assert diagnostic.version == dcgm_structs.dcgmRunDiag_version12
+        assert diagnostic.GetStruct().statsPrefix == "a" * 127
+    with test_utils.assert_raises(ValueError):
+        diagnostic.SetStatsPath('/tmp')
+    assert diagnostic.version == dcgm_structs.dcgmRunDiag_version12
+    assert diagnostic.GetStruct().statsPrefix == 'a' * 127
+    for version in (dcgm_structs.dcgmRunDiag_version10,
+                    dcgm_structs.dcgmRunDiag_version11,
+                    dcgm_structs.dcgmRunDiag_version12):
+        for statsFirst in (False, True):
+            diagnostic = DcgmDiag.DcgmDiag(version=version, gpuIds=[1], testNamesStr='memtest',
+                                           paramsStr='memtest.test_duration=5', timeout=10)
+            if statsFirst:
+                diagnostic.SetStatsFilename('stats')
+                diagnostic.SetDebugLogFile('diag.log')
+            else:
+                diagnostic.SetDebugLogFile('diag.log')
+                diagnostic.SetStatsFilename('stats')
+            assert diagnostic.version == dcgm_structs.dcgmRunDiag_version12
+            assert diagnostic.GetStruct().statsPrefix == 'stats'
+            assert diagnostic.GetStruct().debugLogFile == 'diag.log'
+            assert diagnostic.GetStruct().entityIds == '1'
+            assert bytes(diagnostic.GetStruct().testNames[0]).rstrip(
+                b'\0') == b'memtest'
+            assert bytes(diagnostic.GetStruct().testParms[0]).rstrip(
+                b'\0') == b'memtest.test_duration=5'
+            assert diagnostic.GetStruct().flags == dcgm_structs.DCGM_RUN_FLAGS_VERBOSE
+            assert diagnostic.GetStruct().timeoutSeconds == 10
 
 
 def _assert_valid_dcgmi_results(args, retValue, stdout_lines, stderr_lines):
@@ -636,8 +797,9 @@ def helper_dcgmi_config(handle, gpuIds):
             # set group configuration on default group by ID
             validArgsTestList.append(["config", "--set", "-c", "0", "-g", "0"])
 
-        # Config management only works when the host engine is running as root
-        if utils.is_root():
+        # Injection-backed config management does not access real hardware and
+        # is also supported when the host engine is running as non-root.
+        if utils.is_root() or os.getenv(test_utils.INJECTION_MODE_VAR) is not None:
             _test_valid_args(validArgsTestList)
         else:
             _test_invalid_args(validArgsTestList)
@@ -1195,21 +1357,22 @@ def test_dcgmi_stats(handle, gpuIds):
 # NO HARDWARE
 
 @test_utils.run_with_standalone_host_engine(
-    20, "127.0.0.1:5545", ["--port", "5545"])
+    20, f"127.0.0.1:{DCGM_ALT_PORT_A}", ["--port", str(DCGM_ALT_PORT_A)])
 def test_dcgmi_port(handle):
     """
-    Test DCGMI port - does dcgmi group testing using port 5545
+    Test DCGMI port - does dcgmi group testing using an alternate port
     """
 
     # keep args in this order. Changing it may break the test
     _test_valid_args([
-        ["group", "--host", "localhost:5545", "-l", ""],      # list groups
+        # list groups
+        ["group", "--host", f"localhost:{DCGM_ALT_PORT_A}", "-l", ""],
     ])
 
     # keep args in this order. Changing it may break the test
     _test_invalid_args([
         # Can't create a group called --default
-        ["group", "--host", "localhost:5545", "-c", "--default"],
+        ["group", "--host", f"localhost:{DCGM_ALT_PORT_A}", "-c", "--default"],
     ])
 
 
@@ -1398,6 +1561,7 @@ def test_dcgmi_dmon_gpu_link_per_link(handle, gpuIds):
 
 # NO HARDWARE
 
+@test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
 @test_utils.run_with_standalone_host_engine(120)
 @test_utils.run_with_injection_gpus(1)
 def test_dcgmi_dmon_gpu_link_entity_label_injection(handle, gpuIds):
@@ -1695,6 +1859,84 @@ def helper_make_switch_string(switchId):
     return "nvswitch:" + str(switchId)
 
 
+# NO HARDWARE
+
+@test_utils.run_with_standalone_host_engine(120)
+@test_utils.run_with_injection_gpus(2)
+def test_dcgmi_dmon_xid_summary(handle, gpuIds):
+    xids_by_gpu = {
+        gpuIds[0]: [31, 43, 43],
+        gpuIds[1]: [79, 94],
+    }
+    base_timestamp = int((time.time() - 5) * 1000000.0)
+
+    for gpuId, xids in xids_by_gpu.items():
+        for index, xid in enumerate(xids):
+            field = dcgm_structs_internal.c_dcgmInjectFieldValue_v1()
+            field.version = dcgm_structs_internal.dcgmInjectFieldValue_version1
+            field.fieldId = dcgm_fields.DCGM_FI_DEV_XID_ERROR
+            field.status = dcgm_structs.DCGM_ST_OK
+            field.fieldType = ord(dcgm_fields.DCGM_FT_INT64)
+            field.ts = base_timestamp + index
+            field.value.i64 = xid
+            dcgm_agent_internal.dcgmInjectEntityFieldValue(
+                handle, dcgm_fields.DCGM_FE_GPU, gpuId, field)
+
+    gpuId = gpuIds[0]
+    xids = xids_by_gpu[gpuId]
+    args = ["dmon", "--summary", "-e",
+            str(dcgm_fields.DCGM_FI_DEV_XID_ERROR), "-i", f"gpu:{gpuId}"]
+    retValue, stdout_lines, stderr_lines = test_utils.run_dcgmi_command(
+        args, validate=False)
+    _assert_valid_dcgmi_results(
+        args, retValue, stdout_lines, stderr_lines)
+    output = "\n".join(stdout_lines)
+    logger.debug(f"Single-GPU XID summary output:\n{output}")
+    assert "Total samples: 3" in output, f"Unexpected summary output: {output}"
+    assert "Unique XIDs: 31 43" in output, f"Unexpected unique XID output: {output}"
+
+    json_args = args + ["--json"]
+    retValue, stdout_lines, stderr_lines = test_utils.run_dcgmi_command(
+        json_args, validate=False)
+    _assert_valid_dcgmi_results(
+        json_args, retValue, stdout_lines, stderr_lines)
+    summary = json.loads("\n".join(stdout_lines))
+    assert summary["field_id"] == dcgm_fields.DCGM_FI_DEV_XID_ERROR
+    assert summary["gpus"][0]["gpu_id"] == gpuId
+    assert summary["gpus"][0]["sample_count"] == len(xids)
+    assert summary["gpus"][0]["unique_xids"] == [31, 43]
+
+    multi_args = ["dmon", "--summary", "-e",
+                  str(dcgm_fields.DCGM_FI_DEV_XID_ERROR), "-i",
+                  ",".join(f"gpu:{gpuId}" for gpuId in gpuIds)]
+    retValue, stdout_lines, stderr_lines = test_utils.run_dcgmi_command(
+        multi_args, validate=False)
+    _assert_valid_dcgmi_results(
+        multi_args, retValue, stdout_lines, stderr_lines)
+    output = "\n".join(stdout_lines)
+    logger.debug(f"Multi-GPU XID summary output:\n{output}")
+    for gpuId in gpuIds:
+        assert f"GPU {gpuId} XID history:" in output, (
+            f"GPU {gpuId} missing from summary output: {output}")
+
+    multi_json_args = multi_args + ["--json"]
+    retValue, stdout_lines, stderr_lines = test_utils.run_dcgmi_command(
+        multi_json_args, validate=False)
+    _assert_valid_dcgmi_results(
+        multi_json_args, retValue, stdout_lines, stderr_lines)
+    output = "\n".join(stdout_lines)
+    logger.debug(f"Multi-GPU JSON XID summary output:\n{output}")
+    summaries_by_gpu = {
+        gpu_summary["gpu_id"]: gpu_summary
+        for gpu_summary in json.loads(output)["gpus"]
+    }
+    assert set(summaries_by_gpu) == set(gpuIds)
+    for gpuId, expected_xids in xids_by_gpu.items():
+        assert summaries_by_gpu[gpuId]["sample_count"] == len(expected_xids)
+        assert summaries_by_gpu[gpuId]["unique_xids"] == sorted(
+            set(expected_xids))
+
+
 @test_utils.run_with_standalone_host_engine(120)
 # Injecting compute instances only works with live ampere or injected GPUs
 @test_utils.run_with_injection_gpus(2)
@@ -1857,6 +2099,8 @@ def test_dcgmi_dmon(
         test_utils.delete_dcgmi_group(int(gpuGroupId))
         test_utils.delete_dcgmi_group(int(switchGroupId))
 
+
+# NO HARDWARE
 
 @test_utils.run_only_on_numa_systems()
 @test_utils.run_with_standalone_host_engine()
@@ -2379,10 +2623,11 @@ def test_dcgmi_global_and_others(
         fieldMeta = dcgm_fields.DcgmFieldGetById(fieldId)
         memmove(addressof(outputFormat),
                 fieldMeta.valueFormat, sizeof(outputFormat))
-        assert stdout_lines[0].find(
-            outputFormat.shortName) == fieldPosition, outputFormat.shortName + " not in proper place on header"
+        columnWidth = outputFormat.width + outputPadding
+        assert stdout_lines[0][fieldPosition:fieldPosition + columnWidth] == str(fieldId).ljust(columnWidth), \
+            "Field " + str(fieldId) + " not in proper place on header"
         assert stdout_lines[1][fieldPosition:].find(
-            outputFormat.unit) == 0, outputFormat.shortName + " unit not in proper place on header"
+            outputFormat.unit) == 0, "Field " + str(fieldId) + " unit not in proper place on header"
         fieldPosition += outputFormat.width + outputPadding
 
     lineHeaders = ["GPU " + str(gpuIds[0]),
@@ -2422,7 +2667,7 @@ def test_dcgmi_global_and_others(
         memmove(addressof(outputFormat),
                 fieldMeta.valueFormat, sizeof(outputFormat))
         assert firstDataLine[fieldPosition:].find(str(data["value"])[
-                                                  :outputFormat.width]) == 0, "Field " + outputFormat.shortName + " has wrong value"
+                                                  :outputFormat.width]) == 0, "Field " + str(fieldId) + " has wrong value"
         fieldPosition += outputFormat.width + outputPadding
 
     for data in nonGlobalData:
@@ -2430,16 +2675,17 @@ def test_dcgmi_global_and_others(
 
         if type == ord(dcgm_fields.DCGM_FT_DOUBLE):
             matchValue = "0.000"
-
-        if type == ord(dcgm_fields.DCGM_FT_INT64):
+        elif type == ord(dcgm_fields.DCGM_FT_INT64):
             matchValue = "0"
+        else:
+            raise ValueError(f"Unsupported data type ({type})")
 
         fieldId = data["fieldId"]
         fieldMeta = dcgm_fields.DcgmFieldGetById(fieldId)
         memmove(addressof(outputFormat),
                 fieldMeta.valueFormat, sizeof(outputFormat))
         assert firstDataLine[fieldPosition:].find(
-            matchValue) == 0, "Field " + outputFormat.shortName + " has wrong value"
+            matchValue) == 0, "Field " + str(fieldId) + " has wrong value"
         fieldPosition += outputFormat.width + outputPadding
 
     fieldPosition = defaultFieldPosition
@@ -2459,24 +2705,16 @@ def test_dcgmi_global_and_others(
         memmove(addressof(outputFormat),
                 fieldMeta.valueFormat, sizeof(outputFormat))
         assert firstDataLine[fieldPosition:].find(str(data["value"])[
-                                                  :outputFormat.width]) == 0, "Field " + outputFormat.shortName + " has wrong value"
+                                                  :outputFormat.width]) == 0, "Field " + str(fieldId) + " has wrong value"
         fieldPosition += outputFormat.width + outputPadding
 
     for data in nonGlobalData:
-        type = data["type"]
-
-        if type == ord(dcgm_fields.DCGM_FT_DOUBLE):
-            matchValue = "0.000"
-
-        if type == ord(dcgm_fields.DCGM_FT_INT64):
-            matchValue = "0"
-
         fieldId = data["fieldId"]
         fieldMeta = dcgm_fields.DcgmFieldGetById(fieldId)
         memmove(addressof(outputFormat),
                 fieldMeta.valueFormat, sizeof(outputFormat))
         assert firstDataLine[fieldPosition:].find(str(data["value"])[
-                                                  :outputFormat.width]) == 0, "Field " + outputFormat.shortName + " has wrong value"
+                                                  :outputFormat.width]) == 0, "Field " + str(fieldId) + " has wrong value"
         fieldPosition += outputFormat.width + outputPadding
 
     fieldPosition = defaultFieldPosition
@@ -2670,6 +2908,7 @@ TEST_NAME_TO_RESULT_FIELD_ID = {
     "nvbandwidth": dcgm_fields.DCGM_FI_DEV_DIAG_NVBANDWIDTH_RESULT,
     "nccl_tests": dcgm_fields.DCGM_FI_DEV_DIAG_NCCL_TESTS_RESULT,
     "cpu_sdc": dcgm_fields.DCGM_FI_DEV_DIAG_CPU_SDC_RESULT,
+    "nic_eud": dcgm_fields.DCGM_FI_DEV_DIAG_NIC_EUD_RESULT,
 }
 
 
@@ -2809,8 +3048,6 @@ def test_dcgmi_diag_status_r_memory_error(handle, gpuIds):
                              "software": dcgm_errors.DCGM_FR_OK, "memory": dcgm_errors.DCGM_FR_TEST_SKIPPED})
 
 
-# NO HARDWARE
-
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_only_with_nvml()
 @test_utils.run_with_injection_nvml_using_specific_sku('H200.yaml')
@@ -2896,14 +3133,25 @@ def _get_run_diag_info(gpuIds, ignoreErrorCodes, testNameStr):
     if testNameStr not in ["nvbandwidth", "memory_bandwidth"]:
         testDurationStr = f"{testNameStr}.test_duration=2"
 
+    # The memory plugin's device-memory test ignores test_duration (that
+    # parameter only bounds the l1tag subtest, which is disabled by
+    # default) and instead scans nearly all free framebuffer memory by
+    # default. Cap the allocation so the test doesn't scan the entire
+    # framebuffer, matching the size NVVS itself uses for its small
+    # frame buffer fast-test mode.
+    testParms = [testDurationStr] if testDurationStr else []
+    if testNameStr == "memory":
+        testParms.append("memory.max_free_memory_mb=256")
+
     index = 0
     for c in testNameStr:
         runDiagInfo.testNames[0][index] = ord(c)
         index += 1
-    index = 0
-    if testDurationStr:
-        for c in testDurationStr:
-            runDiagInfo.testParms[0][index] = ord(c)
+
+    for parmIndex, parmStr in enumerate(testParms):
+        index = 0
+        for c in parmStr:
+            runDiagInfo.testParms[parmIndex][index] = ord(c)
             index += 1
 
     return runDiagInfo

@@ -27,10 +27,12 @@
 #include <atomic>
 #include <cstddef>
 #include <dcgm_module_structs.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -106,10 +108,20 @@ public:
         return mJobIdMap.size();
     }
 
+    void SetJobRecord(std::string const &jobId, unsigned int groupId, timelib64_t startTime, timelib64_t endTime)
+    {
+        mJobIdMap[jobId] = jobRecord_t { groupId, startTime, endTime };
+    }
+
     /* Directly set a module's status (bypasses load logic). */
     void SetModuleStatus(dcgmModuleId_t id, dcgmModuleStatus_t status)
     {
         m_modules[id].status = status;
+    }
+
+    void SetModuleFilename(dcgmModuleId_t id, char const *filename)
+    {
+        m_modules[id].filename = filename;
     }
 
     /* Mark a module slot as loaded so ptr-checks in NotifyLoggingSeverityChange pass.
@@ -117,6 +129,30 @@ public:
     void SetModuleLoaded(dcgmModuleId_t id)
     {
         m_modules[id].ptr = reinterpret_cast<DcgmModule *>(1);
+    }
+
+    void SetModuleFreeCallback(dcgmModuleId_t id, dcgmModuleFree_f freeCB)
+    {
+        m_modules[id].freeCB = freeCB;
+    }
+
+    void SetModuleMessageCallback(dcgmModuleId_t id, dcgmModuleProcessMessage_f msgCB)
+    {
+        m_modules[id].msgCB = msgCB;
+    }
+
+    void SetSendModuleMessageReturn(std::optional<dcgmReturn_t> ret)
+    {
+        m_sendModuleMessageReturn = ret;
+    }
+
+    void ClearModuleInstance(dcgmModuleId_t id)
+    {
+        m_modules[id].ptr       = nullptr;
+        m_modules[id].allocCB   = nullptr;
+        m_modules[id].freeCB    = nullptr;
+        m_modules[id].msgCB     = nullptr;
+        m_modules[id].dlopenPtr = nullptr;
     }
 
     struct CapturedModuleMessage
@@ -129,6 +165,7 @@ public:
         unsigned int gpuId;   /* populated for DCGM_CORE_SR_MIG_UPDATED */
     };
     std::vector<CapturedModuleMessage> m_moduleMessages;
+    std::optional<dcgmReturn_t> m_sendModuleMessageReturn;
 
     dcgmReturn_t SendModuleMessage(dcgmModuleId_t id, dcgm_module_command_header_t *cmd) override
     {
@@ -146,6 +183,8 @@ public:
                                      static_cast<unsigned int>(cmd->length),
                                      capturedGroupId,
                                      capturedGpuId });
+        if (m_sendModuleMessageReturn)
+            return *m_sendModuleMessageReturn;
         return DCGM_ST_OK;
     }
 
@@ -262,9 +301,54 @@ public:
         return m_gpusDetached.load();
     }
 
+    void SetGpusDetached(bool value)
+    {
+        m_gpusDetached.store(value);
+    }
+
+    dcgmReturn_t CallLoadModule(dcgmModuleId_t moduleId)
+    {
+        return LoadModule(moduleId);
+    }
+
+    void CallUnloadModules(bool notLoad = false, uint32_t *loadingMask = nullptr, uint32_t *unloadedMask = nullptr)
+    {
+        UnloadModules(notLoad, loadingMask, unloadedMask);
+    }
+
+    dcgmReturn_t CallTranslateBitmapToGpuVector(uint64_t gpuBitmap, std::vector<unsigned int> &gpuIds)
+    {
+        return TranslateBitmapToGpuVector(gpuBitmap, gpuIds);
+    }
+
     void CallProcessMessage(dcgm_connection_id_t connectionId, std::unique_ptr<DcgmMessage> message)
     {
         DcgmHostEngineHandler::ProcessMessage(connectionId, std::move(message));
+    }
+
+    void CallStaticProcessMessage(dcgm_connection_id_t connectionId, std::unique_ptr<DcgmMessage> message)
+    {
+        DcgmHostEngineHandler::StaticProcessMessage(connectionId, std::move(message), this);
+    }
+
+    void CallStaticProcessDisconnect(dcgm_connection_id_t connectionId)
+    {
+        DcgmHostEngineHandler::StaticProcessDisconnect(connectionId, this);
+    }
+
+    void CallInitializeHangDetection()
+    {
+        InitializeHangDetection();
+    }
+
+    bool IsHangDetectDisabled() const
+    {
+        return m_hangDetectDisabled;
+    }
+
+    bool HasHangDetectState() const
+    {
+        return m_detector != nullptr && m_hangDetectHandler != nullptr && m_monitor != nullptr;
     }
 
     dcgmReturn_t CallWatchHostEngineFields()

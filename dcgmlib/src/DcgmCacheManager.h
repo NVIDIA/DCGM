@@ -42,16 +42,22 @@
 #include <NvmlRecursiveSharedMutex.h>
 #include <NvmlTaskRunner.hpp>
 
+#include <array>
+#include <atomic>
 #include <bitset>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <dcgm_nvml.h>
+#include <deque>
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -664,10 +670,9 @@ typedef struct dcgmcm_update_thread_t
     }
 
     /* Information about the entity currently being worked on */
-    dcgm_entity_key_t entityKey;   /* Key information for the current entity */
-    dcgmcm_watch_info_p watchInfo; /* Optional cached pointer to the watch object for this entity.
-                                      If provided, any updates will be cached here */
-
+    dcgm_entity_key_t entityKey;      /* Key information for the current entity */
+    dcgmcm_watch_info_p watchInfo;    /* Optional cached pointer to the watch object for this entity.
+                                         If provided, any updates will be cached here */
     DcgmFvBuffer *fvBuffer;           /* If != NULL, this any Append* calls will result in
                                       values being appended to this structure */
     unsigned int affectedSubscribers; /* This is a bitmask of DcgmWatcherType_t bits of which watchers have
@@ -840,6 +845,12 @@ class DcgmCacheManager : public DcgmTaskRunner
 public:
     /* Constructor/destructor */
     DcgmCacheManager();
+
+    /** Construct a cache manager for a specific NVML backend.
+     *
+     * @param[in] usingInjectionNvml Whether NVML calls are served by the injection library.
+     */
+    explicit DcgmCacheManager(bool usingInjectionNvml);
 
     /**
      * Construct with injected raw NVLink readers.
@@ -1218,7 +1229,7 @@ public:
      * entityId        IN: Which entity to get PIDs for
      * dcgmfieldId     IN: Field ID to get the PID list from. Currently supported fields:
      *                          DCGM_FI_DEV_GRAPHICS_PIDS
-     *                          DCGM_FI_DEV_COMPUTE_PIDS
+     *                          DCGM_FI_DEV_GPU_COMPUTE_PIDS
      * excludePid      IN: Optional PID to exclude from the list. 0=no exclusion
      * pids           OUT: PIDs. numPids contains the count
      * numPids         IO: On calling, contains the capacity of pids. The output
@@ -1248,7 +1259,7 @@ public:
      * entityId        IN: Which entity to get PIDs for
      * dcgmfieldId     IN: Field ID to get the PID list from. Currently supported fields:
      *                          DCGM_FI_DEV_GRAPHICS_PIDS
-     *                          DCGM_FI_DEV_COMPUTE_PIDS
+     *                          DCGM_FI_DEV_GPU_COMPUTE_PIDS
      * excludePid      IN: Optional PID to exclude from the list. 0=no exclusion
      * pids                 OUT: pidInfo, contains PID and the utilization rates.
      * numPids         IO: On calling, contains the capacity of pids. The output
@@ -1280,6 +1291,8 @@ public:
      * dcgmfieldId     IN: Field ID to get the process Utilization from. Currently supported fields:
      *                          DCGM_FI_DEV_GPU_UTIL_SAMPLES
      *                          DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES
+     *                          DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO
+     *                          DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO
      * includePid      IN: (Optional)If specified, the utilization data
                              for only this PID is being retrieved.
      * processUtilSamples         OUT: Unique PID utilization samples.
@@ -1506,6 +1519,25 @@ public:
      * and compute instances to display the hierarchy
      */
     dcgmReturn_t PopulateMigHierarchy(dcgmMigHierarchy_v2 &migHierarchy);
+    /** Retrieves NVIDIA-reported names for all available full-GPU GPU-instance profiles.
+     *
+     * Call without holding the cache-manager mutex. The result is valid only on success;
+     * a failure can leave partially populated output that must not be used.
+     *
+     * @param[in] gpuId GPU whose NVML profiles are queried.
+     * @param[in] fullGpuSliceCount Expected maximum slice count, or zero to infer it from NVML.
+     * @param[in,out] profiles Versioned output receiving names and the inferred full-GPU slice count.
+     * @return DCGM_ST_OK on success; DCGM_ST_VER_MISMATCH for an invalid version;
+     *         DCGM_ST_BADPARAM for an invalid GPU or slice count;
+     *         DCGM_ST_NO_DATA for missing or untrustworthy names; DCGM_ST_INSUFFICIENT_SIZE for too many names;
+     *         DCGM_ST_NVML_NOT_LOADED or DCGM_ST_NVML_DRIVER_TIMEOUT when driver queries are unavailable;
+     *         DCGM_ST_GPU_IS_LOST for a detached or lost GPU; or the mapped NVML status
+     *         DCGM_ST_NOT_SUPPORTED, DCGM_ST_NO_PERMISSION, DCGM_ST_TIMEOUT, DCGM_ST_RESET_REQUIRED,
+     *         DCGM_ST_INSUFFICIENT_RESOURCES, or DCGM_ST_NVML_ERROR.
+     */
+    dcgmReturn_t GetFullGpuMigProfileNames(unsigned int gpuId,
+                                           unsigned int fullGpuSliceCount,
+                                           dcgmMigProfileNameList_v1 &profiles);
 
     /*************************************************************************/
     /*
@@ -1794,22 +1826,26 @@ public:
     dcgmReturn_t AppendEntityString(dcgmcm_update_thread_t &threadCtx,
                                     const char *value,
                                     timelib64_t timestamp,
-                                    timelib64_t oldestKeepTimestamp);
+                                    timelib64_t oldestKeepTimestamp,
+                                    bool allowUnwatchedCacheWrite = false);
     dcgmReturn_t AppendEntityDouble(dcgmcm_update_thread_t &threadCtx,
                                     double value1,
                                     double value2,
                                     timelib64_t timestamp,
-                                    timelib64_t oldestKeepTimestamp);
+                                    timelib64_t oldestKeepTimestamp,
+                                    bool allowUnwatchedCacheWrite = false);
     dcgmReturn_t AppendEntityInt64(dcgmcm_update_thread_t &threadCtx,
                                    long long value1,
                                    long long value2,
                                    timelib64_t timestamp,
-                                   timelib64_t oldestKeepTimestamp);
+                                   timelib64_t oldestKeepTimestamp,
+                                   bool allowUnwatchedCacheWrite = false);
     dcgmReturn_t AppendEntityBlob(dcgmcm_update_thread_t &threadCtx,
                                   void *value,
                                   int valueSize,
                                   timelib64_t timestamp,
-                                  timelib64_t oldestKeepTimestamp);
+                                  timelib64_t oldestKeepTimestamp,
+                                  bool allowUnwatchedCacheWrite = false);
 
     /*
      * Filter a list of entities to only include those that are active
@@ -1843,8 +1879,6 @@ public:
 
     dcgmReturn_t RestoreNvmlInjectedGpu(char const *uuid);
 #endif
-
-    dcgmReturn_t CreateNvmlInjectionDevice(unsigned int index);
 
     dcgmReturn_t InjectNvmlFieldValue(dcgm_field_eid_t gpuId,
                                       const dcgmFieldValue_v1 &value,
@@ -1963,6 +1997,36 @@ protected:
     bool m_nvmlEventSetInitialized; /* Is m_nvmlEventSet initialized */
     nvmlEventSet_t m_nvmlEventSet;
 
+    /** Tracks GPU Operational Events (GOE) registration for a GPU across watch updates. */
+    enum class GpuOperationalEventState
+    {
+        Unregistered,
+        Active,
+        Unavailable,
+    };
+
+    std::array<GpuOperationalEventState, DCGM_MAX_NUM_DEVICES> m_gpuGoeState {}; //!< Per-GPU GOE registration state.
+    bool m_useGoeEventThread { false }; //!< Whether the v3 event loop is required.
+
+    /** Identifies which NVML event API delivered an XID. */
+    enum class XidEventSource
+    {
+        Legacy,
+        Goe,
+    };
+
+    /** Tracks an XID copy until the other event API delivers its duplicate. */
+    struct UnmatchedXidEvent
+    {
+        unsigned long long xidCode;                       //!< XID code awaiting its other-source copy.
+        XidEventSource source;                            //!< API surface that delivered this copy.
+        std::chrono::steady_clock::time_point observedAt; //!< Local arrival time used for expiry.
+    };
+
+    static constexpr auto c_xidDedupWindow = std::chrono::seconds { 60 }; //!< Maximum duplicate arrival gap.
+    static constexpr size_t c_maxUnmatchedXidEventsPerGpu = 256;          //!< Per-GPU bound for unmatched XID copies.
+    std::array<std::list<UnmatchedXidEvent>, DCGM_MAX_NUM_DEVICES> m_unmatchedXidEvents; //!< Pending XID copies.
+
     /* Vector of the field IDs that are actually defined. This will never change
      * after start-up, so iterators for this can be used without locking */
     std::vector<unsigned short> m_allValidFieldIds;
@@ -1974,7 +2038,7 @@ protected:
 
     DcgmKmsgReaderThread *m_kmsgThread { nullptr }; /* Thread for reading additional NVML events in /dev/kmsg */
 
-    bool m_haveAnyLiveSubscribers; /* Has any watch registered to receive live updates? */
+    std::atomic_bool m_haveAnyLiveSubscribers; /* Has any watch registered to receive live updates? */
 
     std::vector<dcgmSubscribedFvUpdateCBEntry_t> m_onFvUpdateCBs; /* Callbacks to invoke when a
                                                                     subscribed field value updates */
@@ -2001,6 +2065,8 @@ protected:
         m_updateThreadCtx; /* Thread context for the update thread (our TaskRunner) under the run() method */
 
     std::atomic<bool> m_nvmlLoaded; /* true if NVML was successfully loaded */
+
+    bool m_usingInjectionNvml = false; //!< Whether NVML calls are served by the injection library.
 
     /*
      * UUIDs of GPUs in m_gpus[] whose status have been set to DcgmEntityStatusLost
@@ -2448,6 +2514,80 @@ protected:
      */
     dcgmReturn_t InitializeNvmlEventSet();
 
+    /**
+     * Runs the legacy NVML event-wait loop.
+     *
+     * @param[in] eventThread Event thread whose stop state controls the loop.
+     */
+    void EventThreadMainV2(DcgmCacheManagerEventThread *eventThread);
+
+    /**
+     * Runs the GPU Operational Event-aware NVML event-wait loop.
+     *
+     * Cross-thread access to the live-subscriber flag and GPU MIG state is synchronized through
+     * m_haveAnyLiveSubscribers and IsGpuMigEnabled(), respectively. Thread safety for the remaining shared state
+     * relies on the following invariants.
+     *
+     * @param[in] eventThread Event thread whose stop state controls the loop.
+     *
+     * @pre ManageDeviceEvents() and event-set initialization or teardown do not run concurrently with this loop.
+     * @pre pciBusGpuIdMap is fully populated before the event thread starts and is not modified until it stops;
+     * AttachGpus() must not run concurrently with this loop.
+     * @pre Watch entries used by RecordXidForGpu() remain alive while this loop runs, and concurrent watch updates
+     * may expose maxAgeUsec and lastStatus in any valid state.
+     * @pre m_unmatchedXidEvents is accessed only by the event thread while it is running. Attachment must stop the
+     * event thread before clearing or otherwise accessing it.
+     */
+    void EventThreadMainV3(DcgmCacheManagerEventThread *eventThread);
+
+    /**
+     * Processes an NVML event-bit record returned by either wait API.
+     *
+     * @param[in] eventData Event record to process.
+     * @param[in] gpuId DCGM GPU ID associated with the event.
+     * @param[in,out] threadCtx Event-thread update buffer.
+     * @param[in] now Event timestamp in microseconds.
+     * @param[out] updatedMigGpuId GPU whose MIG configuration changed, if any.
+     */
+    void ProcessNvmlEvent(nvmlEventData_t const &eventData,
+                          unsigned int gpuId,
+                          dcgmcm_update_thread_t &threadCtx,
+                          timelib64_t now,
+                          unsigned int &updatedMigGpuId);
+
+    /**
+     * Determines whether an XID event should be recorded after cross-API deduplication.
+     *
+     * An event is considered a duplicate when an unmatched event with the same GPU ID and XID code was delivered by
+     * the other event API within the deduplication window. A match consumes the earlier event. Same-source repeats are
+     * not deduplicated. An event without a match is retained so a later copy from the other API can consume it.
+     *
+     * @param[in] gpuId DCGM GPU ID associated with the event.
+     * @param[in] xidCode Legacy XID code.
+     * @param[in] source API surface that delivered the XID.
+     * @param[in] observedAt Local arrival time.
+     *
+     * @pre gpuId is less than DCGM_MAX_NUM_DEVICES.
+     * @pre Calls to this method and all other accesses to m_unmatchedXidEvents are serialized. Currently this is
+     * guaranteed by calling this method only from the event thread and stopping that thread before the attachment
+     * flow accesses m_unmatchedXidEvents.
+     *
+     * @return true if the event should be recorded.
+     * @return false if the event matched and consumed an earlier copy from the other event API.
+     */
+    bool ShouldRecordXidEvent(unsigned int gpuId,
+                              unsigned long long xidCode,
+                              XidEventSource source,
+                              std::chrono::steady_clock::time_point observedAt);
+
+    /**
+     * Finds a cached GPU by its UUID.
+     *
+     * @param[in] uuid GPU UUID.
+     * @return The DCGM GPU ID, or std::nullopt when the UUID is unknown.
+     */
+    std::optional<unsigned int> GetGpuIdFromUuid(std::string_view uuid) const;
+
     /*************************************************************************/
     /*
      * Read the chip architecture from NVML. Note that this may be inferred
@@ -2473,7 +2613,7 @@ protected:
      */
     void RecordXidForGpuInstance(unsigned int gpuId,
                                  dcgmcm_update_thread_t &threadCtx,
-                                 nvmlEventData_t &eventData,
+                                 nvmlEventData_t const &eventData,
                                  nvmlReturn_t nvmlReturn,
                                  timelib64_t now);
 
@@ -2483,7 +2623,7 @@ protected:
      */
     void RecordXidForComputeInstance(unsigned int gpuId,
                                      dcgmcm_update_thread_t &threadCtx,
-                                     nvmlEventData_t &eventData,
+                                     nvmlEventData_t const &eventData,
                                      nvmlReturn_t nvmlReturn,
                                      timelib64_t now);
 
@@ -2695,7 +2835,7 @@ protected:
      * Read and cache a per-link NVLink GPM throughput byte counter keyed by a dcgm_link_t entity
      * (DCGM_FE_LINK). Decodes the GPU from the entity, takes a GPM sample on that GPU and lets the
      * GPM manager select the per-link metric from the link index. Covers the canonical
-     * DCGM_FI_PROF_NVLINK_TX_BYTES and DCGM_FI_PROF_NVLINK_RX_BYTES fields and the DCGM 4.7
+     * DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND and DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND fields and the DCGM 4.7
      * compatibility IDs.
      *
      * @param[in] threadCtx Thread context
@@ -3249,4 +3389,14 @@ protected:
      * @return the SafeNvmlHandle for the GPU, or an error code on failure
      */
     DcgmResult<SafeNvmlHandle> GetSafeNvmlHandle(unsigned int gpuId);
+
+private:
+    /**
+     * Extracts a legacy XID using the decoded accessor or bounded raw fallback.
+     *
+     * @param[in] contextInfo Identified legacy-XID context metadata.
+     * @param[in] gpuId DCGM GPU ID used in diagnostics.
+     * @return The decoded XID, or std::nullopt when extraction fails.
+     */
+    std::optional<unsigned int> GetGoeLegacyXid(nvmlEventSetGetContextInfo_v1_t const &contextInfo, unsigned int gpuId);
 };

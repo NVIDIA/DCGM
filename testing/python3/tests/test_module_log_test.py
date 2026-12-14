@@ -20,6 +20,7 @@ import utils
 
 
 # NO HARDWARE
+
 @test_utils.run_only_on_linux()
 def test_module_log_isolation():
     """

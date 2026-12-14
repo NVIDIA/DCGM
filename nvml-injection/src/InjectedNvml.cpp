@@ -24,7 +24,9 @@
 #include <NvmlReturnDeserializer.h>
 #include <TimestampedData.h>
 
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -35,7 +37,32 @@
 namespace
 {
 
-std::string const c_eventFilePath = "/run/nvml-injection/event.yaml";
+constexpr char c_injectionFolderEnv[]        = "DCGM_NVML_INJECTION_FOLDER";
+constexpr char c_disableGoeEventsEnv[]       = "NVML_INJECTION_DISABLE_GOE_EVENTS";
+constexpr char c_legacyXidAccessorErrorEnv[] = "NVML_INJECTION_LEGACY_XID_ACCESSOR_ERROR";
+
+/**
+ * Returns the folder the event files are read from.
+ *
+ * Processes that must not see each other's events, such as parallel test
+ * workers, set DCGM_NVML_INJECTION_FOLDER to a folder of their own.
+ *
+ * @return DCGM_NVML_INJECTION_FOLDER if it is set and non-empty, and
+ *         "/run/nvml-injection" otherwise.
+ */
+static std::string GetInjectionFolder()
+{
+    char const *folder = std::getenv(c_injectionFolderEnv);
+    if (folder == nullptr || folder[0] == '\0')
+    {
+        return "/run/nvml-injection";
+    }
+
+    return folder;
+}
+
+static std::string const s_eventFilePathStorage = GetInjectionFolder() + "/event.yaml";
+char const *const c_eventFilePath               = s_eventFilePathStorage.c_str();
 
 void SleepForEventTimeout(unsigned int timeoutms)
 {
@@ -1937,6 +1964,10 @@ nvmlReturn_t InjectedNvml::EventApiWrapper(const std::string &funcname,
         {
             return NVML_ERROR_INVALID_ARGUMENT;
         }
+        if (std::getenv(c_disableGoeEventsEnv) != nullptr)
+        {
+            return NVML_ERROR_NOT_SUPPORTED;
+        }
         return NVML_SUCCESS;
     }
     if (funcname == "nvmlEventSetWait_v2")
@@ -1994,6 +2025,22 @@ nvmlReturn_t InjectedNvml::EventApiWrapper(const std::string &funcname,
             || values[0].GetType() != INJECTION_EVENTSETGETGPUOPERATIONALEVENTCONTEXTLEGACYXID_V1_PTR)
         {
             return NVML_ERROR_INVALID_ARGUMENT;
+        }
+        if (auto const *forcedError = std::getenv(c_legacyXidAccessorErrorEnv))
+        {
+            std::string_view const error { forcedError };
+            if (error == "NOT_FOUND")
+            {
+                return NVML_ERROR_NOT_FOUND;
+            }
+            if (error == "NOT_SUPPORTED")
+            {
+                return NVML_ERROR_NOT_SUPPORTED;
+            }
+            if (error == "FUNCTION_NOT_FOUND")
+            {
+                return NVML_ERROR_FUNCTION_NOT_FOUND;
+            }
         }
         return nvmlEventSetGetGpuOperationalEventContextLegacyXidImpl(
             args[0].AsEventSet(), values[0].AsEventSetGetGpuOperationalEventContextLegacyXid_v1Ptr());
@@ -2769,7 +2816,7 @@ std::optional<YAML::Node> InjectedNvml::ReadEventFile(unsigned int timeoutms)
         auto root = YAML::Load(*fileContent);
         if (!root.IsMap() && !root.IsSequence())
         {
-            NVML_LOG_ERR("event file [%s] must contain a YAML map or sequence", c_eventFilePath.c_str());
+            NVML_LOG_ERR("event file [%s] must contain a YAML map or sequence", c_eventFilePath);
             SleepForEventTimeout(timeoutms);
             return std::nullopt;
         }
@@ -2777,7 +2824,7 @@ std::optional<YAML::Node> InjectedNvml::ReadEventFile(unsigned int timeoutms)
     }
     catch (std::exception const &e)
     {
-        NVML_LOG_ERR("failed to YAML load [%s], reason [%s]", c_eventFilePath.c_str(), e.what());
+        NVML_LOG_ERR("failed to YAML load [%s], reason [%s]", c_eventFilePath, e.what());
         SleepForEventTimeout(timeoutms);
         return std::nullopt;
     }
@@ -2790,49 +2837,103 @@ nvmlReturn_t InjectedNvml::nvmlEventSetWaitImpl(nvmlEventData_t *data, unsigned 
         return NVML_ERROR_INVALID_ARGUMENT;
     }
 
+    auto deliverPendingEventLocked = [this, data]() -> bool {
+        if (m_pendingV2Events.empty())
+        {
+            return false;
+        }
+        *data = m_pendingV2Events.front();
+        m_pendingV2Events.pop_front();
+        return true;
+    };
+
+    {
+        std::lock_guard eventGuard(m_eventMutex);
+        if (deliverPendingEventLocked())
+        {
+            return NVML_SUCCESS;
+        }
+    }
+
     auto const root = ReadEventFile(timeoutms);
     if (!root)
     {
         return NVML_ERROR_TIMEOUT;
     }
 
-    nvmlEventData_t eventData {};
-    eventData.gpuInstanceId     = NVML_GPU_INSTANCE_ID_ANY;
-    eventData.computeInstanceId = NVML_COMPUTE_INSTANCE_ID_ANY;
-
+    std::deque<nvmlEventData_t> parsedEvents;
     try
     {
-        auto const uuid = (*root)["uuid"].as<std::string>();
-        {
-            std::lock_guard<std::mutex> guard(m_mutex);
-            auto const deviceIt = m_uuidToDevice.find(uuid);
-            if (deviceIt != m_uuidToDevice.end())
+        auto parseEvent = [this, &parsedEvents](YAML::Node const &eventNode) {
+            if (!eventNode.IsMap())
             {
-                eventData.device = deviceIt->second->GetIdentifier();
+                throw std::runtime_error("each event must be a YAML map");
+            }
+
+            nvmlEventData_t eventData {};
+            eventData.gpuInstanceId     = NVML_GPU_INSTANCE_ID_ANY;
+            eventData.computeInstanceId = NVML_COMPUTE_INSTANCE_ID_ANY;
+            auto const uuid             = eventNode["uuid"].as<std::string>();
+            {
+                std::lock_guard<std::mutex> guard(m_mutex);
+                auto const deviceIt = m_uuidToDevice.find(uuid);
+                if (deviceIt != m_uuidToDevice.end())
+                {
+                    eventData.device = deviceIt->second->GetIdentifier();
+                }
+            }
+            if (eventData.device == nullptr)
+            {
+                throw std::runtime_error("unknown GPU UUID '" + uuid + "'");
+            }
+
+            ParseOptionalEventField(eventNode, "eventType", eventData.eventType);
+            ParseOptionalEventField(eventNode, "eventData", eventData.eventData);
+            ParseOptionalEventField(eventNode, "gpuInstanceId", eventData.gpuInstanceId);
+            ParseOptionalEventField(eventNode, "computeInstanceId", eventData.computeInstanceId);
+            parsedEvents.push_back(eventData);
+        };
+
+        if (root->IsSequence())
+        {
+            if (root->size() == 0)
+            {
+                throw std::runtime_error("event sequence must not be empty");
+            }
+            for (auto const &eventNode : *root)
+            {
+                parseEvent(eventNode);
             }
         }
-        if (eventData.device == nullptr)
+        else if (auto const events = (*root)["events"])
         {
-            NVML_LOG_ERR("event file [%s] refers to unknown GPU UUID [%s]", c_eventFilePath.c_str(), uuid.c_str());
-            SleepForEventTimeout(timeoutms);
-            return NVML_ERROR_TIMEOUT;
+            if (!events.IsSequence() || events.size() == 0)
+            {
+                throw std::runtime_error("events must be a non-empty YAML sequence");
+            }
+            for (auto const &eventNode : events)
+            {
+                parseEvent(eventNode);
+            }
         }
-
-        ParseOptionalEventField(*root, "eventType", eventData.eventType);
-        ParseOptionalEventField(*root, "eventData", eventData.eventData);
-        ParseOptionalEventField(*root, "gpuInstanceId", eventData.gpuInstanceId);
-        ParseOptionalEventField(*root, "computeInstanceId", eventData.computeInstanceId);
+        else
+        {
+            parseEvent(*root);
+        }
     }
     catch (std::exception const &e)
     {
-        NVML_LOG_ERR("failed to parse event file [%s], reason [%s]", c_eventFilePath.c_str(), e.what());
+        NVML_LOG_ERR("failed to parse event file [%s], reason [%s]", c_eventFilePath, e.what());
         SleepForEventTimeout(timeoutms);
         return NVML_ERROR_TIMEOUT;
     }
 
-    *data = eventData;
     m_fileSystemOp->Unlink(c_eventFilePath);
-    return NVML_SUCCESS;
+    {
+        std::lock_guard eventGuard(m_eventMutex);
+        m_pendingV2Events = std::move(parsedEvents);
+        return deliverPendingEventLocked() ? NVML_SUCCESS : NVML_ERROR_TIMEOUT;
+    }
 }
 
 nvmlReturn_t InjectedNvml::nvmlEventSetWaitImpl(nvmlEventSet_t set, nvmlEventSetWait_v3_t *params)
@@ -3002,7 +3103,7 @@ nvmlReturn_t InjectedNvml::nvmlEventSetWaitImpl(nvmlEventSet_t set, nvmlEventSet
     }
     catch (std::exception const &e)
     {
-        NVML_LOG_ERR("failed to parse event file [%s], reason [%s]", c_eventFilePath.c_str(), e.what());
+        NVML_LOG_ERR("failed to parse event file [%s], reason [%s]", c_eventFilePath, e.what());
         SleepForEventTimeout(timeoutMs);
         return NVML_ERROR_TIMEOUT;
     }
@@ -3133,7 +3234,7 @@ nvmlReturn_t InjectedNvml::nvmlSystemEventSetWaitImpl(nvmlSystemEventSetWaitRequ
         return NVML_ERROR_TIMEOUT;
     }
 
-    std::string const flagFilePath = "/run/nvml-injection/sys-event.yaml";
+    std::string const flagFilePath = GetInjectionFolder() + "/sys-event.yaml";
     auto flagFileContentOpt        = m_fileSystemOp->Read(flagFilePath);
     if (!flagFileContentOpt)
     {

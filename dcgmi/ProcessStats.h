@@ -25,7 +25,7 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <cstddef>
 
@@ -35,7 +35,7 @@ public:
     // DCGM job APIs take char jobId[64], which includes space for the '\0' terminator.
     static constexpr std::size_t c_dcgmJobIdBufferLength = 64;
 
-    explicit ProcessStats(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit ProcessStats(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~ProcessStats();
 
     /*****************************************************************************
@@ -86,7 +86,7 @@ public:
     dcgmReturn_t RemoveAllJobs(dcgmHandle_t mNvcmHandle);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 
     /*****************************************************************************
      * Function to display all execution stats from given pidInfo
@@ -210,7 +210,7 @@ public:
                   unsigned int groupId,
                   int updateIntervalMs,
                   int maxKeepAgeSec,
-                  DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                  DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -228,7 +228,7 @@ private:
 class DisableWatches : public Command
 {
 public:
-    DisableWatches(std::string hostname, unsigned int groupId, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    DisableWatches(std::string hostname, unsigned int groupId, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -248,7 +248,7 @@ public:
                      unsigned int mGroupId,
                      unsigned int pid,
                      bool verbose,
-                     DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                     DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -266,7 +266,7 @@ private:
 class StartJob : public Command
 {
 public:
-    StartJob(std::string hostname, unsigned int groupId, std::string jobId, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    StartJob(std::string hostname, unsigned int groupId, std::string jobId, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -283,7 +283,7 @@ private:
 class StopJob : public Command
 {
 public:
-    StopJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    StopJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -299,7 +299,7 @@ private:
 class RemoveJob : public Command
 {
 public:
-    RemoveJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    RemoveJob(std::string hostname, std::string jobId, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -315,7 +315,7 @@ private:
 class RemoveAllJobs : public Command
 {
 public:
-    RemoveAllJobs(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    RemoveAllJobs(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -331,7 +331,7 @@ private:
 class ViewJobStats : public Command
 {
 public:
-    ViewJobStats(std::string hostname, std::string jobId, bool verbose, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    ViewJobStats(std::string hostname, std::string jobId, bool verbose, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

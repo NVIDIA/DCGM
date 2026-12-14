@@ -212,10 +212,12 @@ def dcgmGetDeviceAttributes(
     fn = dcgmFP("dcgmGetDeviceAttributes")
     if version == dcgm_structs.dcgmDeviceAttributes_version3:
         device_values = dcgm_structs.c_dcgmDeviceAttributes_v3()
-        device_values.version = dcgm_structs.dcgmDeviceAttributes_version3
+    elif version == dcgm_structs.dcgmDeviceAttributes_version4:
+        device_values = dcgm_structs.c_dcgmDeviceAttributes_v4()
     else:
-        dcgm_structs._dcgmCheckReturn(dcgm_structs.DCGM_ST_VER_MISMATCH)
+        raise dcgm_structs.DCGMError(dcgm_structs.DCGM_ST_VER_MISMATCH)
 
+    device_values.version = version
     ret = fn(dcgm_handle, c_int(gpuId), byref(device_values))
     dcgm_structs._dcgmCheckReturn(ret)
     return device_values
@@ -511,7 +513,12 @@ def dcgmStatusClear(status_handle):
 @ensure_byte_strings()
 def dcgmConfigSet(dcgm_handle, group_id, configToSet, status_handle):
     fn = dcgmFP("dcgmConfigSet")
-    configToSet.version = dcgm_structs.dcgmDeviceConfig_version2
+    if isinstance(configToSet, dcgm_structs.c_dcgmDeviceConfig_v3):
+        configToSet.version = dcgm_structs.dcgmDeviceConfig_version3
+    elif isinstance(configToSet, dcgm_structs.c_dcgmDeviceConfig_v2):
+        configToSet.version = dcgm_structs.dcgmDeviceConfig_version2
+    else:
+        dcgm_structs._dcgmCheckReturn(dcgm_structs.DCGM_ST_VER_MISMATCH)
     ret = fn(dcgm_handle, group_id, byref(configToSet), status_handle)
     dcgm_structs._dcgmCheckReturn(ret)
     return ret
@@ -533,14 +540,22 @@ def dcgmGetDeviceWorkloadPowerProfileInfo(dcgm_handle, gpu_id):
 
 
 @ensure_byte_strings()
-def dcgmConfigGet(dcgm_handle, group_id, reqCfgType, count, status_handle):
+def dcgmConfigGet(dcgm_handle, group_id, reqCfgType, count, status_handle,
+                  version=dcgm_structs.dcgmDeviceConfig_version2):
+    """Get configuration; request version3 for Hz, retaining MHz by default."""
     fn = dcgmFP("dcgmConfigGet")
 
-    config_values_array = count * dcgm_structs.c_dcgmDeviceConfig_v2
+    config_types = {
+        dcgm_structs.dcgmDeviceConfig_version2: dcgm_structs.c_dcgmDeviceConfig_v2,
+        dcgm_structs.dcgmDeviceConfig_version3: dcgm_structs.c_dcgmDeviceConfig_v3,
+    }
+    if version not in config_types:
+        dcgm_structs._dcgmCheckReturn(dcgm_structs.DCGM_ST_VER_MISMATCH)
+    config_values_array = count * config_types[version]
     c_config_values = config_values_array()
 
     for index in range(0, count):
-        c_config_values[index].version = dcgm_structs.dcgmDeviceConfig_version2
+        c_config_values[index].version = version
         c_config_values[index].gpuId = dcgmvalue.DCGM_INT32_BLANK
 
     ret = fn(dcgm_handle, group_id, reqCfgType,
@@ -552,6 +567,13 @@ def dcgmConfigGet(dcgm_handle, group_id, reqCfgType, count, status_handle):
 @ensure_byte_strings()
 def dcgmConfigEnforce(dcgm_handle, group_id, status_handle):
     fn = dcgmFP("dcgmConfigEnforce")
+    ret = fn(dcgm_handle, group_id, status_handle)
+    dcgm_structs._dcgmCheckReturn(ret)
+    return ret
+
+
+def dcgmConfigReset(dcgm_handle, group_id, status_handle):
+    fn = dcgmFP("dcgmConfigReset")
     ret = fn(dcgm_handle, group_id, status_handle)
     dcgm_structs._dcgmCheckReturn(ret)
     return ret
@@ -701,6 +723,20 @@ def dcgmPolicyImport(dcgm_handle, path):
     ret = fn(dcgm_handle, path)
     dcgm_structs._dcgmCheckReturn(ret)
     return ret
+
+
+@ensure_byte_strings()
+def dcgmPolicyImport_v2(dcgm_handle, path):
+    fn = dcgmFP("dcgmPolicyImport_v2")
+    parsedCount = c_uint(0)
+    skippedCount = c_uint(0)
+    ret = fn(dcgm_handle, path, byref(parsedCount), byref(skippedCount))
+    if ret != dcgm_structs.DCGM_ST_OK:
+        error = dcgm_structs.DCGMError(ret)
+        error.parsedCount = parsedCount.value
+        error.skippedCount = skippedCount.value
+        raise error
+    return ret, parsedCount.value, skippedCount.value
 
 
 @ensure_byte_strings()
@@ -1014,7 +1050,8 @@ def dcgmActionValidate_v2(
         dcgm_handle,
         runDiagInfo,
         runDiagVersion=dcgm_structs.dcgmRunDiag_version10):
-    if runDiagVersion == dcgm_structs.dcgmRunDiag_version7:
+    if runDiagVersion in (dcgm_structs.dcgmRunDiag_version7,
+                          dcgm_structs.dcgmRunDiag_version8):
         response = dcgm_structs.c_dcgmDiagResponse_v10()
         response.version = dcgm_structs.dcgmDiagResponse_version10
     else:
@@ -1097,11 +1134,17 @@ def dcgmWatchPidFields(
 
 
 @ensure_byte_strings()
-def dcgmGetPidInfo(dcgm_handle, groupId, pid):
+def dcgmGetPidInfo(dcgm_handle, groupId, pid, version=dcgm_structs.dcgmPidInfo_version2):
+    """Return legacy units by default, or base units with version3."""
     fn = dcgmFP("dcgmGetPidInfo")
-    pidInfo = dcgm_structs.c_dcgmPidInfo_v2()
+    if version == dcgm_structs.dcgmPidInfo_version2:
+        pidInfo = dcgm_structs.c_dcgmPidInfo_v2()
+    elif version == dcgm_structs.dcgmPidInfo_version3:
+        pidInfo = dcgm_structs.c_dcgmPidInfo_v3()
+    else:
+        raise dcgm_structs.DCGMError(dcgm_structs.DCGM_ST_VER_MISMATCH)
 
-    pidInfo.version = dcgm_structs.dcgmPidInfo_version2
+    pidInfo.version = version
     pidInfo.pid = pid
 
     ret = fn(dcgm_handle, groupId, byref(pidInfo))

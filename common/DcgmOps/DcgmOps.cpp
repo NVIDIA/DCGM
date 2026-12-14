@@ -479,6 +479,14 @@ dcgmReturn_t DcgmOps::dcgmPolicyImport(dcgmHandle_t pDcgmHandle, const char *pat
     return ::dcgmPolicyImport(pDcgmHandle, path);
 }
 
+dcgmReturn_t DcgmOps::dcgmPolicyImport_v2(dcgmHandle_t pDcgmHandle,
+                                          char const *path,
+                                          unsigned int *parsedCount,
+                                          unsigned int *skippedCount)
+{
+    return ::dcgmPolicyImport_v2(pDcgmHandle, path, parsedCount, skippedCount);
+}
+
 dcgmReturn_t DcgmOps::dcgmPolicyGetViolations(dcgmHandle_t pDcgmHandle,
                                               int64_t sinceTimestamp,
                                               dcgm_policy_violation_t *violations,

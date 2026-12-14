@@ -24,6 +24,14 @@ DCGM_ENTRY_POINT(dcgmInjectFieldValue,
                  gpuId,
                  pDcgmInjectFieldValue)
 
+DCGM_ENTRY_POINT(dcgmHealthClearXidHistory,
+                 tsapiEngineHealthClearXidHistory,
+                 (dcgmHandle_t pDcgmHandle, unsigned int const *gpuIds, unsigned int numGpuIds),
+                 "({} {}, {})",
+                 pDcgmHandle,
+                 gpuIds,
+                 numGpuIds)
+
 DCGM_ENTRY_POINT(dcgmGetCacheManagerFieldInfo,
                  tsapiEngineGetCacheManagerFieldInfo,
                  (dcgmHandle_t pDcgmHandle, dcgmCacheManagerFieldInfo_v4_t *fieldInfo),
@@ -341,6 +349,14 @@ DCGM_ENTRY_POINT(dcgmConfigEnforce,
                  groupId,
                  statusHandle)
 
+DCGM_ENTRY_POINT(dcgmConfigReset,
+                 tsapiEngineConfigReset,
+                 (dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t groupId, dcgmStatus_t statusHandle),
+                 "({} {} {})",
+                 pDcgmHandle,
+                 groupId,
+                 statusHandle)
+
 DCGM_ENTRY_POINT(dcgmVgpuConfigEnforce,
                  tsapiEngineVgpuConfigEnforce,
                  (dcgmHandle_t pDcgmHandle, dcgmGpuGrp_t groupId, dcgmStatus_t statusHandle),
@@ -529,6 +545,15 @@ DCGM_ENTRY_POINT(dcgmPolicyImport,
                  "({} {})",
                  pDcgmHandle,
                  path)
+
+DCGM_ENTRY_POINT(dcgmPolicyImport_v2,
+                 tsapiEnginePolicyImport_v2,
+                 (dcgmHandle_t pDcgmHandle, char const *path, unsigned int *parsedCount, unsigned int *skippedCount),
+                 "({} {} {} {})",
+                 pDcgmHandle,
+                 path,
+                 parsedCount,
+                 skippedCount)
 
 DCGM_ENTRY_POINT(
     dcgmPolicyGetViolations,
@@ -1039,13 +1064,6 @@ DCGM_ENTRY_POINT(dcgmInjectEntityFieldValueToNvml,
                  entityGroupId,
                  entityId,
                  pDcgmInjectFieldValue)
-
-DCGM_ENTRY_POINT(dcgmCreateNvmlInjectionGpu,
-                 tsapiCreateNvmlInjectionGpu,
-                 (dcgmHandle_t dcgmHandle, unsigned int index),
-                 "({} {})",
-                 dcgmHandle,
-                 index)
 
 #ifdef INJECTION_LIBRARY_AVAILABLE
 DCGM_ENTRY_POINT(dcgmInjectNvmlDevice,

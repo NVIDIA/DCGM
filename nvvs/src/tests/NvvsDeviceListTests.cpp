@@ -30,7 +30,7 @@ class UnitTestPlugin : public Plugin
 {
 public:
     explicit UnitTestPlugin(DcgmNs::DcgmOpsAnyUniquePtr dcgmOps)
-        : Plugin(dcgmOps.AsAnyPtr())
+        : Plugin(dcgmOps.AsAnyRef())
         , m_dcgmOpsUnique(std::move(dcgmOps))
     {}
 
@@ -75,7 +75,7 @@ private:
 class NvvsDeviceListTest : public NvvsDeviceList
 {
 public:
-    NvvsDeviceListTest(Plugin *plugin, DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle)
+    NvvsDeviceListTest(Plugin *plugin, DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle)
         : NvvsDeviceList(plugin, dcgmOps, handle)
     {}
 
@@ -92,13 +92,13 @@ struct NvvsDeviceListTestFixture
     NvvsDeviceListTestFixture()
         : mockDcgmOpsUnique(std::make_unique<DcgmNs::MockDcgmOps>())
         , mockDcgmOps(mockDcgmOpsUnique.get())
-        , dcgmOps(mockDcgmOps)
+        , dcgmOps(*mockDcgmOps)
         , plugin(std::move(mockDcgmOpsUnique))
     {}
 
     std::unique_ptr<DcgmNs::MockDcgmOps> mockDcgmOpsUnique;
     DcgmNs::MockDcgmOps *mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps;
+    DcgmNs::DcgmOpsAnyRef dcgmOps;
     UnitTestPlugin plugin;
 };
 

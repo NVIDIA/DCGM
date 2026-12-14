@@ -85,7 +85,7 @@ public:
         InitLogToHostengine(m_coreProxy.GetLoggerSeverity(BASE_LOGGER));
         LoggingSetHostEngineCallback((hostEngineAppenderCallbackFp_t)m_coreCallbacks.loggerfunc);
         char const *moduleName;
-        if (DCGM_ST_OK == m_dcgmOps->dcgmModuleIdToName(static_cast<dcgmModuleId_t>(moduleId), &moduleName))
+        if (DCGM_ST_OK == m_dcgmOps.dcgmModuleIdToName(static_cast<dcgmModuleId_t>(moduleId), &moduleName))
         {
             LoggingSetHostEngineComponentName(moduleName);
         }

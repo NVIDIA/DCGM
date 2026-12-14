@@ -23,7 +23,7 @@ except ImportError:
     logger = None
 
 g_latestDiagResponseVer = dcgm_structs.dcgmDiagResponse_version12
-g_latestRunDiagVer = dcgm_structs.dcgmRunDiag_version10
+g_latestRunDiagVer = dcgm_structs.dcgmRunDiag_version12
 
 
 class DcgmDiag:
@@ -31,8 +31,12 @@ class DcgmDiag:
     # Maps version codes to simple version values for range comparisons
     _versionMap = {
         dcgm_structs.dcgmRunDiag_version: 10,
+        dcgm_structs.dcgmRunDiag_version7: 7,
+        dcgm_structs.dcgmRunDiag_version8: 8,
+        dcgm_structs.dcgmRunDiag_version9: 9,
         dcgm_structs.dcgmRunDiag_version10: 10,
         dcgm_structs.dcgmRunDiag_version11: 11,
+        dcgm_structs.dcgmRunDiag_version12: 12,
     }
 
     def __init__(
@@ -43,7 +47,7 @@ class DcgmDiag:
             paramsStr='',
             ignoreErrorCodesStr='',
             verbose=True,
-            version=dcgm_structs.dcgmRunDiag_version10,
+            version=dcgm_structs.dcgmRunDiag_version12,
             timeout=0):
         # Make sure version is valid
         if version not in DcgmDiag._versionMap:
@@ -51,7 +55,22 @@ class DcgmDiag:
                 "'%s' is not a valid version for dcgmRunDiag." % version)
         self.version = version
 
-        self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_v10()
+        if self.version == dcgm_structs.dcgmRunDiag_version12:
+            self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_v12()
+        elif self.version in (dcgm_structs.dcgmRunDiag_version10,
+                              dcgm_structs.dcgmRunDiag_version11):
+            self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_v10()
+        elif self.version == dcgm_structs.dcgmRunDiag_version9:
+            self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_v9()
+        elif self.version == dcgm_structs.dcgmRunDiag_version8:
+            self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_v8()
+        elif self.version == dcgm_structs.dcgmRunDiag_version7:
+            self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_v7()
+        else:
+            if logger:
+                logger.info("Unexpected runDiag version " +
+                            self.version + " using RunDiag_t")
+            self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_t()
 
         self.runDiagInfo.flags = 0
         self.numTests = 0
@@ -130,8 +149,10 @@ class DcgmDiag:
             self.runDiagInfo.expectedNumEntities = self.expectedNumGpus
 
         if logger and logger.nvvs_trace_log_filename is not None:
-            self.SetDebugLogFile(os.path.basename(
-                logger.nvvs_trace_log_filename))
+            if self.version in (dcgm_structs.dcgmRunDiag_version11,
+                                dcgm_structs.dcgmRunDiag_version12):
+                self.SetDebugLogFile(os.path.basename(
+                    logger.nvvs_trace_log_filename))
             self.SetDebugLevel(5)  # Collect logs at highest level for nvvs.
 
     def SetVerbose(self, val):
@@ -154,6 +175,10 @@ class DcgmDiag:
 
     def AddParameter(self, parameterStr):
         maxTestParamsLen = dcgm_structs.DCGM_MAX_TEST_PARMS_LEN
+        if self.version == dcgm_structs.dcgmRunDiag_version8 or self.version == dcgm_structs.dcgmRunDiag_version9:
+            maxTestParamsLen = dcgm_structs.DCGM_MAX_TEST_PARMS_LEN_V2
+        elif self.version == dcgm_structs.dcgmRunDiag_version7:
+            maxTestParamsLen = dcgm_structs.DCGM_MAX_TEST_PARMS_LEN
         if len(parameterStr) >= maxTestParamsLen:
             err = 'DcgmDiag cannot add parameter \'%s\' because it exceeds max length %d.' % \
                   (parameterStr, maxTestParamsLen)
@@ -213,16 +238,28 @@ class DcgmDiag:
             self.runDiagInfo.flags &= ~dcgm_structs.DCGM_RUN_FLAGS_FAIL_EARLY
 
     def Execute(self, handle):
-        return dcgm_agent.dcgmActionValidate_v2(
-            handle, self.runDiagInfo, self.version)
+        return dcgm_agent.dcgmActionValidate_v2(handle, self.runDiagInfo, self.version)
 
     def SetStatsPath(self, statsPath):
-        if len(statsPath) >= dcgm_structs.DCGM_PATH_LEN:
-            err = "DcgmDiag cannot set statsPath '%s' because it exceeds max length %d." % (
-                statsPath, dcgm_structs.DCGM_PATH_LEN)
-            raise ValueError(err)
+        raise ValueError(
+            "SetStatsPath is no longer supported; use SetStatsFilename with a filename only")
 
-        self.runDiagInfo.statsPath = statsPath
+    def SetStatsFilename(self, statsFilename):
+        if self.version not in (dcgm_structs.dcgmRunDiag_version10,
+                                dcgm_structs.dcgmRunDiag_version11,
+                                dcgm_structs.dcgmRunDiag_version12):
+            raise ValueError(
+                "Statistics filenames require dcgmRunDiag version 10 or newer")
+        if (not statsFilename or len(statsFilename.encode('utf-8')) >= dcgm_structs.DCGM_PATH_LEN
+                or statsFilename.startswith(('.', '-')) or '..' in statsFilename
+                or any(ch not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.'
+                       for ch in statsFilename)):
+            raise ValueError(
+                "Statistics filename must be a basename under 128 bytes")
+        self.runDiagInfo = dcgm_structs.c_dcgmRunDiag_v12.from_buffer_copy(
+            self.runDiagInfo)
+        self.runDiagInfo.statsPrefix = statsFilename
+        self.version = dcgm_structs.dcgmRunDiag_version12
 
     def SetConfigFileContents(self, configFileContents):
         if len(configFileContents) >= dcgm_structs.DCGM_MAX_CONFIG_FILE_LEN:

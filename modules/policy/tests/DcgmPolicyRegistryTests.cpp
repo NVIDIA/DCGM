@@ -66,7 +66,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicy")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
                           DCGM_POLICY_CHANNEL_CONSOLE | DCGM_POLICY_CHANNEL_FILE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -93,7 +93,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicy")
                            0.0f,
                            80.0f,
                            DCGM_POLICY_OP_GT,
-                           { { DCGM_FE_GPU, 0 } },
+                           { { DCGM_FE_GPU, 0, "GPU-0" } },
                            DCGM_POLICY_CHANNEL_CONSOLE,
                            DCGM_POLICY_STATE_ENABLED,
                            10);
@@ -102,7 +102,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicy")
                            0.0f,
                            90.0f,
                            DCGM_POLICY_OP_LT,
-                           { { DCGM_FE_GPU, 1 } },
+                           { { DCGM_FE_GPU, 1, "GPU-1" } },
                            DCGM_POLICY_CHANNEL_FILE,
                            DCGM_POLICY_STATE_DISABLED,
                            5);
@@ -127,7 +127,7 @@ TEST_CASE("DcgmPolicyRegistry: RemovePolicy")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -148,7 +148,7 @@ TEST_CASE("DcgmPolicyRegistry: RemovePolicy")
                          0.0f,
                          0.0f,
                          DCGM_POLICY_OP_GT,
-                         { { DCGM_FE_GPU, 0 } },
+                         { { DCGM_FE_GPU, 0, "GPU-0" } },
                          DCGM_POLICY_CHANNEL_CONSOLE,
                          DCGM_POLICY_STATE_ENABLED,
                          10);
@@ -163,7 +163,7 @@ TEST_CASE("DcgmPolicyRegistry: RemovePolicy")
                           0.0f,
                           0.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -184,7 +184,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPolicyById")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -206,7 +206,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPolicyById")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -223,7 +223,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPolicyById")
                            0.0f,
                            80.0f,
                            DCGM_POLICY_OP_GT,
-                           { { DCGM_FE_GPU, 0 } },
+                           { { DCGM_FE_GPU, 0, "GPU-0" } },
                            DCGM_POLICY_CHANNEL_CONSOLE,
                            DCGM_POLICY_STATE_ENABLED,
                            10);
@@ -232,7 +232,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPolicyById")
                            0.0f,
                            90.0f,
                            DCGM_POLICY_OP_LT,
-                           { { DCGM_FE_GPU, 1 } },
+                           { { DCGM_FE_GPU, 1, "GPU-1" } },
                            DCGM_POLICY_CHANNEL_FILE,
                            DCGM_POLICY_STATE_ENABLED,
                            5);
@@ -241,7 +241,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPolicyById")
                            0.0f,
                            100.0f,
                            DCGM_POLICY_OP_EQ,
-                           { { DCGM_FE_GPU, 2 } },
+                           { { DCGM_FE_GPU, 2, "GPU-2" } },
                            DCGM_POLICY_CHANNEL_CALLBACK,
                            DCGM_POLICY_STATE_DISABLED,
                            15);
@@ -264,7 +264,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPolicyById")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -287,7 +287,7 @@ TEST_CASE("DcgmPolicyRegistry: GetAllPolicies")
                                       0.0f,
                                       80.0f,
                                       DCGM_POLICY_OP_GT,
-                                      { { DCGM_FE_GPU, 0 } },
+                                      { { DCGM_FE_GPU, 0, "GPU-0" } },
                                       DCGM_POLICY_CHANNEL_CONSOLE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       10));
@@ -296,7 +296,7 @@ TEST_CASE("DcgmPolicyRegistry: GetAllPolicies")
                                       0.0f,
                                       250.0f,
                                       DCGM_POLICY_OP_GT,
-                                      { { DCGM_FE_GPU, 1 } },
+                                      { { DCGM_FE_GPU, 1, "GPU-1" } },
                                       DCGM_POLICY_CHANNEL_FILE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       5));
@@ -305,7 +305,7 @@ TEST_CASE("DcgmPolicyRegistry: GetAllPolicies")
                                       0.0f,
                                       90.0f,
                                       DCGM_POLICY_OP_LT,
-                                      { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                                      { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
                                       DCGM_POLICY_CHANNEL_CALLBACK,
                                       DCGM_POLICY_STATE_DISABLED,
                                       15));
@@ -336,7 +336,7 @@ TEST_CASE("DcgmPolicyRegistry: GetAllPolicies")
                       0.0f,
                       80.0f,
                       DCGM_POLICY_OP_EQ,
-                      { { DCGM_FE_GPU, 0 } },
+                      { { DCGM_FE_GPU, 0, "GPU-0" } },
                       DCGM_POLICY_CHANNEL_CONSOLE,
                       DCGM_POLICY_STATE_ENABLED,
                       10);
@@ -345,7 +345,7 @@ TEST_CASE("DcgmPolicyRegistry: GetAllPolicies")
                       0.0f,
                       90.0f,
                       DCGM_POLICY_OP_GT,
-                      { { DCGM_FE_GPU, 1 } },
+                      { { DCGM_FE_GPU, 1, "GPU-1" } },
                       DCGM_POLICY_CHANNEL_FILE,
                       DCGM_POLICY_STATE_ENABLED,
                       5);
@@ -371,7 +371,7 @@ TEST_CASE("DcgmPolicyRegistry: RemoveAllPolicies")
                                       0.0f,
                                       80.0f,
                                       DCGM_POLICY_OP_EQ,
-                                      { { DCGM_FE_GPU, 0 } },
+                                      { { DCGM_FE_GPU, 0, "GPU-0" } },
                                       DCGM_POLICY_CHANNEL_CONSOLE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       10));
@@ -380,7 +380,7 @@ TEST_CASE("DcgmPolicyRegistry: RemoveAllPolicies")
                                       0.0f,
                                       90.0f,
                                       DCGM_POLICY_OP_GT,
-                                      { { DCGM_FE_GPU, 1 } },
+                                      { { DCGM_FE_GPU, 1, "GPU-1" } },
                                       DCGM_POLICY_CHANNEL_FILE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       5));
@@ -411,7 +411,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                             0.0f,
                             80.0f,
                             DCGM_POLICY_OP_GT,
-                            { { DCGM_FE_GPU, 0 } },
+                            { { DCGM_FE_GPU, 0, "GPU-0" } },
                             DCGM_POLICY_CHANNEL_CONSOLE,
                             DCGM_POLICY_STATE_ENABLED,
                             10);
@@ -422,7 +422,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                                0.0f,
                                95.0f,
                                DCGM_POLICY_OP_LT,
-                               { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                               { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
                                DCGM_POLICY_CHANNEL_FILE,
                                DCGM_POLICY_STATE_ENABLED,
                                20);
@@ -445,7 +445,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_EQ,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -461,7 +461,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                             0.0f,
                             80.0f,
                             DCGM_POLICY_OP_EQ,
-                            { { DCGM_FE_GPU, 0 } },
+                            { { DCGM_FE_GPU, 0, "GPU-0" } },
                             DCGM_POLICY_CHANNEL_CONSOLE,
                             DCGM_POLICY_STATE_ENABLED,
                             10);
@@ -470,7 +470,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                               0.0f,
                               90.0f,
                               DCGM_POLICY_OP_EQ,
-                              { { DCGM_FE_GPU, 0 } },
+                              { { DCGM_FE_GPU, 0, "GPU-0" } },
                               DCGM_POLICY_CHANNEL_CONSOLE,
                               DCGM_POLICY_STATE_ENABLED,
                               10);
@@ -494,7 +494,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                             0.0f,
                             80.0f,
                             DCGM_POLICY_OP_GT,
-                            { { DCGM_FE_GPU, 0 } },
+                            { { DCGM_FE_GPU, 0, "GPU-0" } },
                             DCGM_POLICY_CHANNEL_CONSOLE,
                             DCGM_POLICY_STATE_ENABLED,
                             0);
@@ -510,7 +510,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                                0.0f,
                                95.0f,
                                DCGM_POLICY_OP_LT,
-                               { { DCGM_FE_GPU, 1 } },
+                               { { DCGM_FE_GPU, 1, "GPU-1" } },
                                DCGM_POLICY_CHANNEL_FILE,
                                DCGM_POLICY_STATE_ENABLED,
                                20);
@@ -537,7 +537,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                             0.0f,
                             80.0f,
                             DCGM_POLICY_OP_GT,
-                            { { DCGM_FE_GPU, 0 } },
+                            { { DCGM_FE_GPU, 0, "GPU-0" } },
                             DCGM_POLICY_CHANNEL_CONSOLE,
                             DCGM_POLICY_STATE_ENABLED,
                             10);
@@ -549,7 +549,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                                0.0f,
                                95.0f,
                                DCGM_POLICY_OP_LT,
-                               { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                               { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
                                DCGM_POLICY_CHANNEL_FILE,
                                DCGM_POLICY_STATE_ENABLED,
                                20);
@@ -562,7 +562,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
         CHECK(registry.UpdatePolicyValue(fieldId, originalPid, 1.0f) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyThreshold(fieldId, originalPid, 1.0f) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyOperator(fieldId, originalPid, DCGM_POLICY_OP_EQ) == DCGM_ST_NO_DATA);
-        CHECK(registry.UpdatePolicyEntities(fieldId, originalPid, { { DCGM_FE_GPU, 0 } }) == DCGM_ST_NO_DATA);
+        CHECK(registry.UpdatePolicyEntities(fieldId, originalPid, { { DCGM_FE_GPU, 0, "GPU-0" } }) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyChannels(fieldId, originalPid, DCGM_POLICY_CHANNEL_CONSOLE) == DCGM_ST_NO_DATA);
         CHECK(registry.SetPolicyState(fieldId, originalPid, DCGM_POLICY_STATE_DISABLED) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyRateLimit(fieldId, originalPid, 5) == DCGM_ST_NO_DATA);
@@ -582,7 +582,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                             0.0f,
                             80.0f,
                             DCGM_POLICY_OP_GT,
-                            { { DCGM_FE_GPU, 0 } },
+                            { { DCGM_FE_GPU, 0, "GPU-0" } },
                             DCGM_POLICY_CHANNEL_CONSOLE,
                             DCGM_POLICY_STATE_ENABLED,
                             10);
@@ -594,7 +594,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                                0.0f,
                                80.0f,
                                DCGM_POLICY_OP_GT,
-                               { { DCGM_FE_GPU, 0 } },
+                               { { DCGM_FE_GPU, 0, "GPU-0" } },
                                DCGM_POLICY_CHANNEL_CONSOLE,
                                DCGM_POLICY_STATE_ENABLED,
                                10,
@@ -615,7 +615,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                             0.0f,
                             80.0f,
                             DCGM_POLICY_OP_GT,
-                            { { DCGM_FE_GPU, 0 } },
+                            { { DCGM_FE_GPU, 0, "GPU-0" } },
                             DCGM_POLICY_CHANNEL_CONSOLE,
                             DCGM_POLICY_STATE_ENABLED,
                             10);
@@ -626,7 +626,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                          0.0f,
                          11.0f,
                          DCGM_POLICY_OP_LT,
-                         { { DCGM_FE_GPU, 1 } },
+                         { { DCGM_FE_GPU, 1, "GPU-1" } },
                          DCGM_POLICY_CHANNEL_FILE,
                          DCGM_POLICY_STATE_ENABLED,
                          5);
@@ -635,7 +635,7 @@ TEST_CASE("DcgmPolicyRegistry: ReplacePoliciesForField")
                           0.0f,
                           22.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 2 } },
+                          { { DCGM_FE_GPU, 2, "GPU-2" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_DISABLED,
                           7);
@@ -659,7 +659,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -681,7 +681,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -703,7 +703,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -725,19 +725,22 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
         uint64_t const pid = policy.GetPolicyId();
         registry.AddPolicy(policy);
 
-        std::vector<dcgmGroupEntityPair_t> newEntities
-            = { { DCGM_FE_GPU, 2 }, { DCGM_FE_GPU, 3 }, { DCGM_FE_GPU, 4 }, { DCGM_FE_GPU, 5 } };
+        std::vector<DcgmPolicyEntity> newEntities = { { DCGM_FE_GPU, 2, "GPU-2" },
+                                                      { DCGM_FE_GPU, 3, "GPU-3" },
+                                                      { DCGM_FE_GPU, 4, "GPU-4" },
+                                                      { DCGM_FE_GPU, 5, "GPU-5" } };
         REQUIRE(registry.UpdatePolicyEntities(fieldId, pid, newEntities) == DCGM_ST_OK);
         auto stored = GetPoliciesForField(registry, fieldId);
         REQUIRE(stored[0].GetEntities().size() == newEntities.size());
         REQUIRE(stored[0].GetEntities()[0].entityId == newEntities[0].entityId);
+        REQUIRE(stored[0].GetEntities()[0].componentUuid == newEntities[0].componentUuid);
         REQUIRE(stored[0].IsEnabled() == true); // unchanged
     }
 
@@ -750,7 +753,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -773,7 +776,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -795,7 +798,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -818,7 +821,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                          0.0f,
                          0.0f,
                          DCGM_POLICY_OP_GT,
-                         { { DCGM_FE_GPU, 0 } },
+                         { { DCGM_FE_GPU, 0, "GPU-0" } },
                          DCGM_POLICY_CHANNEL_CONSOLE,
                          DCGM_POLICY_STATE_ENABLED,
                          10);
@@ -829,7 +832,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
         CHECK(registry.UpdatePolicyValue(missingFieldId, dummy.GetPolicyId(), 75.0f) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyThreshold(missingFieldId, dummy.GetPolicyId(), 90.0f) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyOperator(missingFieldId, dummy.GetPolicyId(), DCGM_POLICY_OP_EQ) == DCGM_ST_NO_DATA);
-        CHECK(registry.UpdatePolicyEntities(missingFieldId, dummy.GetPolicyId(), { { DCGM_FE_GPU, 0 } })
+        CHECK(registry.UpdatePolicyEntities(missingFieldId, dummy.GetPolicyId(), { { DCGM_FE_GPU, 0, "GPU-0" } })
               == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyChannels(missingFieldId, dummy.GetPolicyId(), DCGM_POLICY_CHANNEL_CONSOLE)
               == DCGM_ST_NO_DATA);
@@ -841,7 +844,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
         CHECK(registry.UpdatePolicyValue(fieldId, stalePid, 75.0f) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyThreshold(fieldId, stalePid, 90.0f) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyOperator(fieldId, stalePid, DCGM_POLICY_OP_EQ) == DCGM_ST_NO_DATA);
-        CHECK(registry.UpdatePolicyEntities(fieldId, stalePid, { { DCGM_FE_GPU, 0 } }) == DCGM_ST_NO_DATA);
+        CHECK(registry.UpdatePolicyEntities(fieldId, stalePid, { { DCGM_FE_GPU, 0, "GPU-0" } }) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyChannels(fieldId, stalePid, DCGM_POLICY_CHANNEL_CONSOLE) == DCGM_ST_NO_DATA);
         CHECK(registry.SetPolicyState(fieldId, stalePid, DCGM_POLICY_STATE_ENABLED) == DCGM_ST_NO_DATA);
         CHECK(registry.UpdatePolicyRateLimit(fieldId, stalePid, 10) == DCGM_ST_NO_DATA);
@@ -856,7 +859,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -941,7 +944,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0,
                           80.0,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           0);
@@ -955,6 +958,32 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
         CHECK(stored[0].GetViolationCount() == 2);
     }
 
+    SECTION("ClearEntityRuntimeState preserves other entity rate limits")
+    {
+        unsigned short const fieldId = 150;
+        DcgmPolicyRegistry registry;
+        DcgmPolicy policy(fieldId,
+                          "rate-limited",
+                          0.0,
+                          80.0,
+                          DCGM_POLICY_OP_GT,
+                          { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
+                          DCGM_POLICY_CHANNEL_CONSOLE,
+                          DCGM_POLICY_STATE_ENABLED,
+                          10);
+        REQUIRE(registry.AddPolicy(policy) == DCGM_ST_OK);
+
+        REQUIRE(registry.RecordViolation(CreateViolation(policy, { DCGM_FE_GPU, 0 }, 1000000)) == DCGM_ST_OK);
+        REQUIRE(registry.RecordViolation(CreateViolation(policy, { DCGM_FE_GPU, 1 }, 1000000)) == DCGM_ST_OK);
+        CHECK(registry.RecordViolation(CreateViolation(policy, { DCGM_FE_GPU, 0 }, 1000001)) == DCGM_ST_NO_DATA);
+        CHECK(registry.RecordViolation(CreateViolation(policy, { DCGM_FE_GPU, 1 }, 1000001)) == DCGM_ST_NO_DATA);
+
+        registry.ClearEntityRuntimeState(fieldId, { DCGM_FE_GPU, 0 });
+
+        CHECK(registry.RecordViolation(CreateViolation(policy, { DCGM_FE_GPU, 0 }, 1000001)) == DCGM_ST_OK);
+        CHECK(registry.RecordViolation(CreateViolation(policy, { DCGM_FE_GPU, 1 }, 1000001)) == DCGM_ST_NO_DATA);
+    }
+
     SECTION("Granular updates preserve violation history")
     {
         unsigned short const fieldId = 150;
@@ -964,7 +993,7 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           0);
@@ -1006,7 +1035,8 @@ TEST_CASE("DcgmPolicyRegistry: Granular Updates")
         REQUIRE(after[0].GetPolicyId() == originalPolicyId);
         REQUIRE(after[0].GetCreatedAt() == originalCreatedAt);
 
-        REQUIRE(registry.UpdatePolicyEntities(fieldId, originalPolicyId, { { DCGM_FE_GPU, 1 }, { DCGM_FE_GPU, 2 } })
+        REQUIRE(registry.UpdatePolicyEntities(
+                    fieldId, originalPolicyId, { { DCGM_FE_GPU, 1, "GPU-1" }, { DCGM_FE_GPU, 2, "GPU-2" } })
                 == DCGM_ST_OK);
         after = GetPoliciesForField(registry, fieldId);
         REQUIRE(after[0].GetViolationCount() == 2);
@@ -1049,7 +1079,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        80.0f,
                        DCGM_POLICY_OP_GT,
-                       { { DCGM_FE_GPU, 0 } },
+                       { { DCGM_FE_GPU, 0, "GPU-0" } },
                        DCGM_POLICY_CHANNEL_CONSOLE,
                        DCGM_POLICY_STATE_ENABLED,
                        10),
@@ -1058,7 +1088,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        250.0f,
                        DCGM_POLICY_OP_GT,
-                       { { DCGM_FE_GPU, 1 } },
+                       { { DCGM_FE_GPU, 1, "GPU-1" } },
                        DCGM_POLICY_CHANNEL_FILE,
                        DCGM_POLICY_STATE_ENABLED,
                        5),
@@ -1067,7 +1097,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        90.0f,
                        DCGM_POLICY_OP_LT,
-                       { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } },
+                       { { DCGM_FE_GPU, 0, "GPU-0" }, { DCGM_FE_GPU, 1, "GPU-1" } },
                        DCGM_POLICY_CHANNEL_CALLBACK,
                        DCGM_POLICY_STATE_DISABLED,
                        15),
@@ -1088,7 +1118,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                             0.0f,
                             80.0f,
                             DCGM_POLICY_OP_GT,
-                            { { DCGM_FE_GPU, 0 } },
+                            { { DCGM_FE_GPU, 0, "GPU-0" } },
                             DCGM_POLICY_CHANNEL_CONSOLE,
                             DCGM_POLICY_STATE_ENABLED,
                             10);
@@ -1102,7 +1132,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        99.0f,
                        DCGM_POLICY_OP_LT,
-                       { { DCGM_FE_GPU, 1 } },
+                       { { DCGM_FE_GPU, 1, "GPU-1" } },
                        DCGM_POLICY_CHANNEL_FILE,
                        DCGM_POLICY_STATE_DISABLED,
                        5),
@@ -1111,7 +1141,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        250.0f,
                        DCGM_POLICY_OP_GT,
-                       { { DCGM_FE_GPU, 2 } },
+                       { { DCGM_FE_GPU, 2, "GPU-2" } },
                        DCGM_POLICY_CHANNEL_FILE,
                        DCGM_POLICY_STATE_ENABLED,
                        5),
@@ -1140,7 +1170,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        80.0f,
                        DCGM_POLICY_OP_GT,
-                       { { DCGM_FE_GPU, 0 } },
+                       { { DCGM_FE_GPU, 0, "GPU-0" } },
                        DCGM_POLICY_CHANNEL_CONSOLE,
                        DCGM_POLICY_STATE_ENABLED,
                        10),
@@ -1149,7 +1179,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        90.0f,
                        DCGM_POLICY_OP_LT,
-                       { { DCGM_FE_GPU, 1 } },
+                       { { DCGM_FE_GPU, 1, "GPU-1" } },
                        DCGM_POLICY_CHANNEL_FILE,
                        DCGM_POLICY_STATE_DISABLED,
                        5),
@@ -1158,7 +1188,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        70.0f,
                        DCGM_POLICY_OP_EQ,
-                       { { DCGM_FE_GPU, 2 } },
+                       { { DCGM_FE_GPU, 2, "GPU-2" } },
                        DCGM_POLICY_CHANNEL_CALLBACK,
                        DCGM_POLICY_STATE_ENABLED,
                        15),
@@ -1178,7 +1208,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                                       0.0f,
                                       80.0f,
                                       DCGM_POLICY_OP_GT,
-                                      { { DCGM_FE_GPU, 0 } },
+                                      { { DCGM_FE_GPU, 0, "GPU-0" } },
                                       DCGM_POLICY_CHANNEL_CONSOLE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       10));
@@ -1196,7 +1226,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                                       0.0f,
                                       80.0f,
                                       DCGM_POLICY_OP_GT,
-                                      { { DCGM_FE_GPU, 0 } },
+                                      { { DCGM_FE_GPU, 0, "GPU-0" } },
                                       DCGM_POLICY_CHANNEL_CONSOLE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       10));
@@ -1205,7 +1235,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                                       0.0f,
                                       90.0f,
                                       DCGM_POLICY_OP_GT,
-                                      { { DCGM_FE_GPU, 1 } },
+                                      { { DCGM_FE_GPU, 1, "GPU-1" } },
                                       DCGM_POLICY_CHANNEL_FILE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       5));
@@ -1216,7 +1246,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        70.0f,
                        DCGM_POLICY_OP_LT,
-                       { { DCGM_FE_GPU, 2 } },
+                       { { DCGM_FE_GPU, 2, "GPU-2" } },
                        DCGM_POLICY_CHANNEL_CALLBACK,
                        DCGM_POLICY_STATE_ENABLED,
                        20),
@@ -1225,7 +1255,7 @@ TEST_CASE("DcgmPolicyRegistry: AddPolicies")
                        0.0f,
                        60.0f,
                        DCGM_POLICY_OP_EQ,
-                       { { DCGM_FE_GPU, 3 } },
+                       { { DCGM_FE_GPU, 3, "GPU-3" } },
                        DCGM_POLICY_CHANNEL_CONSOLE,
                        DCGM_POLICY_STATE_DISABLED,
                        30),
@@ -1262,7 +1292,7 @@ TEST_CASE("DcgmPolicyRegistry: HasPolicy")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -1293,7 +1323,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPoliciesForField")
                           0.0f,
                           80.0f,
                           DCGM_POLICY_OP_GT,
-                          { { DCGM_FE_GPU, 0 } },
+                          { { DCGM_FE_GPU, 0, "GPU-0" } },
                           DCGM_POLICY_CHANNEL_CONSOLE,
                           DCGM_POLICY_STATE_ENABLED,
                           10);
@@ -1312,7 +1342,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPoliciesForField")
                                       0.0f,
                                       80.0f,
                                       DCGM_POLICY_OP_GT,
-                                      { { DCGM_FE_GPU, 0 } },
+                                      { { DCGM_FE_GPU, 0, "GPU-0" } },
                                       DCGM_POLICY_CHANNEL_CONSOLE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       10));
@@ -1321,7 +1351,7 @@ TEST_CASE("DcgmPolicyRegistry: GetPoliciesForField")
                                       0.0f,
                                       90.0f,
                                       DCGM_POLICY_OP_LT,
-                                      { { DCGM_FE_GPU, 1 } },
+                                      { { DCGM_FE_GPU, 1, "GPU-1" } },
                                       DCGM_POLICY_CHANNEL_FILE,
                                       DCGM_POLICY_STATE_ENABLED,
                                       5));

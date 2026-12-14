@@ -22,7 +22,7 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 
 /*****************************************************************************
@@ -35,7 +35,7 @@
 class VersionInfo : public Command
 {
 public:
-    VersionInfo(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    VersionInfo(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     /*****************************************************************************

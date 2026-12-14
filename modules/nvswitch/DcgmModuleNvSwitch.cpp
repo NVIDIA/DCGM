@@ -395,7 +395,7 @@ dcgmReturn_t DcgmModuleNvSwitch::ProcessGetEntityIds(dcgm_nvswitch_msg_get_entit
 /*****************************************************************************/
 dcgmReturn_t DcgmModuleNvSwitch::ProcessWatchField(WatchFieldMessage msg)
 {
-    if (msg->numFieldIds >= NVSWITCH_MSG_MAX_WATCH_FIELD_IDS)
+    if (msg->numFieldIds > NVSWITCH_MSG_MAX_WATCH_FIELD_IDS)
     {
         DCGM_LOG_ERROR << "Invalid numFieldIds";
         return DCGM_ST_BADPARAM;

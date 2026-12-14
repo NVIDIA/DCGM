@@ -48,12 +48,12 @@ int main(int argc, char **argv)
     {
         CudaOps cudaOps;
         CublasOps cublasOps;
-        auto cudaWorkerFactory = std::make_unique<CudaWorkerThreadFactory>(&cudaOps, &cublasOps);
+        auto cudaWorkerFactory = std::make_unique<CudaWorkerThreadFactory>(cudaOps, cublasOps);
 
         DcgmProfTester dpt(std::make_unique<DcgmNs::ProfTester::DistributedCudaContextRuntimeFactory>(),
                            std::move(cudaWorkerFactory),
                            std::make_unique<DcgmNs::DcgmOps>(),
-                           &cudaOps);
+                           cudaOps);
 
         dcgmReturn_t dcgmReturn;
 

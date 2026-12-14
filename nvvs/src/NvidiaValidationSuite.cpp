@@ -28,12 +28,11 @@
 
 #include <DcgmBuildInfo.hpp>
 #include <DcgmLogging.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmStringHelpers.h>
 #include <DcgmUtilities.h>
 #include <HangDetectHandler.h>
 #include <HangDetectMonitor.h>
-#include <boost/process.hpp>
 #include <cstdlib>
 #include <dcgm_fields.h>
 #include <dcgm_structs_internal.h>
@@ -52,7 +51,7 @@
 using namespace DcgmNs::Nvvs;
 
 /*****************************************************************************/
-NvidiaValidationSuite::NvidiaValidationSuite(NvvsCommon *nvvsCommon, DcgmHandle dcgmHandle, DcgmSystem dcgmSystem)
+NvidiaValidationSuite::NvidiaValidationSuite(NvvsCommon &nvvsCommon, DcgmHandle dcgmHandle, DcgmSystem dcgmSystem)
     : logInit(false)
     , m_nvvsCommon(nvvsCommon)
     , m_dcgmOps()
@@ -105,7 +104,7 @@ void NvidiaValidationSuite::CheckDriverVersion()
     dcgmDeviceAttributes_t deviceAttr;
 
     memset(&deviceAttr, 0, sizeof(deviceAttr));
-    deviceAttr.version = dcgmDeviceAttributes_version3;
+    deviceAttr.version = dcgmDeviceAttributes_version4;
     dcgmReturn_t ret   = m_dcgmSystem.GetDeviceAttributes(0, deviceAttr);
     unsigned int count = 0;
     std::stringstream additionalMsg;
@@ -113,7 +112,7 @@ void NvidiaValidationSuite::CheckDriverVersion()
     // Attempt re-connecting if we have trouble with our initial interaction with the hostengine.
     for (count = 0; count < 3 && ret == DCGM_ST_CONNECTION_NOT_VALID; ++count)
     {
-        dcgmReturn_t connectionRet = m_dcgmHandle.ConnectToDcgm(m_nvvsCommon->dcgmHostname);
+        dcgmReturn_t connectionRet = m_dcgmHandle.ConnectToDcgm(m_nvvsCommon.dcgmHostname);
         if (connectionRet == DCGM_ST_OK)
         {
             ret = m_dcgmSystem.GetDeviceAttributes(0, deviceAttr);
@@ -185,10 +184,10 @@ namespace
  * CUDA 12.8 and later support enumerating multiple GPUs while MIG mode is enabled on a GPU.
  * Uses the CUDA driver version reported by DCGM (same encoding as @ref DcgmSystem::GetCudaMajorVersion).
  */
-bool CudaDriverSupportsMigMultiGpuEnumeration(DcgmSystemBase *dcgmSystem)
+bool CudaDriverSupportsMigMultiGpuEnumeration(DcgmSystemBase &dcgmSystem)
 {
-    unsigned int const major = dcgmSystem->GetCudaMajorVersion();
-    unsigned int const minor = dcgmSystem->GetCudaMinorVersion();
+    unsigned int const major = dcgmSystem.GetCudaMajorVersion();
+    unsigned int const minor = dcgmSystem.GetCudaMinorVersion();
     if (major == 0)
     {
         /* Version unavailable; retain the pre-12.8 restriction. */
@@ -234,7 +233,7 @@ std::string NvidiaValidationSuite::BuildCommonGpusList(std::vector<unsigned int>
                    " CUDA needs to execute on a compute instance if MIG is enabled.";
         }
 
-        if (isMigModeEnabled && numGpus > 1 && !CudaDriverSupportsMigMultiGpuEnumeration(&m_dcgmSystem))
+        if (isMigModeEnabled && numGpus > 1 && !CudaDriverSupportsMigMultiGpuEnumeration(m_dcgmSystem))
         {
             // CUDA before 12.8 does not support enumerating GPUs with MIG mode enabled
             std::stringstream buf;
@@ -269,7 +268,7 @@ std::string NvidiaValidationSuite::BuildCommonGpusList(std::vector<unsigned int>
         return errorStr;
     }
 
-    if (isMigModeEnabled && !gpuIndices.empty() && !CudaDriverSupportsMigMultiGpuEnumeration(&m_dcgmSystem))
+    if (isMigModeEnabled && !gpuIndices.empty() && !CudaDriverSupportsMigMultiGpuEnumeration(m_dcgmSystem))
     {
         // We know there's at most 1 GPU because we fail above if there's more than one (CUDA < 12.8)
         std::stringstream val;
@@ -332,11 +331,6 @@ std::string NvidiaValidationSuite::BuildCudaVisibleDevicesString(std::vector<uns
 
     // Join UUIDs with commas - no leading or trailing commas
     return fmt::format("{}", fmt::join(uuids, ","));
-}
-
-bool NvidiaValidationSuite::ShouldIncludeRistInLevelRun(std::optional<std::string> const &configuredPath)
-{
-    return configuredPath.has_value() && !configuredPath->empty();
 }
 
 /*****************************************************************************/
@@ -416,13 +410,54 @@ public:
 } // namespace
 
 /*****************************************************************************/
+void NvidiaValidationSuite::LoadErrorThresholds()
+{
+    auto const filePath = m_nvvsCommon.errorThresholds.GetThresholdsFilePath();
+    if (!filePath)
+    {
+        throw std::runtime_error("Failed to get the path of the DCGM error-threshold YAML file.");
+    }
+
+    if (auto const ret = m_nvvsCommon.errorThresholds.Load(*filePath); ret != DCGM_ST_OK)
+    {
+        throw std::runtime_error(
+            fmt::format("Unable to load the DCGM error-threshold YAML file '{}': {}", *filePath, errorString(ret)));
+    }
+
+    for (auto const name : c_requiredThresholds)
+    {
+        if (!m_nvvsCommon.errorThresholds.GetThresholdByName(name).has_value())
+        {
+            throw std::runtime_error(
+                fmt::format("The DCGM error-threshold YAML file '{}' is missing the '{}' threshold.", *filePath, name));
+        }
+    }
+
+    if (m_errorThresholdsChecksum.empty())
+    {
+        log_info("No error-threshold checksum was passed. Skipping the comparison.");
+        return;
+    }
+
+    if (auto const &computedChecksum = m_nvvsCommon.errorThresholds.GetChecksum();
+        computedChecksum != m_errorThresholdsChecksum)
+    {
+        throw std::runtime_error(
+            fmt::format("The DCGM error-threshold YAML file '{}' does not match the passed checksum. "
+                        "Expected '{}' but computed '{}'.",
+                        *filePath,
+                        m_errorThresholdsChecksum,
+                        computedChecksum));
+    }
+}
+
 std::string NvidiaValidationSuite::Go(int argc, char *argv[])
 {
     std::vector<unsigned int> gpuIndices;
     auto const beginInit = std::chrono::steady_clock::now();
 
     processCommandLine(argc, argv);
-    if (m_nvvsCommon->quietMode)
+    if (m_nvvsCommon.quietMode)
     {
         std::cout.setstate(std::ios::failbit);
     }
@@ -454,18 +489,18 @@ std::string NvidiaValidationSuite::Go(int argc, char *argv[])
 
     parser = new ConfigFileParser_v2(m_nvvsCommon, "", fwcfg);
 
-    dcgmReturn_t ret = m_dcgmHandle.ConnectToDcgm(m_nvvsCommon->dcgmHostname);
+    dcgmReturn_t ret = m_dcgmHandle.ConnectToDcgm(m_nvvsCommon.dcgmHostname);
     if (ret != DCGM_ST_OK)
     {
         std::stringstream buf;
         buf << "Unable to connect to DCGM: " << m_dcgmHandle.GetLastError();
         return buf.str();
     }
-    m_dcgmSystem = DcgmSystem(&m_dcgmOps, m_dcgmHandle.GetHandle());
+    m_dcgmSystem = DcgmSystem(m_dcgmOps, m_dcgmHandle.GetHandle());
 
     if (configFile.size() > 0)
         parser->setConfigFile(configFile);
-    if (!parser->Init() && !m_nvvsCommon->configless)
+    if (!parser->Init() && !m_nvvsCommon.configless)
     {
         std::ostringstream out;
         out << std::endl << "Unable to open config file ";
@@ -483,7 +518,7 @@ std::string NvidiaValidationSuite::Go(int argc, char *argv[])
             log_warning(out.str());
 
             // Force to true if we couldn't open a config file
-            m_nvvsCommon->configless = true;
+            m_nvvsCommon.configless = true;
         }
     }
 
@@ -565,19 +600,19 @@ std::string NvidiaValidationSuite::Go(int argc, char *argv[])
     SetCudaVisibleDevicesForTesting(gpuIndices);
 
     errorString = ParseIgnoreErrorCodesString(
-        m_nvvsCommon->ignoreErrorCodesString, m_nvvsCommon->parsedIgnoreErrorCodes, gpuIndices);
+        m_nvvsCommon.ignoreErrorCodesString, m_nvvsCommon.parsedIgnoreErrorCodes, gpuIndices);
     if (!errorString.empty())
     {
         return errorString;
     }
 
     std::optional<NvvsHangDetectHandler> handler;
-    if (!m_nvvsCommon->hangDetectDisable)
+    if (!m_nvvsCommon.hangDetectDisable)
     {
         handler.emplace();
         m_detector           = std::make_unique<HangDetect>();
-        auto const expirySec = (m_nvvsCommon->hangDetectExpirySec == 0) ? DEFAULT_HANG_DETECT_EXPIRY_SEC
-                                                                        : m_nvvsCommon->hangDetectExpirySec;
+        auto const expirySec = (m_nvvsCommon.hangDetectExpirySec == 0) ? DEFAULT_HANG_DETECT_EXPIRY_SEC
+                                                                       : m_nvvsCommon.hangDetectExpirySec;
         m_monitor            = std::make_unique<HangDetectMonitor>(
             *m_detector, std::chrono::seconds(DEFAULT_HANG_DETECT_CHECK_INTERVAL), std::chrono::seconds(expirySec));
         m_monitor->SetHangDetectedHandler(&(handler.value()));
@@ -587,12 +622,12 @@ std::string NvidiaValidationSuite::Go(int argc, char *argv[])
         log_debug("HangDetectMonitor: Disabled");
     }
 
-    m_tf = new TestFramework(entitySets, &m_dcgmOps, m_nvvsCommon, &m_dcgmHandle, &m_dcgmSystem);
+    m_tf = new TestFramework(entitySets, m_dcgmOps, m_nvvsCommon, m_dcgmHandle, m_dcgmSystem);
     m_tf->loadPlugins(m_monitor.get());
-    if (auto ret = m_tf->SetDiagResponseVersion(m_nvvsCommon->diagResponseVersion); ret != DCGM_ST_OK)
+    if (auto ret = m_tf->SetDiagResponseVersion(m_nvvsCommon.diagResponseVersion); ret != DCGM_ST_OK)
     {
         std::string const errMsg
-            = fmt::format("failed to set version [{}], err: [{}].", m_nvvsCommon->diagResponseVersion, ret);
+            = fmt::format("failed to set version [{}], err: [{}].", m_nvvsCommon.diagResponseVersion, ret);
         log_error(errMsg);
         std::cerr << errMsg << std::endl;
         return errMsg;
@@ -614,9 +649,11 @@ std::string NvidiaValidationSuite::Go(int argc, char *argv[])
         return "";
     }
 
+    LoadErrorThresholds();
+
     // Capture whether explicit EUD-only was requested before DistributeTests erases desiredTest
-    m_nvvsCommon->isEudOnly
-        = (m_nvvsCommon->desiredTest.size() == 1) && m_nvvsCommon->desiredTest.contains(EUD_PLUGIN_NAME);
+    m_nvvsCommon.isEudOnly
+        = (m_nvvsCommon.desiredTest.size() == 1) && m_nvvsCommon.desiredTest.contains(EUD_PLUGIN_NAME);
 
     DistributeTests(entitySets);
 
@@ -665,7 +702,7 @@ void NvidiaValidationSuite::ValidateSubtestParameters()
 
     m_pv.Initialize(parms);
 
-    InitializeParameters(m_nvvsCommon->parmsString, m_pv);
+    InitializeParameters(m_nvvsCommon.parmsString, m_pv);
 }
 
 /*****************************************************************************/
@@ -711,7 +748,7 @@ void NvidiaValidationSuite::EnumerateAllVisibleGpus()
 
     for (size_t i = 0; i < gpuIds.size(); i++)
     {
-        std::unique_ptr<Gpu> gpu { new Gpu(gpuIds[i], &m_dcgmOps, &m_dcgmHandle, &m_dcgmSystem) };
+        std::unique_ptr<Gpu> gpu { new Gpu(gpuIds[i], m_dcgmOps, m_dcgmHandle, m_dcgmSystem) };
         if ((ret = gpu->Init()) != DCGM_ST_OK)
         {
             buf << "Unable to initialize GPU " << gpuIds[i] << ": " << m_dcgmHandle.RetToString(ret);
@@ -742,9 +779,9 @@ void NvidiaValidationSuite::EnumerateAllVisibleGpus()
         std::string gpuBrand = gpu->getDeviceBrandAsString();
         uint64_t gpuArch     = gpu->getDeviceArchitecture();
 
-        if (!m_nvvsCommon->fakegpusString.empty())
+        if (!m_nvvsCommon.fakegpusString.empty())
         {
-            log_debug("attempting to use fake gpus: {}", m_nvvsCommon->fakegpusString.c_str());
+            log_debug("attempting to use fake gpus: {}", m_nvvsCommon.fakegpusString.c_str());
             DcgmEntityStatus_t status;
             m_dcgmSystem.GetGpuStatus(gpuIds[i], &status);
             gpu->setDeviceEntityStatus(status);
@@ -818,7 +855,7 @@ void NvidiaValidationSuite::EnumerateAllVisibleGpus()
 /*****************************************************************************/
 void NvidiaValidationSuite::overrideParameters(TestParameters *tp, const std::string &lowerCaseTestName)
 {
-    OverwriteTestParamtersIfAny(tp, lowerCaseTestName, m_nvvsCommon->parms);
+    OverwriteTestParamtersIfAny(tp, lowerCaseTestName, m_nvvsCommon.parms);
 }
 
 void NvidiaValidationSuite::InitializeAndCheckGpuObjs(GpuSet *gpuSet)
@@ -863,7 +900,8 @@ namespace
 bool IsEudDependentPackageTest(std::string const &testName)
 {
     auto const transformedTestName = ParameterValidator::TransformTestName(testName);
-    return transformedTestName == EUD_PLUGIN_NAME || transformedTestName == CPU_EUD_TEST_NAME;
+    return transformedTestName == EUD_PLUGIN_NAME || transformedTestName == CPU_EUD_TEST_NAME
+           || transformedTestName == NIC_EUD_PLUGIN_NAME;
 }
 
 bool IsCpuSdcDependentPackageTest(std::string const &testName)
@@ -905,7 +943,7 @@ void NvidiaValidationSuite::ThrowTestNotFoundExecption() const
     std::vector<std::string> eudDependentPackageTests;
     std::vector<std::string> cpuSdcDependentPackageTests;
 
-    for (auto const &requestedTestName : m_nvvsCommon->desiredTest)
+    for (auto const &requestedTestName : m_nvvsCommon.desiredTest)
     {
         bool foundInTestVect = false;
 
@@ -973,6 +1011,7 @@ void NvidiaValidationSuite::ThrowTestNotFoundExecption() const
 // take our entity sets vector and fill in the appropriate GPU objects that match that set
 void NvidiaValidationSuite::DistributeTests(std::vector<std::unique_ptr<EntitySet>> &entitySets)
 {
+    auto const testCategories = m_tf->GetTestCategories();
     std::unordered_set<std::string> foundSuites;
     bool anyTestAssigned = false;
 
@@ -987,8 +1026,8 @@ void NvidiaValidationSuite::DistributeTests(std::vector<std::unique_ptr<EntitySe
 
         // go through the vector of tests requested and try to match them with an actual test.
         // push a warning if no match found
-        for (auto requestedTestNameIt = m_nvvsCommon->desiredTest.begin();
-             requestedTestNameIt != m_nvvsCommon->desiredTest.end();)
+        for (auto requestedTestNameIt = m_nvvsCommon.desiredTest.begin();
+             requestedTestNameIt != m_nvvsCommon.desiredTest.end();)
         {
             bool found                           = false;
             bool foundSuite                      = false;
@@ -1047,28 +1086,23 @@ void NvidiaValidationSuite::DistributeTests(std::vector<std::unique_ptr<EntitySe
                 /*
                  * When diag module runs EUD with enabled service-account, the EUD is the only test in the command line.
                  */
-                if (first_pass == true && compareTestName != "eud")
+                if (first_pass == true && compareTestName != EUD_PLUGIN_NAME && compareTestName != NIC_EUD_PLUGIN_NAME)
                 {
                     found      = FillTestVectors(NVVS_SUITE_CUSTOM, Test::NVVS_CLASS_SOFTWARE, entitySet.get());
                     first_pass = false;
                 }
-                std::map<std::string, std::vector<Test *>> testCategories = m_tf->GetTestCategories();
-                std::map<std::string, std::vector<Test *>>::iterator it   = testCategories.find(requestedTestName);
+                auto const it = testCategories.find(requestedTestName);
 
+                std::vector<std::string> selectedTestNames { requestedTestName };
                 if (it != testCategories.end())
                 {
-                    // Add each test from the list
-                    for (size_t i = 0; i < testCategories[requestedTestName].size(); i++)
+                    selectedTestNames.clear();
+                    for (auto const *test : it->second)
                     {
-                        if (testCategories[requestedTestName][i]->GetTargetEntityGroup() != entitySet->GetEntityGroup())
-                        {
-                            continue;
-                        }
-                        found = true;
-                        entitySet->AddTestObject(CUSTOM_TEST_OBJS, testCategories[requestedTestName][i]);
+                        selectedTestNames.push_back(test->GetTestName());
                     }
                 }
-                else // now check individual tests
+                for (auto const &selectedTestName : selectedTestNames)
                 {
                     for (std::vector<Test *>::iterator testIt = testVect.begin(); testIt != testVect.end(); ++testIt)
                     {
@@ -1076,7 +1110,7 @@ void NvidiaValidationSuite::DistributeTests(std::vector<std::unique_ptr<EntitySe
                         std::string compareTestName = (*testIt)->GetTestName();
                         std::transform(
                             compareTestName.begin(), compareTestName.end(), compareTestName.begin(), ::tolower);
-                        std::string compareRequestedName = m_tf->GetCompareName(requestedTestName);
+                        std::string compareRequestedName = m_tf->GetCompareName(selectedTestName);
 
                         if (compareTestName == compareRequestedName
                             && (*testIt)->GetTargetEntityGroup() == entitySet->GetEntityGroup())
@@ -1093,15 +1127,15 @@ void NvidiaValidationSuite::DistributeTests(std::vector<std::unique_ptr<EntitySe
                                     compareRequestedName, gpuSet->GetGpuObjs()[0]->getDeviceId(), tp);
                             }
 
-                            if (m_nvvsCommon->parms.size() > 0)
+                            if (m_nvvsCommon.parms.size() > 0)
                             {
                                 overrideParameters(tp, compareRequestedName);
                             }
 
                             tp->AddString(PS_PLUGIN_NAME, (*testIt)->GetPluginName());
                             tp->AddString(PS_TEST_NAME, (*testIt)->GetTestName());
-                            tp->AddDouble(PS_LOGFILE_TYPE, (double)m_nvvsCommon->logFileType);
-                            if (m_nvvsCommon->genericMode)
+                            tp->AddDouble(PS_LOGFILE_TYPE, (double)m_nvvsCommon.logFileType);
+                            if (m_nvvsCommon.genericMode)
                             {
                                 tp->AddString(PS_USE_GENERIC_MODE, "True");
                             }
@@ -1127,7 +1161,7 @@ void NvidiaValidationSuite::DistributeTests(std::vector<std::unique_ptr<EntitySe
                 }
                 else
                 {
-                    requestedTestNameIt = m_nvvsCommon->desiredTest.erase(requestedTestNameIt);
+                    requestedTestNameIt = m_nvvsCommon.desiredTest.erase(requestedTestNameIt);
                 }
             }
             else
@@ -1139,12 +1173,12 @@ void NvidiaValidationSuite::DistributeTests(std::vector<std::unique_ptr<EntitySe
 
     for (auto const &suite : foundSuites)
     {
-        m_nvvsCommon->desiredTest.erase(suite);
+        m_nvvsCommon.desiredTest.erase(suite);
     }
 
-    if (!m_nvvsCommon->desiredTest.empty())
+    if (!m_nvvsCommon.desiredTest.empty())
     {
-        if (!anyTestAssigned || !m_nvvsCommon->rerunAsRoot)
+        if (!anyTestAssigned || !m_nvvsCommon.rerunAsRoot)
         {
             ThrowTestNotFoundExecption();
         }
@@ -1185,18 +1219,12 @@ bool NvidiaValidationSuite::FillTestVectors(suiteNames_enum suite, Test::testCla
                 {
                     testNames.push_back(EUD_PLUGIN_NAME);
                     testNames.push_back(CPU_EUD_TEST_NAME);
+                    testNames.push_back(NIC_EUD_PLUGIN_NAME);
                 }
                 testNames.push_back(CPU_SDC_PLUGIN_NAME);
                 testNames.push_back(NVBANDWIDTH_PLUGIN_NAME);
                 testNames.push_back(NCCL_TESTS_PLUGIN_NAME);
-                namespace tp = boost::this_process;
-                auto env     = tp::environment();
-                auto envPath = env.find(DCGM_RIST_BIN_PATH_ENV);
-                if (ShouldIncludeRistInLevelRun(envPath == env.end() ? std::nullopt
-                                                                     : std::make_optional(envPath->to_string())))
-                {
-                    testNames.push_back(RIST_PLUGIN_NAME);
-                }
+                testNames.push_back(RIST_PLUGIN_NAME);
             }
             if (suite >= NVVS_SUITE_XLONG)
             {
@@ -1257,15 +1285,15 @@ bool NvidiaValidationSuite::FillTestVectors(suiteNames_enum suite, Test::testCla
                     m_allowlist->GetDefaultsByDeviceId(*it, gpuSet->GetGpuObjs()[0]->getDeviceId(), tp);
                 }
 
-                if (m_nvvsCommon->parms.size() > 0)
+                if (m_nvvsCommon.parms.size() > 0)
                     overrideParameters(tp, *it);
             }
 
             tp->AddString(PS_PLUGIN_NAME, (*testIt)->GetPluginName());
             tp->AddString(PS_TEST_NAME, (*it));
-            tp->AddDouble(PS_LOGFILE_TYPE, (double)m_nvvsCommon->logFileType);
+            tp->AddDouble(PS_LOGFILE_TYPE, (double)m_nvvsCommon.logFileType);
             tp->AddDouble(PS_SUITE_LEVEL, (double)suite);
-            if (m_nvvsCommon->genericMode)
+            if (m_nvvsCommon.genericMode)
             {
                 tp->AddString(PS_USE_GENERIC_MODE, "True");
             }
@@ -1451,8 +1479,8 @@ void NvidiaValidationSuite::InitializeParameters(const std::string &parms, const
                     throw std::runtime_error(buf.str());
                 }
 
-                std::string requestedName                    = m_tf->GetCompareName(testName);
-                m_nvvsCommon->parms[requestedName][parmName] = std::move(parmValue);
+                std::string requestedName                   = m_tf->GetCompareName(testName);
+                m_nvvsCommon.parms[requestedName][parmName] = std::move(parmValue);
             }
             else
             {
@@ -1472,7 +1500,7 @@ void NvidiaValidationSuite::InitializeParameters(const std::string &parms, const
                     if (parmValue.empty() || TestParameters::bool_string_to_bool(parmValue))
                     {
                         log_debug("User requested that supporting plugins use generic mode.");
-                        m_nvvsCommon->genericMode = true;
+                        m_nvvsCommon.genericMode = true;
                     }
                 }
                 else
@@ -1578,6 +1606,14 @@ void NvidiaValidationSuite::processCommandLine(int argc, char *argv[])
             "",
             "",
             cmd);
+        TCLAP::ValueArg<std::string> statsPrefixArg(
+            "",
+            "stats-prefix",
+            "Filename prefix for plugin statistics; plugin names and format extensions are appended.",
+            false,
+            "",
+            "prefix",
+            cmd);
         TCLAP::ValueArg<std::string> statsPathArg(
             "",
             "statspath",
@@ -1593,6 +1629,8 @@ void NvidiaValidationSuite::processCommandLine(int argc, char *argv[])
                                            "",
                                            "parameters to set for tests",
                                            cmd);
+        TCLAP::ValueArg<unsigned int> matrixSeed(
+            "", "matrix-seed", "Default diagnostic matrix seed supplied by hostengine.", false, 10, "seed", cmd);
         TCLAP::ValueArg<std::string> dcgmHost(
             "", "dcgmHostname", "Specify the hostname where DCGM is running.", false, "", "DCGM hostname", cmd);
         TCLAP::ValueArg<std::string> throttleMask("",
@@ -1708,6 +1746,15 @@ void NvidiaValidationSuite::processCommandLine(int argc, char *argv[])
                                                           "hang detect expiry",
                                                           cmd);
 
+        TCLAP::ValueArg<std::string> errorThresholdsChecksum("",
+                                                             "error-thresholds-checksum",
+                                                             "The checksum to verify the error-threshold YAML "
+                                                             "file against.",
+                                                             false,
+                                                             "",
+                                                             "checksum",
+                                                             cmd);
+
         cmd.parse(argc, argv);
 
         configFileArg = configArg.getValue();
@@ -1716,36 +1763,56 @@ void NvidiaValidationSuite::processCommandLine(int argc, char *argv[])
             configFile = std::move(configFileArg);
         }
 
-        listGpus                             = listGpusArg.getValue();
-        listTests                            = listTestsArg.getValue();
-        m_nvvsCommon->verbose                = verboseArg.getValue();
-        m_nvvsCommon->pluginPath             = pluginPathArg.getValue();
-        m_nvvsCommon->parse                  = parseArg.getValue();
-        m_nvvsCommon->quietMode              = quietModeArg.getValue();
-        m_nvvsCommon->configless             = configLessArg.getValue();
-        m_nvvsCommon->fakegpusString         = fakeGpusArg.getValue();
-        m_nvvsCommon->statsOnlyOnFail        = statsOnFailArg.getValue();
-        m_nvvsCommon->indexString            = indexArg.getValue();
-        m_nvvsCommon->parmsString            = parms.getValue();
-        m_nvvsCommon->dcgmHostname           = dcgmHost.getValue();
-        m_nvvsCommon->currentIteration       = currentIteration.getValue();
-        m_nvvsCommon->totalIterations        = totalIterations.getValue();
-        m_nvvsCommon->entityIds              = entityIds.getValue();
-        m_nvvsCommon->channelFd              = channelFd.getValue();
-        m_nvvsCommon->diagResponseVersion    = responseVersion.getValue();
-        m_nvvsCommon->rerunAsRoot            = rerunAsRoot.isSet();
-        m_nvvsCommon->ignoreErrorCodesString = ignoreErrorCodes.getValue();
-        m_nvvsCommon->SetStatsPath(statsPathArg.getValue());
-        m_nvvsCommon->hangDetectDisable   = hangDetectDisable.isSet();
-        m_nvvsCommon->hangDetectExpirySec = hangDetectExpirySec.getValue();
+        listGpus                     = listGpusArg.getValue();
+        listTests                    = listTestsArg.getValue();
+        m_nvvsCommon.verbose         = verboseArg.getValue();
+        m_nvvsCommon.pluginPath      = pluginPathArg.getValue();
+        m_nvvsCommon.parse           = parseArg.getValue();
+        m_nvvsCommon.quietMode       = quietModeArg.getValue();
+        m_nvvsCommon.configless      = configLessArg.getValue();
+        m_nvvsCommon.fakegpusString  = fakeGpusArg.getValue();
+        m_nvvsCommon.statsOnlyOnFail = statsOnFailArg.getValue();
+        m_nvvsCommon.indexString     = indexArg.getValue();
+        m_nvvsCommon.parmsString     = parms.getValue();
+        m_nvvsCommon.matrixSeed      = matrixSeed.getValue();
+        m_nvvsCommon.dcgmHostname    = dcgmHost.getValue();
+
+        if (m_nvvsCommon.dcgmHostname.empty())
+        {
+            // Connect back to the host engine that started us, which need not
+            // be at the default address.
+            if (char const *parentHostEngine = std::getenv(DCGM_PARENT_HOSTENGINE_ADDRESS_VAR_NAME);
+                parentHostEngine != nullptr)
+            {
+                m_nvvsCommon.dcgmHostname = parentHostEngine;
+            }
+        }
+        m_nvvsCommon.currentIteration       = currentIteration.getValue();
+        m_nvvsCommon.totalIterations        = totalIterations.getValue();
+        m_nvvsCommon.entityIds              = entityIds.getValue();
+        m_nvvsCommon.channelFd              = channelFd.getValue();
+        m_nvvsCommon.diagResponseVersion    = responseVersion.getValue();
+        m_nvvsCommon.rerunAsRoot            = rerunAsRoot.isSet();
+        m_nvvsCommon.ignoreErrorCodesString = ignoreErrorCodes.getValue();
+        m_nvvsCommon.SetStatsPath(statsPathArg.getValue());
+        if (statsPrefixArg.isSet())
+        {
+            if (!DcgmNs::IsValidDiagFilename(statsPrefixArg.getValue()))
+            {
+                throw TCLAP::CmdLineParseException("stats-prefix must be a basename under 128 characters");
+            }
+            m_nvvsCommon.statsPrefix = statsPrefixArg.getValue();
+        }
+        m_nvvsCommon.hangDetectDisable   = hangDetectDisable.isSet();
+        m_nvvsCommon.hangDetectExpirySec = hangDetectExpirySec.getValue();
 
         if (listGpus || listTests)
-            m_nvvsCommon->configless = true;
+            m_nvvsCommon.configless = true;
 
-        if (m_nvvsCommon->desiredTest.size() > 0)
-            m_nvvsCommon->configless = true;
+        if (m_nvvsCommon.desiredTest.size() > 0)
+            m_nvvsCommon.configless = true;
 
-        initializeDesiredTests(specificTestArg.getValue(), *m_nvvsCommon);
+        initializeDesiredTests(specificTestArg.getValue(), m_nvvsCommon);
 
         debugFile = GetLogFilenameFromArgAndEnv(
             debugFileArg.getValue(), NVVS_LOGGING_DEFAULT_NVVS_LOGFILE, NVVS_ENV_LOG_PREFIX);
@@ -1768,7 +1835,7 @@ void NvidiaValidationSuite::processCommandLine(int argc, char *argv[])
             std::string reasonStr = clocksEventMask.getValue();
             // Make reasonStr lower case for parsing
             std::transform(reasonStr.begin(), reasonStr.end(), reasonStr.begin(), ::tolower);
-            m_nvvsCommon->clocksEventIgnoreMask = GetClocksEventIgnoreReasonMaskFromString(std::move(reasonStr));
+            m_nvvsCommon.clocksEventIgnoreMask = GetClocksEventIgnoreReasonMaskFromString(std::move(reasonStr));
         }
         // Set bitmask for ignoring user specified clocks reasons (deprecated)
         else if (throttleMask.isSet())
@@ -1776,16 +1843,16 @@ void NvidiaValidationSuite::processCommandLine(int argc, char *argv[])
             std::string reasonStr = throttleMask.getValue();
             // Make reasonStr lower case for parsing
             std::transform(reasonStr.begin(), reasonStr.end(), reasonStr.begin(), ::tolower);
-            m_nvvsCommon->clocksEventIgnoreMask = GetClocksEventIgnoreReasonMaskFromString(std::move(reasonStr));
+            m_nvvsCommon.clocksEventIgnoreMask = GetClocksEventIgnoreReasonMaskFromString(std::move(reasonStr));
         }
 
         // Enable early failure checks if requested
         if (failEarly.isSet())
         {
-            m_nvvsCommon->failEarly = true;
+            m_nvvsCommon.failEarly = true;
             if (failCheckInterval.isSet())
             {
-                m_nvvsCommon->failCheckInterval = failCheckInterval.getValue();
+                m_nvvsCommon.failCheckInterval = failCheckInterval.getValue();
             }
         }
 
@@ -1796,13 +1863,15 @@ void NvidiaValidationSuite::processCommandLine(int argc, char *argv[])
             // Revert to default values when users input too fast (100 ms) /slow (60 s) watch frequency
             if (watchFrequencyVal < 100000 || watchFrequencyVal > 60000000)
             {
-                m_nvvsCommon->watchFrequency = DEFAULT_WATCH_FREQUENCY_IN_MICROSECONDS;
+                m_nvvsCommon.watchFrequency = DEFAULT_WATCH_FREQUENCY_IN_MICROSECONDS;
             }
             else
             {
-                m_nvvsCommon->watchFrequency = watchFrequencyVal;
+                m_nvvsCommon.watchFrequency = watchFrequencyVal;
             }
         }
+
+        m_errorThresholdsChecksum = errorThresholdsChecksum.getValue();
     }
     catch (TCLAP::ArgException &e)
     {

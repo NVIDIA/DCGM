@@ -1,4 +1,4 @@
-# Copyright (c) 2023, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2023-2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
 # test the policy manager for DCGM
 
 import test_utils
+from test_globals import DCGM_ALT_PORT_A
 
 from tests.test_configmanager import helper_dcgm_error_code_propagation
 from tests.test_configmanager import helper_dcgm_verify_sync_boost_multi_gpu
@@ -102,7 +103,7 @@ def test_dcgm_default_status_handler(handle, gpuIds):
 @skip_test_if_no_dcgm_nvml()
 @test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
 @test_utils.run_with_standalone_host_engine(
-    20, "127.0.0.1:5545", ["--port", "5545"])
+    20, f"127.0.0.1:{DCGM_ALT_PORT_A}", ["--port", str(DCGM_ALT_PORT_A)])
 @test_utils.run_with_nvml_injected_gpus()
 @test_utils.run_only_with_nvml()
 def test_dcgm_port_standalone(handle, gpuIds):

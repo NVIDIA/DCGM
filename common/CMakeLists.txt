@@ -18,6 +18,7 @@ add_subdirectory(CudaWorker)
 add_subdirectory(CudaOps)
 add_subdirectory(DcgmOps)
 add_subdirectory(DcgmThread)
+add_subdirectory(ErrorThresholds)
 add_subdirectory(FileHandle)
 add_subdirectory(mock)
 add_subdirectory(serialize)
@@ -43,7 +44,9 @@ target_link_libraries(common_interface INTERFACE
 target_sources(dcgm_logging PRIVATE
     DcgmLogging.cpp
     DcgmLogging.h
-    DcgmLoggingImpl.h)
+    DcgmLoggingImpl.h
+    LogHelpers.cpp
+    LogHelpers.h)
 
 target_link_libraries(dcgm_logging PUBLIC
     common_interface
@@ -83,7 +86,6 @@ target_sources(dcgm_common PRIVATE
     DcgmChildProcessManager.cpp
     DcgmFvBuffer.cpp
     DcgmFvBuffer.h
-    DcgmGPUHardwareLimits.h
     DcgmGroupEntityPairHelpers.h
     DcgmPolicyRequest.cpp
     DcgmPolicyRequest.h
@@ -120,6 +122,7 @@ target_sources(dcgm_common PRIVATE
     MigIdParser.hpp
     PermissionCheck.cpp
     PermissionCheck.hpp
+    PciBusId.hpp
     Semaphore.hpp
     Task.hpp
     TaskRunner.hpp

@@ -24,14 +24,17 @@ variable "ARCHITECTURES" {
 }
 
 variable "BASE_IMAGE" {
-  default = "ubuntu:24.04"
+  default = "ubuntu:26.04"
 }
+
 
 variable "GIT_COMMIT" {
   default = "unspecified"
 }
 
 variable "GIT_REFERENCE" {}
+
+variable "JOBS" {}
 
 variable "REGISTRIES" {
   type = list(string)
@@ -43,6 +46,9 @@ variable "TAG" {
 }
 
 target "common-host-software" {
+  args = {
+    JOBS = JOBS
+  }
   context = "container-images/common-host-software"
   contexts = {
     base_image = "docker-image://${BASE_IMAGE}"
@@ -52,6 +58,7 @@ target "common-host-software" {
 target "toolchain" {
   args = {
     ARCHITECTURE = "${architecture}"
+    JOBS = JOBS
   }
   context = "container-images/toolchain"
   contexts = {
@@ -68,6 +75,9 @@ target "toolchain" {
 }
 
 target "dcgmbuild" {
+  args = {
+    JOBS = JOBS
+  }
   context = "container-images/dcgmbuild"
   contexts = {
     toolchain = "target:toolchain-${architecture}"

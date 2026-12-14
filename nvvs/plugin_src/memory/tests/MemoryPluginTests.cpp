@@ -16,9 +16,9 @@
 #include "dcgm_fields.h"
 #include <catch2/catch_all.hpp>
 
-#include <CudaCommonAnyPtr.hpp>
+#include <CudaCommonAnyRef.hpp>
 #include <CudaCommonAnyUniquePtr.hpp>
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <Defer.hpp>
 #include <L1TagCuda.h>
@@ -28,6 +28,7 @@
 #include <MockDcgmOps.h>
 #include <NvvsCommon.h>
 #include <PluginInterface.h>
+#include <ScopedAtomic.hpp>
 #include <ScopedEnvVars.hpp>
 #include <UniquePtrUtil.h>
 #include <memory_plugin.h>
@@ -43,10 +44,10 @@ struct MemoryPluginTestFixture
     DcgmNs::MockDcgmOps *mockDcgmOps                       = mockDcgmOpsUnique.get();
     std::unique_ptr<MockCudaOps> mockCudaOpsUnique         = std::make_unique<MockCudaOps>();
     MockCudaOps *mockCudaOps                               = mockCudaOpsUnique.get();
-    CudaOpsAnyPtr cudaOpsPtr { mockCudaOps };
+    CudaOpsAnyRef cudaOpsPtr { *mockCudaOps };
     std::unique_ptr<MockCudaCommon> mockCudaCommonUnique = std::make_unique<MockCudaCommon>();
     MockCudaCommon *mockCudaCommon                       = mockCudaCommonUnique.get();
-    CudaCommonAnyPtr cudaCommonPtr { mockCudaCommon };
+    CudaCommonAnyRef cudaCommonPtr { *mockCudaCommon };
     NvvsCommon nvvsCommon;
     std::unique_ptr<Memory> memory;
 
@@ -56,7 +57,7 @@ struct MemoryPluginTestFixture
                                           std::move(mockDcgmOpsUnique),
                                           std::move(mockCudaOpsUnique),
                                           std::move(mockCudaCommonUnique),
-                                          &nvvsCommon);
+                                          nvvsCommon);
     }
 };
 } // namespace
@@ -101,11 +102,11 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "mem_init")
     mem_globals_t memGlobals(*memory,
                              nullptr,
                              0,
-                             mockDcgmOps,
+                             *mockDcgmOps,
                              entityList->entities[1].entity.entityId,
                              cudaOpsPtr,
                              cudaCommonPtr,
-                             &nvvsCommon);
+                             nvvsCommon);
 
     mockCudaOps->cuInitResult = CUDA_ERROR_INVALID_DEVICE;
     memory->InitializeForEntityList(memory->GetMemoryTestName(), *entityList);
@@ -137,11 +138,11 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_CUD
     mem_globals_t memGlobals(*memory,
                              nullptr,
                              0,
-                             mockDcgmOps,
+                             *mockDcgmOps,
                              entityList->entities[1].entity.entityId,
                              cudaOpsPtr,
                              cudaCommonPtr,
-                             &nvvsCommon);
+                             nvvsCommon);
 
     // AddError is only called when CUDA_VISIBLE_DEVICES is set
     ScopedEnvVars envVars("CUDA_VISIBLE_DEVICES", "0,1,2,3");
@@ -192,10 +193,10 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_ECC
                        memory.get(),
                        nullptr,
                        42,
-                       mockDcgmOps,
+                       *mockDcgmOps,
                        cudaOpsPtr,
                        cudaCommonPtr,
-                       &nvvsCommon)
+                       nvvsCommon)
             == 1);
 
     auto pEntityResults                    = MakeUniqueZero<dcgmDiagEntityResults_v2>();
@@ -249,10 +250,10 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_CUD
                        memory.get(),
                        &tp,
                        42,
-                       mockDcgmOps,
+                       *mockDcgmOps,
                        cudaOpsPtr,
                        cudaCommonPtr,
-                       &nvvsCommon)
+                       nvvsCommon)
             == 1);
 
     auto pEntityResults                    = MakeUniqueZero<dcgmDiagEntityResults_v2>();
@@ -290,10 +291,10 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_ECC
                        memory.get(),
                        nullptr,
                        42,
-                       mockDcgmOps,
+                       *mockDcgmOps,
                        cudaOpsPtr,
                        cudaCommonPtr,
-                       &nvvsCommon)
+                       nvvsCommon)
             == 1);
 
     auto pEntityResults                    = MakeUniqueZero<dcgmDiagEntityResults_v2>();
@@ -349,10 +350,10 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_MEM
                        memory.get(),
                        &tp,
                        42,
-                       mockDcgmOps,
+                       *mockDcgmOps,
                        cudaOpsPtr,
                        cudaCommonPtr,
-                       &nvvsCommon)
+                       nvvsCommon)
             == 1);
 
     auto pEntityResults                    = MakeUniqueZero<dcgmDiagEntityResults_v2>();
@@ -377,6 +378,27 @@ public:
     using L1TagCuda::SetGpuIndex;
 };
 
+SCENARIO_METHOD(MemoryPluginTestFixture, "Memory: external cancellation bypasses telemetry and memory kernels")
+{
+    ScopedAtomic stopGuard(main_should_stop, 1);
+    auto entities                = std::make_unique<dcgmDiagPluginEntityList_v1>();
+    entities->numEntities        = 1;
+    entities->entities[0].entity = { DCGM_FE_GPU, 1 };
+    InitializeMemory(static_cast<dcgmHandle_t>(42));
+    memory->InitializeForEntityList(memory->GetMemoryTestName(), *entities);
+    TestParameters parameters;
+    parameters.AddDouble(MEMORY_STR_MIN_ALLOCATION_PERCENTAGE, 75.0);
+    parameters.AddDouble(MEMORY_STR_MAX_FREE_MEMORY_MB, 0.0);
+    mem_globals_t globals(*memory, &parameters, 42, *mockDcgmOps, 1, cudaOpsPtr, cudaCommonPtr, nvvsCommon);
+    mockCudaOps->cuMemGetInfoFree     = 1024 * 1024;
+    mockCudaOps->cuMemGetInfoTotal    = 1024 * 1024;
+    mockCudaOps->cuLaunchKernelResult = CUDA_ERROR_ECC_UNCORRECTABLE;
+
+    CHECK(runTestDeviceMemory(&globals) == NVVS_RESULT_PASS);
+    CHECK(memory->GetErrors(memory->GetMemoryTestName()).empty());
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::ExternalCancellation));
+}
+
 TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_MEMORY_ALLOC")
 {
     unsigned int gpuCount    = 4;
@@ -398,7 +420,7 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_MEM
         TestParameters tp;
         tp.AddString(MEMORY_STR_MIN_ALLOCATION_PERCENTAGE, "75");
         tp.AddDouble(MEMORY_STR_MAX_FREE_MEMORY_MB, 0.0);
-        mem_globals_t memGlobals(*memory, &tp, 42, mockDcgmOps, targetGpuId, cudaOpsPtr, cudaCommonPtr, &nvvsCommon);
+        mem_globals_t memGlobals(*memory, &tp, 42, *mockDcgmOps, targetGpuId, cudaOpsPtr, cudaCommonPtr, nvvsCommon);
 
         // cuMemAlloc_v2 always returns OOM, causing allocation to shrink below targetAllocation
         mockCudaOps->cuMemGetInfoFree  = 1024 * 1024 * 1024;
@@ -429,7 +451,7 @@ TEST_CASE_METHOD(MemoryPluginTestFixture, "Memory: negative test for DCGM_FR_MEM
     SECTION("L1TagCuda::AllocDeviceMem path")
     {
         TestParameters tp;
-        mem_globals_t memGlobals(*memory, &tp, 42, mockDcgmOps, targetGpuId, cudaOpsPtr, cudaCommonPtr, &nvvsCommon);
+        mem_globals_t memGlobals(*memory, &tp, 42, *mockDcgmOps, targetGpuId, cudaOpsPtr, cudaCommonPtr, nvvsCommon);
         L1TagCudaTest ltc(memory.get(), &tp, &memGlobals);
         ltc.SetGpuIndex(targetGpuId);
 

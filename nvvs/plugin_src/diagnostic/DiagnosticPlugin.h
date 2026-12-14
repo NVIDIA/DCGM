@@ -16,7 +16,7 @@
 #define DIAGNOSTICPLUGIN_H
 
 #include "CudaCommon.h"
-#include "CudaCommonAnyPtr.hpp"
+#include "CudaCommonAnyRef.hpp"
 #include "CudaCommonAnyUniquePtr.hpp"
 #include "DcgmError.h"
 #include "DcgmRecorder.h"
@@ -54,8 +54,8 @@ class GpuBurnDevice : public PluginDevice
 {
 public:
     CUcontext cuContext {};
-    CublasOpsAnyPtr cublasOps;
-    GpuBurnDevice(DcgmNs::DcgmOpsAnyPtr dcgmOps, CudaOpsAnyPtr cudaOps, CublasOpsAnyPtr cublasOps)
+    CublasOpsAnyRef cublasOps;
+    GpuBurnDevice(DcgmNs::DcgmOpsAnyRef dcgmOps, CudaOpsAnyRef cudaOps, CublasOpsAnyRef cublasOps)
         : PluginDevice(dcgmOps, cudaOps)
         , cublasOps(cublasOps)
     {}
@@ -64,29 +64,29 @@ public:
                   unsigned int ndi,
                   const char *pciBusId,
                   Plugin *p,
-                  DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                  DcgmNs::DcgmOpsAnyRef dcgmOps,
                   dcgmHandle_t handle,
-                  CudaOpsAnyPtr cudaOps,
-                  CublasOpsAnyPtr cublasOps,
-                  CudaCommonAnyPtr cudaCommon)
+                  CudaOpsAnyRef cudaOps,
+                  CublasOpsAnyRef cublasOps,
+                  CudaCommonAnyRef cudaCommon)
         : PluginDevice(testName, ndi, pciBusId, p, dcgmOps, handle, cudaOps)
         , cublasOps(cublasOps)
     {
         char buf[256]           = { 0 };
         const char *errorString = NULL;
 
-        CUresult cuSt = cudaOps->cuInit(0);
+        CUresult cuSt = cudaOps.cuInit(0);
         if (cuSt)
         {
             DcgmError d { gpuId };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cuInit");
-            cudaOps->cuGetErrorString(cuSt, &errorString);
+            cudaOps.cuGetErrorString(cuSt, &errorString);
             if (errorString != NULL)
             {
                 d.AddDetail(fmt::format(": '{}' ({}){}. {}",
                                         errorString,
                                         static_cast<int>(cuSt),
-                                        cudaCommon->GetAdditionalCuInitDetail(cuSt),
+                                        cudaCommon.GetAdditionalCuInitDetail(cuSt),
                                         RUN_CUDA_KERNEL_REC));
             }
             else
@@ -98,16 +98,16 @@ public:
 
         /* Initialize the runtime implicitly so we can grab its context */
         log_debug("Attaching to cuda device index {}", cudaDeviceIdx);
-        cudaOps->cudaSetDevice(cudaDeviceIdx);
-        cudaOps->cudaFree(0);
+        cudaOps.cudaSetDevice(cudaDeviceIdx);
+        cudaOps.cudaFree(0);
 
         /* Grab the runtime's context */
-        cuSt = cudaOps->cuCtxGetCurrent(&cuContext);
+        cuSt = cudaOps.cuCtxGetCurrent(&cuContext);
         if (cuSt)
         {
             DcgmError d { gpuId };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cuCtxGetCurrent");
-            cudaOps->cuGetErrorString(cuSt, &errorString);
+            cudaOps.cuGetErrorString(cuSt, &errorString);
             if (errorString != NULL)
             {
                 snprintf(buf, sizeof(buf), ": '%s' (%d) for GPU %u", errorString, static_cast<int>(cuSt), gpuId);
@@ -118,12 +118,12 @@ public:
         else if (cuContext == NULL)
         {
             // Clean up resources before context creation
-            cudaError_t cudaResult = cudaOps->cudaDeviceReset();
+            cudaError_t cudaResult = cudaOps.cudaDeviceReset();
             if (cudaResult != cudaSuccess)
             {
                 DcgmError d { gpuId };
                 DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cudaDeviceReset");
-                errorString = cudaOps->cudaGetErrorString(cudaResult);
+                errorString = cudaOps.cudaGetErrorString(cudaResult);
                 if (errorString != NULL)
                 {
                     snprintf(
@@ -134,14 +134,14 @@ public:
             }
 
             // cuCtxGetCurrent doesn't return an error if there's no context, so check and attempt to create one
-            cuSt = cudaOps->cuCtxCreate_v2(&cuContext, 0, cudaDeviceIdx);
+            cuSt = cudaOps.cuCtxCreate_v2(&cuContext, 0, cudaDeviceIdx);
 
             if (cuSt != CUDA_SUCCESS)
             {
                 DcgmError d { gpuId };
                 DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cuCtxCreate_v2");
 
-                cudaOps->cuGetErrorString(cuSt, &errorString);
+                cudaOps.cuGetErrorString(cuSt, &errorString);
                 if (errorString != NULL)
                 {
                     snprintf(buf,
@@ -181,7 +181,7 @@ public:
                   CudaOpsAnyUniquePtr cudaOps,
                   CublasOpsAnyUniquePtr cublasOps,
                   CudaCommonAnyUniquePtr cudaCommon,
-                  NvvsCommon *nvvsCommon);
+                  NvvsCommon &nvvsCommon);
     ~GpuBurnPlugin();
 
     /*************************************************************************/
@@ -203,6 +203,8 @@ public:
     int32_t SetPrecisionFromString(bool supportsDoubles);
 
     std::string GetDiagnosticTestName() const;
+
+    static double constexpr DefaultUseMemoryPcnt { 0.9 };
 
     bool AlwaysUseTensor() const
     {
@@ -461,21 +463,23 @@ protected:
     double m_gflopsTolerancePcnt; /* % of mean gflops below which an error is reported */
     int32_t m_precision;          /* bitmap for what precision we should use (half, single, double) */
     unsigned int m_matrixDim;     /* The dimension size of the matrix */
+    unsigned int m_matrixSeed;    /* Seed used to populate the input matrices */
     bool m_useTensorAlways;       /* true if we should always use tensor when possible */
+    double m_useMemoryPcnt;       /* Finite fraction of currently free GPU memory in [0.01, 0.99] */
 };
 
 
 /*************************************************************************/
 struct CUdeviceptrDeleter
 {
-    CudaOpsAnyPtr cudaOps;
+    CudaOpsAnyRef cudaOps;
 
     void operator()(CUdeviceptr_v2 *ptr) const noexcept
     {
         if (ptr && *ptr != 0)
         {
             auto cudaOpsPtr = cudaOps;
-            CUresult result = cudaOpsPtr->cuMemFree_v2(*ptr);
+            CUresult result = cudaOpsPtr.cuMemFree_v2(*ptr);
             if (result != CUDA_SUCCESS)
             {
                 log_error("cuMemFree_v2 failed: {}", result);
@@ -501,9 +505,11 @@ public:
                   double testDuration,
                   unsigned int matrixDim,
                   DcgmRecorder &dcgmRecorder,
-                  CudaCommonAnyPtr cudaCommon,
+                  CudaCommonAnyRef cudaCommon,
                   bool failEarly,
-                  unsigned long failCheckInterval);
+                  unsigned long failCheckInterval,
+                  double useMemoryPcnt,
+                  unsigned int matrixSeed = 10);
 
     /*************************************************************************/
     /*
@@ -573,7 +579,7 @@ public:
         m_A_FP16 = std::make_unique<__half[]>(m_matrixDim * m_matrixDim);
         m_B_FP16 = std::make_unique<__half[]>(m_matrixDim * m_matrixDim);
 
-        srand(10);
+        srand(m_matrixSeed);
         for (size_t i = 0; i < m_matrixDim * m_matrixDim; ++i)
         {
             m_A_FP64[i] = ((double)(rand() % 1000000) / 100000.0);
@@ -589,7 +595,11 @@ public:
 
     /*************************************************************************/
     /*
-     * Initialize the buffers
+     * Initialize the buffers.
+     *
+     * Occupies m_useMemoryPcnt of currently free memory. Fails unless that fill
+     * can hold A and B for FP16/FP32/FP64, two comparable C slabs, and one extra
+     * FP64 slab of allocator slack.
      */
     int InitBuffers();
 
@@ -632,9 +642,9 @@ private:
 
     GpuBurnDevice *m_device {};
     GpuBurnPlugin &m_plugin;
-    CudaOpsAnyPtr m_cudaOps;
-    CublasOpsAnyPtr m_cublasOps;
-    CudaCommonAnyPtr m_cudaCommon;
+    CudaOpsAnyRef m_cudaOps;
+    CublasOpsAnyRef m_cublasOps;
+    CudaCommonAnyRef m_cudaCommon;
     int32_t m_precision {};
     std::vector<int32_t> m_precisions;
     double m_testDuration {};
@@ -644,7 +654,9 @@ private:
     size_t m_iters {};
     size_t m_resultSize {};
     unsigned int m_matrixDim {};
+    unsigned int m_matrixSeed {};
     size_t m_nElemsPerIter {};
+    double m_useMemoryPcnt {};
 
     static const int g_blockSize = 16;
 

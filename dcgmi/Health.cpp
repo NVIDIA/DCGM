@@ -74,7 +74,7 @@ std::string to_string(const T &t)
 }
 
 /*****************************************************************************/
-Health::Health(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Health::Health(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
 {}
 
@@ -89,7 +89,7 @@ dcgmReturn_t Health::GetWatches(dcgmHandle_t mDcgmHandle, dcgmGpuGrp_t groupId, 
     std::string on   = "On";
     std::string off  = "Off";
 
-    result = m_dcgmOps->dcgmHealthGet(mDcgmHandle, groupId, &systems);
+    result = m_dcgmOps.dcgmHealthGet(mDcgmHandle, groupId, &systems);
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -177,7 +177,7 @@ dcgmReturn_t Health::SetWatches(dcgmHandle_t mDcgmHandle,
     params.updateInterval = (long long)(updateInterval * 1000000.0);
     params.maxKeepAge     = maxKeepAge;
 
-    result = m_dcgmOps->dcgmHealthSet_v2(mDcgmHandle, &params);
+    result = m_dcgmOps.dcgmHealthSet_v2(mDcgmHandle, &params);
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -371,7 +371,7 @@ dcgmReturn_t Health::CheckWatches(dcgmHandle_t mDcgmHandle, dcgmGpuGrp_t groupId
 
     response->version = dcgmHealthResponse_version;
 
-    result = m_dcgmOps->dcgmHealthCheck(mDcgmHandle, groupId, response.get());
+    result = m_dcgmOps.dcgmHealthCheck(mDcgmHandle, groupId, response.get());
 
     if (DCGM_ST_OK != result)
     {
@@ -385,7 +385,7 @@ dcgmReturn_t Health::CheckWatches(dcgmHandle_t mDcgmHandle, dcgmGpuGrp_t groupId
 
 
     // Check if watches are enabled
-    result = m_dcgmOps->dcgmHealthGet(mDcgmHandle, groupId, &systems);
+    result = m_dcgmOps.dcgmHealthGet(mDcgmHandle, groupId, &systems);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Unable to check health watches. Return: " << errorString(result) << std::endl;
@@ -462,7 +462,7 @@ dcgmReturn_t Health::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GetHealth::GetHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GetHealth::GetHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , healthObj(dcgmOps)
     , groupId(groupId)
@@ -492,7 +492,7 @@ SetHealth::SetHealth(std::string hostname,
                      unsigned int system,
                      double updateInterval,
                      double maxKeepAge,
-                     DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                     DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , healthObj(dcgmOps)
     , mGroupId(groupId)
@@ -519,7 +519,7 @@ dcgmReturn_t SetHealth::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-CheckHealth::CheckHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+CheckHealth::CheckHealth(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , healthObj(dcgmOps)
     , groupId(groupId)

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,13 +13,147 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <catch2/catch_all.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <DcgmStringHelpers.h>
 #include <NvvsCommon.h>
 #include <TestParameters.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <string_view>
+
+class TestParametersNumericTestFixture
+{
+protected:
+    TestParametersNumericTestFixture()
+    {
+        REQUIRE(parameters.AddDouble("duration", 12.5) == TP_ST_OK);
+        REQUIRE(parameters.AddSubTestDouble("pcie", "duration", 12.5) == TP_ST_OK);
+    }
+    void CheckDouble(double actual, double expected)
+    {
+        CHECK_THAT(actual, Catch::Matchers::WithinULP(expected, 0));
+        CHECK(std::signbit(actual) == std::signbit(expected));
+    }
+    void CheckRejected(auto &&action, bool outOfRange)
+    {
+        if (outOfRange)
+        {
+            CHECK_THROWS_AS(action(), std::out_of_range);
+        }
+        else
+        {
+            CHECK_THROWS_AS(action(), std::invalid_argument);
+        }
+    }
+    TestParameterValue numeric { 12.5 };
+    TestParameterValue text { std::string("original") };
+    TestParameters parameters;
+};
+
+SCENARIO_METHOD(TestParametersNumericTestFixture,
+                "TestParameters: rejects invalid numeric strings without losing defaults")
+{
+    auto const [input, outOfRange] = GENERATE(table<char const *, bool>({
+        { "abc", false },
+        { "0.5junk", false },
+        { "", false },
+        { "nan", false },
+        { "inf", false },
+        { "-inf", false },
+        { "+", false },
+        { "+-1", false },
+        { "++1", false },
+        { " 0.5", false },
+        { "0.5 ", false },
+        { "0x1p2", false },
+        { "1e309", true },
+        { "-1e309", true },
+        { "1e-400", true },
+        { "-1e-400", true },
+    }));
+    CAPTURE(input);
+    WHEN("a numeric conversion is attempted")
+    {
+        REQUIRE(text.Set(input) == TP_ST_OK);
+        THEN("setters and string getters retain their conversion exception types")
+        {
+            CheckRejected([&] { numeric.Set(input); }, outOfRange);
+            CheckRejected([&] { text.GetDouble(); }, outOfRange);
+            CHECK(numeric.GetDouble() == 12.5);
+            CHECK(numeric.GetValueType() == TP_T_DOUBLE);
+            CHECK(text.GetString() == input);
+            CHECK(text.GetValueType() == TP_T_STRING);
+        }
+    }
+    WHEN("an override or plugin import attempts numeric conversion")
+    {
+        bool const isSubtest   = GENERATE(false, true);
+        bool const fromStruct  = GENERATE(false, true);
+        std::string const name = isSubtest ? "pcie.duration" : "duration";
+        CAPTURE(name, fromStruct);
+        dcgmDiagPluginTestParameter_t parameter {};
+        parameter.type = DcgmPluginParamFloat;
+        SafeCopyTo(parameter.parameterName, name.c_str());
+        SafeCopyTo(parameter.parameterValue, input);
+        THEN("an ignored status cannot hide the invalid value or silently use the old default")
+        {
+            CheckRejected(
+                [&] {
+                    return fromStruct ? parameters.SetFromStruct(1, &parameter)
+                                      : parameters.OverrideFromString(name, input);
+                },
+                outOfRange);
+            CHECK(parameters.GetDouble("duration") == 12.5);
+            CHECK(parameters.GetSubTestDouble("pcie", "duration") == 12.5);
+        }
+    }
+}
+
+SCENARIO_METHOD(TestParametersNumericTestFixture, "TestParameters: numeric strings and transport preserve doubles")
+{
+    auto const [input, expected] = GENERATE(table<char const *, double>({
+        { "0", 0.0 },
+        { "-0", -0.0 },
+        { "+0", 0.0 },
+        { "-1.25", -1.25 },
+        { "+1.25", 1.25 },
+        { "0.01", 0.01 },
+        { "0.99", 0.99 },
+        { "0.9900000000000001", 0.9900000000000001 },
+        { "16777217", 16777217.0 },
+        { "1e100", 1e100 },
+        { "1e-100", 1e-100 },
+        { "-1.7976931348623157e308", std::numeric_limits<double>::lowest() },
+        { "2.2250738585072014e-308", std::numeric_limits<double>::min() },
+        { "1.7976931348623157e308", std::numeric_limits<double>::max() },
+        { "4.9406564584124654e-324", std::numeric_limits<double>::denorm_min() },
+    }));
+    CAPTURE(input);
+    WHEN("numeric strings are parsed and serialized")
+    {
+        CHECK(numeric.Set(input) == TP_ST_OK);
+        CHECK(text.Set(expected) == TP_ST_OK);
+        CHECK(parameters.OverrideFromString("duration", input) == TP_ST_OK);
+        auto const serialized = parameters.GetParametersAsStruct();
+        TestParameters restored;
+        CHECK(restored.SetFromStruct(serialized.size(), serialized.data()) == TP_ST_OK);
+        THEN("numeric storage, string coercion and the plugin ABI preserve double precision")
+        {
+            CheckDouble(numeric.GetDouble(), expected);
+            CheckDouble(text.GetDouble(), expected);
+            TestParameterValue stringValue(numeric.GetString());
+            CheckDouble(stringValue.GetDouble(), expected);
+            CheckDouble(restored.GetDouble("duration"), expected);
+            CHECK(restored.GetSubTestDouble("pcie", "duration") == 12.5);
+        }
+    }
+}
 
 TEST_CASE("TestParameters: OverrideFromString")
 {
@@ -73,6 +207,17 @@ TEST_CASE("TestParameters: OverrideFrom")
 
 TEST_CASE("TestParameterValue: typed coercions")
 {
+    SECTION("numeric coercion rejects embedded NUL characters without changing the value")
+    {
+        std::string const input("0.5\0junk", 8);
+        TestParameterValue value(1.25);
+        TestParameterValue text(input);
+        CHECK_THROWS_AS(value.Set(input), std::invalid_argument);
+        CHECK(value.GetDouble() == 1.25);
+        CHECK_THROWS_AS(text.GetDouble(), std::invalid_argument);
+        CHECK(text.GetString() == input);
+    }
+
     SECTION("string values can be set from strings and doubles")
     {
         TestParameterValue value("start");
@@ -132,6 +277,17 @@ TEST_CASE("TestParameters: add, set, bool, and lookup edges")
         REQUIRE(tp.SetDouble("missing", 1.0) == TP_ST_NOTFOUND);
         REQUIRE(tp.SetSubTestString("pcie", "missing", "value") == TP_ST_NOTFOUND);
         REQUIRE(tp.SetSubTestDouble("pcie", "missing", 1.0) == TP_ST_NOTFOUND);
+        REQUIRE(tp.AddSubTestString("pcie", "enabled", "true") == TP_ST_OK);
+        REQUIRE(tp.AddSubTestDouble("pcie", "count", 1.0) == TP_ST_OK);
+        REQUIRE(tp.SetSubTestString("pcie", "missing", "value") == TP_ST_NOTFOUND);
+        REQUIRE(tp.SetSubTestDouble("pcie", "missing", 1.0) == TP_ST_NOTFOUND);
+        REQUIRE(tp.GetSubTestString("pcie", "enabled") == "true");
+        REQUIRE(tp.GetSubTestDouble("pcie", "count") == 1.0);
+
+        auto params = tp.GetParametersAsStruct();
+        REQUIRE(std::none_of(params.begin(), params.end(), [](auto const &param) {
+            return std::string_view(param.parameterName) == "pcie.missing";
+        }));
         REQUIRE(tp.GetString("missing").empty());
         REQUIRE(tp.GetDouble("missing") == 0.0);
         REQUIRE(tp.GetBoolFromString("missing") == 0);

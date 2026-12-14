@@ -297,7 +297,9 @@ struct EntityInfo
 
 using HostVersions = std::unordered_map<std::string, HostVersionInfo>;
 
-HostVersions BuildDcgmHostVersions(nodeInfoMap_t const &nodeInfo, std::string_view nvbandwidthDriverVersion)
+HostVersions BuildDcgmHostVersions(nodeInfoMap_t const &nodeInfo,
+                                   std::vector<EntityInfo> const &entities,
+                                   std::string_view nvbandwidthDriverVersion)
 {
     // DCGM's nodeInfo map is the authoritative source for per-host DCGM and driver versions.
     // nvbandwidth does not emit per-node version info in JSON, so its top-level driver
@@ -327,6 +329,22 @@ HostVersions BuildDcgmHostVersions(nodeInfoMap_t const &nodeInfo, std::string_vi
         for (auto const &version : versions)
         {
             logDriverVersionMismatch(version.first, nvbandwidthDriverVersion);
+        }
+    }
+
+    // mnnvbandwidth may report a host under a different name than the --hostList entry it was
+    // launched with, so index the versions under both names.
+    std::set<std::string> outputHosts;
+    for (auto const &entity : entities)
+    {
+        outputHosts.insert(entity.hostname);
+    }
+
+    for (auto const &[outputHost, expectedHost] : BuildHostAliasMap(outputHosts, nodeInfo))
+    {
+        if (auto it = versions.find(expectedHost); it != versions.end())
+        {
+            versions[outputHost] = it->second;
         }
     }
 
@@ -562,8 +580,8 @@ bool TryPopulateFromJson(std::string_view stdoutOutput,
     }
 
     // JSON testcase failures do not identify a specific GPU, so record them as test-level errors.
-    auto hostVersions          = BuildDcgmHostVersions(nodeInfo, parsedResult->driverVersion);
     auto entities              = BuildEntityInfos(parsedResult->gpuDevices);
+    auto hostVersions          = BuildDcgmHostVersions(nodeInfo, entities, parsedResult->driverVersion);
     bool hasFailure            = false;
     auto const isSkippedStatus = [](DcgmNs::NvBandwidth::TestCaseStatus status) {
         return status == DcgmNs::NvBandwidth::TestCaseStatus::WAIVED
@@ -797,7 +815,8 @@ void PopulateFromText(std::string_view combinedOutput,
 
     // Preserve host/entity context for every status. A failed run only yields GPU results for
     // errors that the output maps to a specific rank; its other GPU outcomes are unknown.
-    PopulateHostsAndEntities(response, entities, BuildDcgmHostVersions(nodeInfo, {}), !hasFailure && !isSkipped);
+    PopulateHostsAndEntities(
+        response, entities, BuildDcgmHostVersions(nodeInfo, entities, {}), !hasFailure && !isSkipped);
     for (auto const &error : globalErrors)
     {
         AddGlobalError(response, error);
@@ -982,7 +1001,7 @@ void PopulatePairAggregateResponse(std::vector<PairResult> const &pairResults,
             fmt::format("{} additional GPU pair failures omitted; see stderr log", omittedPairErrors));
     }
 
-    PopulateHostsAndEntities(response, entities, BuildDcgmHostVersions(nodeInfo, {}), true);
+    PopulateHostsAndEntities(response, entities, BuildDcgmHostVersions(nodeInfo, entities, {}), true);
     for (auto const &pairError : pairErrors)
     {
         AddGlobalError(response, pairError);
@@ -1363,6 +1382,12 @@ std::expected<void, dcgmReturn_t> MnDiagMpiNvbandwidthRunner::RunBatch(dcgmRunMn
     std::optional<uid_t> const sessionUid = m_userInfo.has_value() ? std::optional(m_userInfo->second) : std::nullopt;
     for (size_t pairIndex = 0; pairIndex < pairs.size(); ++pairIndex)
     {
+        if (IsStopRequested())
+        {
+            invalidateResponse();
+            return std::unexpected(DCGM_ST_CHILD_SIGNAL_RECEIVED);
+        }
+
         auto const &pair = pairs[pairIndex];
         std::string const stdoutPath
             = fmt::format("{}.pair-{}.stdout", logPaths.stdoutFileName.string(), pairIndex + 1);
@@ -1460,6 +1485,11 @@ std::expected<void, dcgmReturn_t> MnDiagMpiNvbandwidthRunner::RunBatch(dcgmRunMn
         dcgmReturn_t parseResult = DCGM_ST_OK;
         if (launchResult != DCGM_ST_OK)
         {
+            if (launchResult == DCGM_ST_CHILD_SIGNAL_RECEIVED)
+            {
+                invalidateResponse();
+                return std::unexpected(launchResult);
+            }
             error = fmt::format("GPU pair launch failed: {}", errorString(launchResult));
         }
         else if (!processPid.has_value())

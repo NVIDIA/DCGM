@@ -141,9 +141,24 @@ HostAliasMap BuildHostAliasMap(std::set<std::string> const &outputHosts,
     // Track all expected hosts per normalized key to detect ambiguities.
     std::unordered_map<std::string, std::vector<std::string>> normalizedExpected;
     std::set<std::string> unmatchedExpected;
-    for (auto const &[expectedHost, _] : nodeInfo)
+    for (auto const &[expectedHost, info] : nodeInfo)
     {
-        normalizedExpected[NormalizeHostname(expectedHost)].push_back(expectedHost);
+        auto const normalizedHost = NormalizeHostname(expectedHost);
+        normalizedExpected[normalizedHost].push_back(expectedHost);
+        auto const normalizedMpiNodeName = NormalizeHostname(info.mpiNodeName);
+        if (!info.mpiNodeName.empty() && normalizedMpiNodeName != normalizedHost)
+        {
+            normalizedExpected[normalizedMpiNodeName].push_back(expectedHost);
+        }
+        auto const normalizedReportedHostname = NormalizeHostname(info.reportedHostname);
+        if (!info.reportedHostname.empty() && normalizedReportedHostname != normalizedHost
+            && normalizedReportedHostname != normalizedMpiNodeName)
+        {
+            log_debug("Host '{}' reports itself as '{}'; indexing both for output matching",
+                      expectedHost,
+                      info.reportedHostname);
+            normalizedExpected[normalizedReportedHostname].push_back(expectedHost);
+        }
         if (!outputHosts.contains(expectedHost))
         {
             unmatchedExpected.insert(expectedHost);
@@ -174,7 +189,7 @@ HostAliasMap BuildHostAliasMap(std::set<std::string> const &outputHosts,
                           fmt::join(it->second, ", "));
                 unmatchedOutput.insert(outputHost);
             }
-            else
+            else if (unmatchedExpected.contains(it->second.front()))
             {
                 aliasMap[outputHost] = it->second.front();
                 unmatchedExpected.erase(it->second.front());

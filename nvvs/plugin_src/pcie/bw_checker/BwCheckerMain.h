@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <iosfwd>
 #include <json/json.h>
 #include <string>
 #include <vector>
@@ -79,3 +80,19 @@ typedef struct
 } dcgmGpuPciIdPair_t;
 
 void AppendResultsToJson(std::vector<bwTestResult_t> &results, Json::Value &root);
+
+class CudaOpsAnyRef;
+
+/**
+ * Run the bandwidth-checker command with the supplied CUDA interface and output streams.
+ *
+ * @param[in] argc Argument count.
+ * @param[in] argv Command-line arguments, using the same options as the BwChecker executable.
+ * @param[out] out Stream that receives delimited JSON results or worker errors.
+ * @param[out] err Stream that receives caught TCLAP argument errors.
+ * @param[in] cudaOps Borrowed CUDA interface used for bandwidth measurements.
+ * @return 0 after emitting JSON; 1 after a caught TCLAP argument error.
+ * @note GPU IDs must be valid decimal IDs representable as int. Workload options must describe a
+ *       feasible allocation and copy count. Existing TCLAP help/usage exit behavior is preserved.
+ */
+[[nodiscard]] int BwCheckerMain(int argc, char *argv[], std::ostream &out, std::ostream &err, CudaOpsAnyRef cudaOps);

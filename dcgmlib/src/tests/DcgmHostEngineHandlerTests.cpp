@@ -20,31 +20,45 @@
 #include <DcgmFvBuffer.h>
 #include <DcgmHostEngineHandler.h>
 #include <DcgmProtocol.h>
-#include <TempDir.hpp>
-#ifdef INJECTION_LIBRARY_AVAILABLE
 #include <ScopedEnvVars.hpp>
+#include <SkipConditions.hpp>
+#include <TaskContextManager.hpp>
+#include <TempDir.hpp>
+#include <dcgm_fields_internal.hpp>
+#ifdef INJECTION_LIBRARY_AVAILABLE
 #include <UnitTestHelpers.h>
 #include <nvml_injection.h>
 #endif
 #include <DcgmRequest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <dcgm_core_structs.h>
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
 #include <dcgm_structs_internal.h>
 #include <diag/dcgm_diag_structs.h>
+#include <filesystem>
 #include <health/dcgm_health_structs.h>
 #include <nvsdm/nvsdm.h>
 #include <nvswitch/dcgm_nvswitch_structs.h>
 #include <optional>
+#include <profiling/dcgm_profiling_structs.h>
 #include <sysmon/dcgm_sysmon_structs.h>
+#include <system_error>
 #include <unordered_set>
 #include <vector>
 
 #include <climits>
 #include <vector>
+
+#if defined(__SANITIZE_ADDRESS__) || (defined(__has_feature) && __has_feature(address_sanitizer))
+#include <sanitizer/lsan_interface.h>
+#define DCGM_TEST_LSAN_SCOPE_DISABLE() ::__lsan::ScopedDisabler dcgm_lsan_disabler_
+#else
+#define DCGM_TEST_LSAN_SCOPE_DISABLE() ((void)0)
+#endif
 
 /* Minimal concrete DcgmRequest subclass for testing AddRequestWatcher */
 class TestRequest : public DcgmRequest
@@ -74,14 +88,139 @@ public:
     }
 };
 
+namespace
+{
+int g_freeModuleCallCount = 0;
+
+void CountModuleFree(DcgmModule *)
+{
+    ++g_freeModuleCallCount;
+}
+
+std::filesystem::path FindBuildArtifact(char const *filename)
+{
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+    if (ec || dir.empty())
+    {
+        dir = std::filesystem::current_path(ec);
+    }
+
+    while (!dir.empty())
+    {
+        auto candidate = dir / filename;
+        if (std::filesystem::exists(candidate))
+        {
+            return candidate;
+        }
+        if (dir == dir.root_path())
+        {
+            break;
+        }
+        dir = dir.parent_path();
+    }
+    return {};
+}
+
+class DcgmHostEngineHandlerTestFixture
+{
+protected:
+    TestDcgmHostEngineHandler handler;
+};
+
+class DcgmHostEngineHandlerMockCacheManagerTestFixture : public DcgmHostEngineHandlerTestFixture
+{
+protected:
+    DcgmHostEngineHandlerMockCacheManagerTestFixture()
+        : mock(handler.SetMockCacheManager())
+    {}
+
+    MockDcgmCacheManager &mock;
+};
+
+void CheckInitializeHangDetection(ScopedEnvVars::Value disable,
+                                  ScopedEnvVars::Value terminate,
+                                  ScopedEnvVars::Value expiry,
+                                  bool expectedDisabled,
+                                  bool expectedState)
+{
+    ScopedEnvVars envVars({ { "DCGM_HANGDETECT_DISABLE", disable },
+                            { "DCGM_HANGDETECT_TERMINATE", terminate },
+                            { "DCGM_HANGDETECT_EXPIRY_SEC", expiry } });
+    TestDcgmHostEngineHandler handler;
+
+    handler.CallInitializeHangDetection();
+
+    REQUIRE(handler.IsHangDetectDisabled() == expectedDisabled);
+    REQUIRE(handler.HasHangDetectState() == expectedState);
+}
+} // namespace
+
+TEST_CASE("EngineHangDetectHandler handles task-context and terminate paths")
+{
+    using namespace std::chrono_literals;
+
+    EngineHangDetectHandler handler;
+
+    SECTION("Missing task context skips the hang event")
+    {
+        REQUIRE_NOTHROW(handler.HandleHangDetectedEvent({ 100, std::nullopt, 5s }));
+    }
+
+    SECTION("Unregistered thread context skips the hang event even when termination is enabled")
+    {
+        TaskContextManager taskCtxMgr;
+        handler.SetTaskContextManager(&taskCtxMgr);
+        handler.SetTerminateOnHang(true);
+
+        REQUIRE_NOTHROW(handler.HandleHangDetectedEvent({ 100, 200, 5s }));
+    }
+
+    SECTION("Registered thread context throws when termination is enabled")
+    {
+        TaskContextManager taskCtxMgr;
+        taskCtxMgr.addTask(200);
+        handler.SetTaskContextManager(&taskCtxMgr);
+        handler.SetTerminateOnHang(true);
+
+        REQUIRE_THROWS_AS(handler.HandleHangDetectedEvent({ 100, 200, 5s }), std::runtime_error);
+        taskCtxMgr.removeTask(200);
+    }
+
+    SECTION("Process hang logs without throwing when termination is disabled")
+    {
+        TaskContextManager taskCtxMgr;
+        handler.SetTaskContextManager(&taskCtxMgr);
+
+        REQUIRE_NOTHROW(handler.HandleHangDetectedEvent({ 100, std::nullopt, 5s }));
+    }
+}
+
+TEST_CASE("DcgmHostEngineHandler: InitializeHangDetection")
+{
+    SECTION("Disable environment variable skips monitor construction")
+    {
+        CheckInitializeHangDetection("1", std::nullopt, std::nullopt, true, false);
+    }
+
+    SECTION("Invalid expiry keeps defaults and still constructs monitor state")
+    {
+        CheckInitializeHangDetection(std::nullopt, "1", "not-a-number", false, true);
+    }
+
+    SECTION("Valid expiry constructs monitor state")
+    {
+        CheckInitializeHangDetection(std::nullopt, std::nullopt, "7", false, true);
+    }
+}
+
 TEST_CASE("DcgmHostEngineHandler", "[HostEngineHandler]")
 {
-    SECTION("IsCoreModuleSubcommandDenied")
+    SECTION("IsModuleCommandApproved rejects private attach and detach commands")
     {
-        // Given the nature of the function, it's all but impossible to test it
-        // without copying implementation details into the test
+        ScopedEnvVars envVars({ { INJECTION_APIS_ENV_VAR, "1" } });
+        TestDcgmHostEngineHandler handler;
         static std::array<unsigned int, 2> constexpr DENY_LIST = { DCGM_CORE_SR_ATTACH_GPUS, DCGM_CORE_SR_DETACH_GPUS };
-        // Check that denied subcommands are denied, others are not
         dcgm_module_command_header_t cmd {
             sizeof(dcgm_module_command_header_t), DcgmModuleIdCore, DCGM_CORE_SR_ATTACH_GPUS, 0, 0, 1
         };
@@ -89,13 +228,74 @@ TEST_CASE("DcgmHostEngineHandler", "[HostEngineHandler]")
         {
             cmd.moduleId   = DcgmModuleIdCore;
             cmd.subCommand = subCommand;
-            CHECK(DcgmHostEngineHandler::IsCoreModuleSubcommandDenied(&cmd));
+            CHECK_FALSE(handler.IsModuleCommandApproved(&cmd));
             cmd.moduleId = DcgmModuleIdNvSwitch;
-            CHECK(!DcgmHostEngineHandler::IsCoreModuleSubcommandDenied(&cmd));
+            CHECK(handler.IsModuleCommandApproved(&cmd));
         }
+        cmd.moduleId = DcgmModuleIdCore;
+    }
+
+    SECTION("Injection APIs require the opt-in environment variable")
+    {
+        using Command                        = std::pair<dcgmModuleId_t, unsigned int>;
+        static std::array constexpr commands = {
+            Command { DcgmModuleIdCore, DCGM_CORE_SR_INJECT_FIELD_VALUE },
+            Command { DcgmModuleIdCore, DCGM_CORE_SR_SET_ENTITY_LINK_STATE },
+            Command { DcgmModuleIdCore, DCGM_CORE_SR_CREATE_FAKE_ENTITIES },
+            Command { DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_CREATE_FAKE_SWITCH },
+            Command { DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_SET_LINK_STATE },
+            Command { DcgmModuleIdSysmon, DCGM_SYSMON_SR_CREATE_FAKE_ENTITIES },
+        };
+
+        dcgm_module_command_header_t cmd {};
+        {
+            ScopedEnvVars envVars({ { INJECTION_APIS_ENV_VAR, std::nullopt } });
+            TestDcgmHostEngineHandler handler;
+            for (auto const &[moduleId, subCommand] : commands)
+            {
+                cmd.moduleId   = moduleId;
+                cmd.subCommand = subCommand;
+                CHECK_FALSE(handler.IsModuleCommandApproved(&cmd));
+            }
+        }
+        {
+            ScopedEnvVars envVars({ { INJECTION_APIS_ENV_VAR, "1" } });
+            TestDcgmHostEngineHandler handler;
+            for (auto const &[moduleId, subCommand] : commands)
+            {
+                cmd.moduleId   = moduleId;
+                cmd.subCommand = subCommand;
+                CHECK(handler.IsModuleCommandApproved(&cmd));
+            }
+        }
+    }
+
+    SECTION("Only the exact value 1 enables injection APIs")
+    {
+        auto const value = GENERATE(as<std::string> {}, "", "0", "true", " 1", "1 ", "2");
+        ScopedEnvVars envVars({ { INJECTION_APIS_ENV_VAR, value } });
+        TestDcgmHostEngineHandler handler;
+        dcgm_module_command_header_t cmd {};
         cmd.moduleId   = DcgmModuleIdCore;
-        cmd.subCommand = DCGM_CORE_SR_NVML_CREATE_FAKE_ENTITY;
-        CHECK(!DcgmHostEngineHandler::IsCoreModuleSubcommandDenied(&cmd));
+        cmd.subCommand = DCGM_CORE_SR_INJECT_FIELD_VALUE;
+        CHECK_FALSE(handler.IsModuleCommandApproved(&cmd));
+    }
+
+    SECTION("Injection API setting is read for every call")
+    {
+        dcgm_module_command_header_t cmd {};
+        cmd.moduleId   = DcgmModuleIdCore;
+        cmd.subCommand = DCGM_CORE_SR_INJECT_FIELD_VALUE;
+
+        ScopedEnvVars envVars({ { INJECTION_APIS_ENV_VAR, std::nullopt } });
+        TestDcgmHostEngineHandler handler;
+        CHECK_FALSE(handler.IsModuleCommandApproved(&cmd));
+
+        envVars.Add(INJECTION_APIS_ENV_VAR, "1");
+        CHECK(handler.IsModuleCommandApproved(&cmd));
+
+        envVars.Add(INJECTION_APIS_ENV_VAR, std::nullopt);
+        CHECK_FALSE(handler.IsModuleCommandApproved(&cmd));
     }
 }
 
@@ -271,10 +471,8 @@ TEST_CASE("ParseLinkEntityId: link types outside the allowlist are rejected (ind
 /* -----------------------------------------------------------------------
  * SetServiceAccount / GetServiceAccount
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: SetServiceAccount / GetServiceAccount")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: SetServiceAccount / GetServiceAccount")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Initial service account is empty")
     {
         REQUIRE(handler.GetServiceAccount().empty());
@@ -305,9 +503,8 @@ TEST_CASE("DcgmHostEngineHandler: SetServiceAccount / GetServiceAccount")
  * SetPersistAfterDisconnect / GetPersistAfterDisconnect /
  * ClearPersistAfterDisconnect
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: PersistAfterDisconnect helpers")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: PersistAfterDisconnect helpers")
 {
-    TestDcgmHostEngineHandler handler;
     const dcgm_connection_id_t connA = 1;
     const dcgm_connection_id_t connB = 2;
 
@@ -345,9 +542,9 @@ TEST_CASE("DcgmHostEngineHandler: PersistAfterDisconnect helpers")
 /* -----------------------------------------------------------------------
  * OnConnectionRemove – persist-after-disconnect clearing
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: OnConnectionRemove clears persist-after-disconnect")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture,
+                 "DcgmHostEngineHandler: OnConnectionRemove clears persist-after-disconnect")
 {
-    TestDcgmHostEngineHandler handler;
     const dcgm_connection_id_t connA = 10;
     const dcgm_connection_id_t connB = 20;
 
@@ -390,10 +587,8 @@ TEST_CASE("DcgmHostEngineHandler: OnConnectionRemove clears persist-after-discon
 /* -----------------------------------------------------------------------
  * JobStartStats / JobStopStats / JobRemove / JobRemoveAll
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: Job stats lifecycle")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: Job stats lifecycle")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Start a new job succeeds")
     {
         REQUIRE(handler.JobStartStats("job1", 0) == DCGM_ST_OK);
@@ -454,9 +649,8 @@ TEST_CASE("DcgmHostEngineHandler: Job stats lifecycle")
 /* -----------------------------------------------------------------------
  * JobGetStats – paths reachable without cache/group manager
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: JobGetStats")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: JobGetStats")
 {
-    TestDcgmHostEngineHandler handler;
     dcgmJobInfo_t info {};
 
     SECTION("Version mismatch returns DCGM_ST_VER_MISMATCH")
@@ -490,15 +684,298 @@ TEST_CASE("DcgmHostEngineHandler: JobGetStats")
         REQUIRE(handler.JobGetStats("job1", &info) == DCGM_ST_NO_DATA);
         REQUIRE(handler.JobGetStats("job2", &info) == DCGM_ST_NO_DATA);
     }
+
+    SECTION("Unknown group from a valid job record is returned")
+    {
+        auto &mock = handler.SetMockCacheManager();
+        MockDcgmCacheManagerBridge bridge(mock);
+        DcgmGroupManager gm(&bridge, HostEngineHandler {}, true);
+        handler.SetGroupManager(&gm);
+        handler.SetJobRecord("job1", 999999u, 1000, 2000);
+
+        info.version = dcgmJobInfo_version;
+        REQUIRE(handler.JobGetStats("job1", &info) == DCGM_ST_NOT_CONFIGURED);
+    }
+
+    SECTION("Job with no GPU entities returns initialized empty stats")
+    {
+        auto &mock = handler.SetMockCacheManager();
+        MockDcgmCacheManagerBridge bridge(mock);
+        DcgmGroupManager gm(&bridge, HostEngineHandler {}, true);
+        handler.SetGroupManager(&gm);
+
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "emptyJobGroup", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        handler.SetJobRecord("job1", groupId, 1000, 2000);
+
+        info.version = dcgmJobInfo_version;
+        REQUIRE(handler.JobGetStats("job1", &info) == DCGM_ST_OK);
+        REQUIRE(info.numGpus == 0);
+        REQUIRE(info.summary.startTime == 1000);
+        REQUIRE(info.summary.endTime == 2000);
+        REQUIRE(info.summary.gpuId == static_cast<unsigned int>(DCGM_INT32_BLANK));
+        REQUIRE(info.summary.energyConsumed == DCGM_INT64_BLANK);
+        REQUIRE(info.summary.powerViolationTime == DCGM_INT64_NOT_SUPPORTED);
+    }
+
+    SECTION("Start time after end time returns DCGM_ST_GENERIC_ERROR")
+    {
+        handler.SetJobRecord("job1", DCGM_GROUP_ALL_GPUS, 3000, 2000);
+
+        info.version = dcgmJobInfo_version;
+        REQUIRE(handler.JobGetStats("job1", &info) == DCGM_ST_GENERIC_ERROR);
+    }
+
+    SECTION("Single GPU job returns populated stats and health incidents")
+    {
+        auto &mock                 = handler.SetMockCacheManager();
+        mock.m_defaultEntityStatus = DcgmEntityStatusOk;
+        MockDcgmCacheManagerBridge bridge(mock);
+        DcgmGroupManager gm(&bridge, HostEngineHandler {}, true);
+        handler.SetGroupManager(&gm);
+
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "jobGroup", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+        handler.SetJobRecord("job1", groupId, 1000, 2000);
+
+        auto makeKey = [](unsigned int gpuId, unsigned short fieldId) {
+            return MockDcgmCacheManager::FieldEntityKey { DCGM_FE_GPU, gpuId, fieldId };
+        };
+
+        mock.m_fp64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_BOARD_POWER_WATTS)]         = { 9000.0, 10.0, 20.0, 15.0 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION)] = { 7000 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_PCIE_RX_THROUGHPUT)]       = { 1, 7, 4 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_PCIE_TX_THROUGHPUT)]       = { 2, 8, 5 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_PCIE_REPLAY_TOTAL)]        = { 9 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_GPU_UTIL)]                 = { 3, 99, 60 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_MEM_COPY_UTIL)]            = { 4, 88, 40 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_ECC_DBE_VOL_TOTAL)]        = { 2 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_SM_CLOCK)]                 = { 1000, 1500, 1200 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_MEM_CLOCK)]                = { 4000, 5000, 4500 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_POWER_VIOLATION)]          = { 11 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_THERMAL_VIOLATION)]        = { 12 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_RELIABILITY_VIOLATION)]    = { 13 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_BOARD_LIMIT_VIOLATION)]    = { 14 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_LOW_UTIL_VIOLATION)]       = { 15 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_SYNC_BOOST_VIOLATION)]     = { 16 };
+
+        dcgmcm_sample_t xidSample {};
+        xidSample.timestamp                                    = 123456;
+        mock.m_samplesByKey[makeKey(0, DCGM_FI_DEV_XID_ERROR)] = { xidSample };
+
+        dcgmProcessUtilInfo_t computePid {};
+        computePid.pid = 111;
+        dcgmProcessUtilInfo_t graphicsPid {};
+        graphicsPid.pid                                                     = 222;
+        mock.m_uniquePidInfoByKey[makeKey(0, DCGM_FI_DEV_GPU_COMPUTE_PIDS)] = { computePid };
+        mock.m_uniquePidInfoByKey[makeKey(0, DCGM_FI_DEV_GRAPHICS_PIDS)]    = { graphicsPid };
+
+        mock.m_uniquePidUtilSamplesByKey[makeKey(0, DCGM_FI_DEV_GPU_UTIL_SAMPLES)]
+            = { dcgmProcessUtilSample_t { 70.0, 111 }, dcgmProcessUtilSample_t { 71.0, 222 } };
+        mock.m_uniquePidUtilSamplesByKey[makeKey(0, DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES)]
+            = { dcgmProcessUtilSample_t { 30.0, 111 }, dcgmProcessUtilSample_t { 31.0, 222 } };
+
+        dcgmDevicePidAccountingStats_t computeAccounting {};
+        computeAccounting.maxMemoryUsage = 4096;
+        dcgmDevicePidAccountingStats_t graphicsAccounting {};
+        graphicsAccounting.maxMemoryUsage         = 8192;
+        mock.m_latestProcessInfoByKey[{ 0, 111 }] = computeAccounting;
+        mock.m_latestProcessInfoByKey[{ 0, 222 }] = graphicsAccounting;
+
+        auto const healthKey = std::make_pair(DcgmModuleIdHealth, static_cast<unsigned int>(DCGM_HEALTH_SR_CHECK_V5));
+        handler.m_moduleCommandHooks[healthKey] = [](dcgm_module_command_header_t *hdr) {
+            auto *msg                             = reinterpret_cast<dcgm_health_msg_check_v5 *>(hdr);
+            msg->response.version                 = dcgmHealthResponse_version5;
+            msg->response.overallHealth           = DCGM_HEALTH_RESULT_WARN;
+            msg->response.incidentCount           = 1;
+            msg->response.incidents[0].entityInfo = { DCGM_FE_GPU, 0 };
+            msg->response.incidents[0].system     = DCGM_HEALTH_WATCH_PCIE;
+            msg->response.incidents[0].health     = DCGM_HEALTH_RESULT_WARN;
+            return DCGM_ST_OK;
+        };
+
+        info.version = dcgmJobInfo_version;
+        REQUIRE(handler.JobGetStats("job1", &info) == DCGM_ST_OK);
+        REQUIRE(info.numGpus == 1);
+
+        auto const &gpu = info.gpus[0];
+        REQUIRE(gpu.gpuId == 0u);
+        REQUIRE(gpu.energyConsumed == 7000);
+        REQUIRE(gpu.powerUsage.minValue == 10.0);
+        REQUIRE(gpu.powerUsage.maxValue == 20.0);
+        REQUIRE(gpu.powerUsage.average == 15.0);
+        REQUIRE(gpu.pcieRxBandwidth.average == 4);
+        REQUIRE(gpu.pcieTxBandwidth.average == 5);
+        REQUIRE(gpu.pcieReplays == 9);
+        REQUIRE(gpu.smUtilization.average == 60);
+        REQUIRE(gpu.memoryUtilization.average == 40);
+        REQUIRE(gpu.eccDoubleBit == 2u);
+        REQUIRE(gpu.smClock.average == 1200);
+        REQUIRE(gpu.memoryClock.average == 4500);
+        REQUIRE(gpu.numXidCriticalErrors == 1);
+        REQUIRE(gpu.xidCriticalErrorsTs[0] == 123456);
+        REQUIRE(gpu.numComputePids == 1);
+        REQUIRE(gpu.computePidInfo[0].pid == 111u);
+        REQUIRE(gpu.computePidInfo[0].smUtil == 70.0);
+        REQUIRE(gpu.computePidInfo[0].memUtil == 30.0);
+        REQUIRE(gpu.numGraphicsPids == 1);
+        REQUIRE(gpu.graphicsPidInfo[0].pid == 222u);
+        REQUIRE(gpu.graphicsPidInfo[0].smUtil == 71.0);
+        REQUIRE(gpu.graphicsPidInfo[0].memUtil == 31.0);
+        REQUIRE(gpu.maxGpuMemoryUsed == 8192);
+        REQUIRE(gpu.powerViolationTime == 11);
+        REQUIRE(gpu.thermalViolationTime == 12);
+        REQUIRE(gpu.reliabilityViolationTime == 13);
+        REQUIRE(gpu.boardLimitViolationTime == 14);
+        REQUIRE(gpu.lowUtilizationTime == 15);
+        REQUIRE(gpu.syncBoostTime == 16);
+        REQUIRE(gpu.overallHealth == DCGM_HEALTH_RESULT_WARN);
+        REQUIRE(gpu.incidentCount == 1u);
+        REQUIRE(gpu.systems[0].system == DCGM_HEALTH_WATCH_PCIE);
+
+        REQUIRE(info.summary.energyConsumed == 7000);
+        REQUIRE(info.summary.powerUsage.average == 15.0);
+        REQUIRE(info.summary.pcieRxBandwidth.average == 4);
+        REQUIRE(info.summary.pcieTxBandwidth.average == 5);
+        REQUIRE(info.summary.pcieReplays == 9);
+        REQUIRE(info.summary.smUtilization.average == 60);
+        REQUIRE(info.summary.memoryUtilization.average == 40);
+        REQUIRE(info.summary.eccDoubleBit == 2u);
+        REQUIRE(info.summary.smClock.average == 1200);
+        REQUIRE(info.summary.memoryClock.average == 4500);
+        REQUIRE(info.summary.maxGpuMemoryUsed == 8192);
+        REQUIRE(info.summary.numComputePids == 1);
+        REQUIRE(info.summary.computePidInfo[0].pid == 111u);
+        REQUIRE(info.summary.numGraphicsPids == 1);
+        REQUIRE(info.summary.graphicsPidInfo[0].pid == 222u);
+        REQUIRE(info.summary.numXidCriticalErrors == 1);
+        REQUIRE(info.summary.overallHealth == DCGM_HEALTH_RESULT_WARN);
+        REQUIRE(mock.m_freeSamplesCallCount == 1);
+    }
+
+    SECTION("Blank energy counter falls back to integrated power usage")
+    {
+        auto &mock                 = handler.SetMockCacheManager();
+        mock.m_defaultEntityStatus = DcgmEntityStatusOk;
+        MockDcgmCacheManagerBridge bridge(mock);
+        DcgmGroupManager gm(&bridge, HostEngineHandler {}, true);
+        handler.SetGroupManager(&gm);
+
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "powerJobGroup", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+        handler.SetJobRecord("job1", groupId, 1000, 2000);
+
+        auto makeKey = [](unsigned int gpuId, unsigned short fieldId) {
+            return MockDcgmCacheManager::FieldEntityKey { DCGM_FE_GPU, gpuId, fieldId };
+        };
+        mock.m_fp64SummaryValues  = { DCGM_FP64_BLANK, DCGM_FP64_BLANK, DCGM_FP64_BLANK, DCGM_FP64_BLANK };
+        mock.m_int64SummaryValues = { DCGM_INT64_BLANK, DCGM_INT64_BLANK, DCGM_INT64_BLANK };
+        mock.m_fp64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_BOARD_POWER_WATTS)]         = { 2000.0, 1.0, 2.0, 1.5 };
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION)] = { DCGM_INT64_BLANK };
+
+        info.version = dcgmJobInfo_version;
+        REQUIRE(handler.JobGetStats("job1", &info) == DCGM_ST_OK);
+        REQUIRE(info.numGpus == 1);
+        REQUIRE(info.gpus[0].energyConsumed == 2);
+        REQUIRE(info.summary.energyConsumed == 2);
+    }
+
+    SECTION("Two GPU job aggregates averages, additive counters, and unique PIDs")
+    {
+        auto &mock                 = handler.SetMockCacheManager();
+        mock.m_defaultEntityStatus = DcgmEntityStatusOk;
+        MockDcgmCacheManagerBridge bridge(mock);
+        DcgmGroupManager gm(&bridge, HostEngineHandler {}, true);
+        handler.SetGroupManager(&gm);
+
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "twoGpuJobGroup", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 1) == DCGM_ST_OK);
+        handler.SetJobRecord("job1", groupId, 1000, 2000);
+
+        auto makeKey = [](unsigned int gpuId, unsigned short fieldId) {
+            return MockDcgmCacheManager::FieldEntityKey { DCGM_FE_GPU, gpuId, fieldId };
+        };
+
+        mock.m_fp64SummaryValues  = { DCGM_FP64_BLANK, DCGM_FP64_BLANK, DCGM_FP64_BLANK, DCGM_FP64_BLANK };
+        mock.m_int64SummaryValues = { DCGM_INT64_BLANK, DCGM_INT64_BLANK, DCGM_INT64_BLANK };
+
+        for (unsigned int gpuId : { 0u, 1u })
+        {
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_BOARD_POWER_WATTS)]
+                = { DCGM_FP64_BLANK, 0.0, 0.0, gpuId == 0 ? 10.0 : 30.0 };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION)]
+                = { gpuId == 0 ? 100LL : 300LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_PCIE_RX_THROUGHPUT)]
+                = { 0, 0, gpuId == 0 ? 2LL : 6LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_PCIE_TX_THROUGHPUT)]
+                = { 0, 0, gpuId == 0 ? 4LL : 8LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_UTIL)] = { 0, 0, gpuId == 0 ? 20LL : 60LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_MEM_COPY_UTIL)]
+                = { 0, 0, gpuId == 0 ? 10LL : 30LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_SM_CLOCK)]
+                = { 0, 0, gpuId == 0 ? 1000LL : 1400LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_MEM_CLOCK)]
+                = { 0, 0, gpuId == 0 ? 4000LL : 5000LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_POWER_VIOLATION)]   = { gpuId == 0 ? 1LL : 3LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_THERMAL_VIOLATION)] = { gpuId == 0 ? 2LL : 4LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_RELIABILITY_VIOLATION)]
+                = { gpuId == 0 ? 3LL : 5LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_BOARD_LIMIT_VIOLATION)]
+                = { gpuId == 0 ? 4LL : 6LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_LOW_UTIL_VIOLATION)] = { gpuId == 0 ? 5LL : 7LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_SYNC_BOOST_VIOLATION)]
+                = { gpuId == 0 ? 6LL : 8LL };
+        }
+
+        dcgmProcessUtilInfo_t pidA {};
+        pidA.pid = 111;
+        dcgmProcessUtilInfo_t pidB {};
+        pidB.pid                                                            = 222;
+        mock.m_uniquePidInfoByKey[makeKey(0, DCGM_FI_DEV_GPU_COMPUTE_PIDS)] = { pidA };
+        mock.m_uniquePidInfoByKey[makeKey(1, DCGM_FI_DEV_GPU_COMPUTE_PIDS)] = { pidA, pidB };
+        mock.m_uniquePidUtilSamplesByKey[makeKey(0, DCGM_FI_DEV_GPU_UTIL_SAMPLES)]
+            = { dcgmProcessUtilSample_t { 10.0, 111 } };
+        mock.m_uniquePidUtilSamplesByKey[makeKey(1, DCGM_FI_DEV_GPU_UTIL_SAMPLES)]
+            = { dcgmProcessUtilSample_t { 20.0, 111 }, dcgmProcessUtilSample_t { 30.0, 222 } };
+        mock.m_uniquePidUtilSamplesByKey[makeKey(1, DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES)]
+            = { dcgmProcessUtilSample_t { 40.0, 222 } };
+
+        info.version = dcgmJobInfo_version;
+        REQUIRE(handler.JobGetStats("job1", &info) == DCGM_ST_OK);
+        REQUIRE(info.numGpus == 2);
+        REQUIRE(info.summary.energyConsumed == 400);
+        REQUIRE(info.summary.powerUsage.average == 40.0);
+        REQUIRE(info.summary.pcieRxBandwidth.average == 4);
+        REQUIRE(info.summary.pcieTxBandwidth.average == 6);
+        REQUIRE(info.summary.smUtilization.average == 40);
+        REQUIRE(info.summary.memoryUtilization.average == 20);
+        REQUIRE(info.summary.smClock.average == 1200);
+        REQUIRE(info.summary.memoryClock.average == 4500);
+        REQUIRE(info.summary.powerViolationTime == 4);
+        REQUIRE(info.summary.thermalViolationTime == 6);
+        REQUIRE(info.summary.reliabilityViolationTime == 8);
+        REQUIRE(info.summary.boardLimitViolationTime == 10);
+        REQUIRE(info.summary.lowUtilizationTime == 12);
+        REQUIRE(info.summary.syncBoostTime == 14);
+        REQUIRE(info.summary.numComputePids == 2);
+        REQUIRE(info.summary.computePidInfo[0].pid == 111u);
+        REQUIRE(info.summary.computePidInfo[1].pid == 222u);
+        REQUIRE(info.gpus[1].computePidInfo[0].smUtil == 20.0);
+        REQUIRE(info.gpus[1].computePidInfo[0].memUtil == DCGM_INT32_BLANK);
+        REQUIRE(info.gpus[1].computePidInfo[1].smUtil == 30.0);
+        REQUIRE(info.gpus[1].computePidInfo[1].memUtil == 40.0);
+    }
 }
 
 /* -----------------------------------------------------------------------
  * HelperModuleDenylist
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: HelperModuleDenylist")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: HelperModuleDenylist")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Invalid module ID (core) returns DCGM_ST_BADPARAM")
     {
         REQUIRE(handler.HelperModuleDenylist(DcgmModuleIdCore) == DCGM_ST_BADPARAM);
@@ -563,10 +1040,8 @@ TEST_CASE("DcgmHostEngineHandler: HelperModuleDenylist")
 /* -----------------------------------------------------------------------
  * ApplyModuleDenylist
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: ApplyModuleDenylist")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: ApplyModuleDenylist")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Null pointer returns DCGM_ST_BADPARAM")
     {
         REQUIRE(handler.ApplyModuleDenylist(nullptr, 0) == DCGM_ST_BADPARAM);
@@ -615,10 +1090,8 @@ TEST_CASE("DcgmHostEngineHandler: ApplyModuleDenylist")
 /* -----------------------------------------------------------------------
  * HelperModuleStatus
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: HelperModuleStatus")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: HelperModuleStatus")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Version mismatch returns DCGM_ST_VER_MISMATCH")
     {
         dcgmModuleGetStatuses_v1 msg {};
@@ -653,10 +1126,8 @@ TEST_CASE("DcgmHostEngineHandler: HelperModuleStatus")
 /* -----------------------------------------------------------------------
  * ProcessPauseResume – parameter validation
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: ProcessPauseResume parameter validation")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: ProcessPauseResume parameter validation")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Null message returns DCGM_ST_BADPARAM")
     {
         REQUIRE(handler.ProcessPauseResume(nullptr) == DCGM_ST_BADPARAM);
@@ -673,7 +1144,7 @@ TEST_CASE("DcgmHostEngineHandler: ProcessPauseResume parameter validation")
 /* -----------------------------------------------------------------------
  * ProcessPauseResume – state transitions
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: ProcessPauseResume state transitions")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: ProcessPauseResume state transitions")
 {
     /* Helper: build a valid pause/resume message */
     auto makeMsg = [](bool pause) {
@@ -685,7 +1156,6 @@ TEST_CASE("DcgmHostEngineHandler: ProcessPauseResume state transitions")
         msg.pause             = pause;
         return msg;
     };
-    TestDcgmHostEngineHandler handler;
 
     SECTION("Pause with all modules NotLoaded returns DCGM_ST_OK")
     {
@@ -762,10 +1232,8 @@ TEST_CASE("DcgmHostEngineHandler: ProcessPauseResume state transitions")
 /* -----------------------------------------------------------------------
  * HelperCreateFakeEntities
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: HelperCreateFakeEntities")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: HelperCreateFakeEntities")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Null pointer returns DCGM_ST_BADPARAM")
     {
         REQUIRE(handler.HelperCreateFakeEntities(nullptr) == DCGM_ST_BADPARAM);
@@ -821,10 +1289,9 @@ TEST_CASE("DcgmHostEngineHandler: HelperCreateFakeEntities")
 /* -----------------------------------------------------------------------
  * AddRequestWatcher / NotifyRequestOfCompletion
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: AddRequestWatcher / NotifyRequestOfCompletion")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture,
+                 "DcgmHostEngineHandler: AddRequestWatcher / NotifyRequestOfCompletion")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Null request returns DCGM_ST_BADPARAM")
     {
         dcgm_request_id_t requestId = DCGM_REQUEST_ID_NONE;
@@ -858,10 +1325,8 @@ TEST_CASE("DcgmHostEngineHandler: AddRequestWatcher / NotifyRequestOfCompletion"
 /* -----------------------------------------------------------------------
  * AddRequestWatcher / NotifyRequestOfCompletion – edge cases
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: AddRequestWatcher edge cases")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: AddRequestWatcher edge cases")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Assigned requestId is never DCGM_REQUEST_ID_NONE")
     {
         for (int i = 0; i < 16; i++)
@@ -939,10 +1404,8 @@ TEST_CASE("DcgmHostEngineHandler: AddRequestWatcher edge cases")
 /* -----------------------------------------------------------------------
  * SendRawMessageToClient
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: SendRawMessageToClient")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: SendRawMessageToClient")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Embedded path: DCGM_REQUEST_ID_NONE returns GENERIC_ERROR")
     {
         int dummy = 0;
@@ -1051,10 +1514,8 @@ TEST_CASE("DcgmHostEngineHandler: SendRawMessageToClient")
 /* -----------------------------------------------------------------------
  * RemoveAllTrackedRequests
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: RemoveAllTrackedRequests")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: RemoveAllTrackedRequests")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Returns DCGM_ST_OK on an empty request map")
     {
         REQUIRE(handler.CallRemoveAllTrackedRequests() == DCGM_ST_OK);
@@ -1120,10 +1581,8 @@ TEST_CASE("DcgmHostEngineHandler: RemoveAllTrackedRequests")
 /* -----------------------------------------------------------------------
  * SendRawMessageToEmbeddedClient – basic validations
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: SendRawMessageToEmbeddedClient validations")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: SendRawMessageToEmbeddedClient validations")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("requestId of DCGM_REQUEST_ID_NONE returns DCGM_ST_GENERIC_ERROR")
     {
         int dummy = 0;
@@ -1141,10 +1600,8 @@ TEST_CASE("DcgmHostEngineHandler: SendRawMessageToEmbeddedClient validations")
 /* -----------------------------------------------------------------------
  * ReserveResources / FreeResources (delegates to DcgmResourceManager)
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: ReserveResources / FreeResources")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: ReserveResources / FreeResources")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Reserve returns a token")
     {
         auto token = handler.ReserveResources();
@@ -1190,10 +1647,8 @@ TEST_CASE("DcgmHostEngineHandler: ReserveResources / FreeResources")
 /* -----------------------------------------------------------------------
  * ReserveResources / FreeResources – edge cases
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: ReserveResources / FreeResources edge cases")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: ReserveResources / FreeResources edge cases")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Reserved token is never zero")
     {
         /* GenerateToken draws from [1, UINT_MAX], so 0 is impossible */
@@ -1250,9 +1705,8 @@ TEST_CASE("DcgmHostEngineHandler: ReserveResources / FreeResources edge cases")
 /* -----------------------------------------------------------------------
  * HelperModulesReloadable
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: HelperModulesReloadable")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: HelperModulesReloadable")
 {
-    TestDcgmHostEngineHandler handler;
     // Use a non-core module for all per-module tests
     constexpr dcgmModuleId_t kTestModule = DcgmModuleIdHealth;
     constexpr uint32_t kTestBit          = (1u << kTestModule);
@@ -1333,10 +1787,8 @@ TEST_CASE("DcgmHostEngineHandler: HelperModulesReloadable")
 /* -----------------------------------------------------------------------
  * UsingInjectionNvml / IsNvmlLoaded flags
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: UsingInjectionNvml")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: UsingInjectionNvml")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("False by default")
     {
         REQUIRE_FALSE(handler.UsingInjectionNvml());
@@ -1362,10 +1814,8 @@ TEST_CASE("DcgmHostEngineHandler: UsingInjectionNvml")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: IsNvmlLoaded")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: IsNvmlLoaded")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("False by default")
     {
         REQUIRE_FALSE(handler.IsNvmlLoaded());
@@ -1394,10 +1844,8 @@ TEST_CASE("DcgmHostEngineHandler: IsNvmlLoaded")
 /* -----------------------------------------------------------------------
  * GetHostEngineHealth
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: GetHostEngineHealth")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: GetHostEngineHealth")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Default-constructed handler has no faults set")
     {
         REQUIRE(handler.GetHostEngineHealth() == 0u);
@@ -1446,18 +1894,15 @@ TEST_CASE("DcgmHostEngineHandler: GetHostEngineHealth")
 
 // ---------------------------------------------------------------------------
 // Tests that exercise DcgmHostEngineHandler methods via MockDcgmCacheManager.
-// Sections install an owned MockDcgmCacheManager via the test handler, then
-// exercise the corresponding DcgmHostEngineHandler wrapper.
+// The mock-cache fixture installs an owned MockDcgmCacheManager via the test
+// handler, then sections exercise the corresponding DcgmHostEngineHandler wrapper.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("DcgmHostEngineHandler: GetDcgmGpuIds via mock cache manager")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetDcgmGpuIds via mock cache manager")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("Returns GPU IDs supplied by mock")
     {
-        TestDcgmHostEngineHandler handler;
-        auto &mock    = handler.SetMockCacheManager();
         mock.m_gpuIds = { 0u, 1u, 2u };
 
         std::vector<unsigned int> gpuIds;
@@ -1467,9 +1912,6 @@ TEST_CASE("DcgmHostEngineHandler: GetDcgmGpuIds via mock cache manager")
 
     SECTION("Returns empty list when mock has no GPUs")
     {
-        TestDcgmHostEngineHandler handler;
-        handler.SetMockCacheManager();
-
         std::vector<unsigned int> gpuIds;
         REQUIRE(handler.GetDcgmGpuIds(gpuIds, 0) == DCGM_ST_OK);
         REQUIRE(gpuIds.empty());
@@ -1477,8 +1919,6 @@ TEST_CASE("DcgmHostEngineHandler: GetDcgmGpuIds via mock cache manager")
 
     SECTION("Propagates error return from mock")
     {
-        TestDcgmHostEngineHandler handler;
-        auto &mock          = handler.SetMockCacheManager();
         mock.m_getGpuIdsRet = DCGM_ST_GENERIC_ERROR;
 
         std::vector<unsigned int> gpuIds;
@@ -1486,11 +1926,9 @@ TEST_CASE("DcgmHostEngineHandler: GetDcgmGpuIds via mock cache manager")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetDcgmGpuArch via mock cache manager")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetDcgmGpuArch via mock cache manager")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Returns arch for known GPU")
     {
         mock.m_archMap[0] = DCGM_CHIP_ARCH_HOPPER;
@@ -1520,11 +1958,9 @@ TEST_CASE("DcgmHostEngineHandler: GetDcgmGpuArch via mock cache manager")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup via mock cache manager")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup via mock cache manager")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Returns entities for requested group")
     {
         dcgmGroupEntityPair_t ep0 { DCGM_FE_GPU, 0 };
@@ -1540,8 +1976,6 @@ TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup via mock cache man
 
     SECTION("Returns empty list for group with no entities")
     {
-        handler.SetMockCacheManager();
-
         std::vector<dcgmGroupEntityPair_t> entities;
         REQUIRE(handler.GetAllEntitiesOfEntityGroup(0, DCGM_FE_GPU, entities) == DCGM_ST_OK);
         REQUIRE(entities.empty());
@@ -1556,11 +1990,59 @@ TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup via mock cache man
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_LINK")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_SWITCH")
 {
-    TestDcgmHostEngineHandler handler;
-    handler.SetMockCacheManager();
+    SECTION("ProcessModuleCommand failure returns error")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_SWITCH_IDS }]
+            = [](dcgm_module_command_header_t *) -> dcgmReturn_t {
+            return DCGM_ST_GENERIC_ERROR;
+        };
 
+        std::vector<dcgmGroupEntityPair_t> entities;
+        REQUIRE(handler.GetAllEntitiesOfEntityGroup(0, DCGM_FE_SWITCH, entities) == DCGM_ST_GENERIC_ERROR);
+        REQUIRE(entities.empty());
+    }
+
+    SECTION("Empty switch list returns OK with no entities")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_SWITCH_IDS }]
+            = [](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            auto *msg        = reinterpret_cast<dcgm_nvswitch_msg_get_switches_t *>(hdr);
+            msg->switchCount = 0;
+            return DCGM_ST_OK;
+        };
+
+        std::vector<dcgmGroupEntityPair_t> entities;
+        REQUIRE(handler.GetAllEntitiesOfEntityGroup(0, DCGM_FE_SWITCH, entities) == DCGM_ST_OK);
+        REQUIRE(entities.empty());
+    }
+
+    SECTION("Populated switch list returns correct entity pairs")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_SWITCH_IDS }]
+            = [](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            auto *msg         = reinterpret_cast<dcgm_nvswitch_msg_get_switches_t *>(hdr);
+            msg->switchCount  = 2;
+            msg->switchIds[0] = 3;
+            msg->switchIds[1] = 5;
+            return DCGM_ST_OK;
+        };
+
+        std::vector<dcgmGroupEntityPair_t> entities;
+        REQUIRE(handler.GetAllEntitiesOfEntityGroup(0, DCGM_FE_SWITCH, entities) == DCGM_ST_OK);
+        REQUIRE(entities.size() == 2u);
+        REQUIRE(entities[0].entityGroupId == DCGM_FE_SWITCH);
+        REQUIRE(entities[0].entityId == 3u);
+        REQUIRE(entities[1].entityGroupId == DCGM_FE_SWITCH);
+        REQUIRE(entities[1].entityId == 5u);
+    }
+}
+
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_LINK")
+{
     SECTION("ProcessModuleCommand failure returns error")
     {
         handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_LINK_IDS }]
@@ -1642,11 +2124,64 @@ TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_LINK")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CONNECTX")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmModuleCore: entity-group enumeration serves v2 and v3 messages")
 {
-    TestDcgmHostEngineHandler handler;
-    handler.SetMockCacheManager();
+    auto const setLinkCount = [this](unsigned int linkCount) {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_LINK_IDS }]
+            = [linkCount](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            auto *msg                 = reinterpret_cast<dcgm_nvswitch_msg_get_links_t *>(hdr);
+            msg->linkCount            = linkCount;
+            auto const entriesToWrite = std::min<std::size_t>(linkCount, std::size(msg->linkIds));
+            for (std::size_t i = 0; i < entriesToWrite; ++i)
+            {
+                msg->linkIds[i] = 2000u + static_cast<unsigned int>(i);
+            }
+            return DCGM_ST_OK;
+        };
+    };
 
+    auto const process = [](auto &msg, unsigned int version) {
+        msg.header.length        = sizeof(msg);
+        msg.header.moduleId      = DcgmModuleIdCore;
+        msg.header.subCommand    = DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES;
+        msg.header.version       = version;
+        msg.entities.entityGroup = DCGM_FE_LINK;
+        DcgmModuleCore module;
+        return module.ProcessMessage(&msg.header);
+    };
+
+    auto v2 = std::make_unique<dcgm_core_msg_get_entity_group_entities_v2>();
+    auto v3 = std::make_unique<dcgm_core_msg_get_entity_group_entities_v3>();
+
+    SECTION("v2 returns entities that fit in the v2 message")
+    {
+        setLinkCount(2);
+        REQUIRE(process(*v2, dcgm_core_msg_get_entity_group_entities_version2) == DCGM_ST_OK);
+        CHECK(v2->entities.cmdRet == static_cast<unsigned int>(DCGM_ST_OK));
+        CHECK(v2->entities.numEntities == 2u);
+        CHECK(v2->entities.entities[1] == 2001u);
+    }
+
+    SECTION("v2 reports insufficient size above the v2 capacity")
+    {
+        setLinkCount(DCGM_GROUP_MAX_ENTITIES_V2 + 1);
+        REQUIRE(process(*v2, dcgm_core_msg_get_entity_group_entities_version2) == DCGM_ST_OK);
+        CHECK(v2->entities.cmdRet == static_cast<unsigned int>(DCGM_ST_INSUFFICIENT_SIZE));
+    }
+
+    SECTION("v3 returns entities above the v2 capacity")
+    {
+        setLinkCount(DCGM_GROUP_MAX_ENTITIES_V2 + 1);
+        REQUIRE(process(*v3, dcgm_core_msg_get_entity_group_entities_version3) == DCGM_ST_OK);
+        CHECK(v3->entities.cmdRet == static_cast<unsigned int>(DCGM_ST_OK));
+        CHECK(v3->entities.numEntities == DCGM_GROUP_MAX_ENTITIES_V2 + 1);
+    }
+}
+
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CONNECTX")
+{
     SECTION("ProcessModuleCommand failure returns error")
     {
         handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_ENTITIES_IDS }]
@@ -1695,11 +2230,9 @@ TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CONNECTX")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CPU")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CPU")
 {
-    TestDcgmHostEngineHandler handler;
-    handler.SetMockCacheManager();
-
     SECTION("ProcessModuleCommand failure returns error")
     {
         handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_GET_CPUS }]
@@ -1745,11 +2278,9 @@ TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CPU")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CPU_CORE")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CPU_CORE")
 {
-    TestDcgmHostEngineHandler handler;
-    handler.SetMockCacheManager();
-
     SECTION("ProcessModuleCommand failure returns error")
     {
         handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_GET_CPUS }]
@@ -1797,10 +2328,8 @@ TEST_CASE("DcgmHostEngineHandler: GetAllEntitiesOfEntityGroup DCGM_FE_CPU_CORE")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: HelperWatchPredefined")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: HelperWatchPredefined")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
     DcgmWatcher watcher(DcgmWatcherTypeClient, DCGM_CONNECTION_ID_NONE);
 
     SECTION("Null pointer returns BADPARAM")
@@ -1927,11 +2456,8 @@ TEST_CASE("DcgmHostEngineHandler: HelperWatchPredefined")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: HelperGetTopologyAffinity")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: HelperGetTopologyAffinity")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("NVML not loaded returns NVML_NOT_LOADED")
     {
         handler.SetNvmlLoaded(false);
@@ -2084,11 +2610,8 @@ TEST_CASE("DcgmHostEngineHandler: HelperGetTopologyAffinity")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: HelperGetTopologyIO")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: HelperGetTopologyIO")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Bad group ID returns NOT_CONFIGURED")
     {
         MockDcgmCacheManagerBridge bridge(mock);
@@ -2345,11 +2868,9 @@ TEST_CASE("DcgmHostEngineHandler: HelperGetTopologyIO")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetIsValidEntityId via mock cache manager")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetIsValidEntityId via mock cache manager")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("DCGM_FE_NONE is always valid without consulting cache manager")
     {
         REQUIRE(handler.GetIsValidEntityId(DCGM_FE_NONE, 0) == true);
@@ -2372,13 +2893,56 @@ TEST_CASE("DcgmHostEngineHandler: GetIsValidEntityId via mock cache manager")
         REQUIRE(handler.GetIsValidEntityId(DCGM_FE_GPU, 0) == true);
         REQUIRE(handler.GetIsValidEntityId(DCGM_FE_GPU, 1) == false);
     }
+
+    SECTION("FE_COUNT is rejected without consulting cache manager")
+    {
+        mock.m_validEntities.insert({ DCGM_FE_COUNT, 0 });
+        REQUIRE_FALSE(handler.GetIsValidEntityId(DCGM_FE_COUNT, 0));
+    }
+
+    SECTION("Malformed LINK entity IDs are rejected")
+    {
+        REQUIRE_FALSE(handler.GetIsValidEntityId(DCGM_FE_LINK, MakeTypedLinkEntityId(DCGM_FE_CONNECTX)));
+    }
+
+    SECTION("GPU LINK entity validity is delegated to the cache manager")
+    {
+        dcgm_field_eid_t const linkId = MakeGpuLinkEntityId(7, 3);
+        mock.m_validEntities.insert({ DCGM_FE_LINK, linkId });
+
+        REQUIRE(handler.GetIsValidEntityId(DCGM_FE_LINK, linkId));
+        REQUIRE_FALSE(handler.GetIsValidEntityId(DCGM_FE_LINK, MakeGpuLinkEntityId(7, 4)));
+    }
+
+    SECTION("SWITCH LINK entity validity is based on the parent switch entity")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_SWITCH_IDS }]
+            = [](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            auto *msg         = reinterpret_cast<dcgm_nvswitch_msg_get_switches_t *>(hdr);
+            msg->switchCount  = 2;
+            msg->switchIds[0] = 4;
+            msg->switchIds[1] = 9;
+            return DCGM_ST_OK;
+        };
+
+        REQUIRE(handler.GetIsValidEntityId(DCGM_FE_LINK, MakeSwitchLinkEntityId(9, 1)));
+        REQUIRE_FALSE(handler.GetIsValidEntityId(DCGM_FE_LINK, MakeSwitchLinkEntityId(11, 1)));
+    }
+
+    SECTION("Module-backed entity lookup failures make the entity invalid")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_SWITCH_IDS }]
+            = [](dcgm_module_command_header_t *) -> dcgmReturn_t {
+            return DCGM_ST_GENERIC_ERROR;
+        };
+
+        REQUIRE_FALSE(handler.GetIsValidEntityId(DCGM_FE_SWITCH, 4));
+    }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetEntityStatus via mock cache manager")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetEntityStatus via mock cache manager")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Returns status from mock for GPU entity")
     {
         mock.m_entityStatusMap[{ DCGM_FE_GPU, 0 }] = DcgmEntityStatusOk;
@@ -2418,6 +2982,33 @@ TEST_CASE("DcgmHostEngineHandler: GetEntityStatus via mock cache manager")
         link.parsed.index = 0;
         REQUIRE(handler.GetEntityStatus(DCGM_FE_LINK, link.raw) == DcgmEntityStatusUnknown);
     }
+
+    SECTION("Switch entity status is returned from the NvSwitch module")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_ENTITY_STATUS }]
+            = [](dcgm_module_command_header_t *hdr) {
+                  auto *msg = reinterpret_cast<dcgm_nvswitch_msg_get_entity_status_t *>(hdr);
+                  REQUIRE(msg->entityGroupId == DCGM_FE_SWITCH);
+                  REQUIRE(msg->entityId == 7u);
+                  msg->entityStatus = DcgmEntityStatusFake;
+                  return DCGM_ST_OK;
+              };
+
+        REQUIRE(handler.GetEntityStatus(DCGM_FE_SWITCH, 7) == DcgmEntityStatusFake);
+    }
+
+    SECTION("ConnectX entity status falls back to Unknown when the NvSwitch module rejects it")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdNvSwitch, DCGM_NVSWITCH_SR_GET_ENTITY_STATUS }]
+            = [](dcgm_module_command_header_t *hdr) {
+                  auto *msg = reinterpret_cast<dcgm_nvswitch_msg_get_entity_status_t *>(hdr);
+                  REQUIRE(msg->entityGroupId == DCGM_FE_CONNECTX);
+                  REQUIRE(msg->entityId == 3u);
+                  return DCGM_ST_GENERIC_ERROR;
+              };
+
+        REQUIRE(handler.GetEntityStatus(DCGM_FE_CONNECTX, 3) == DcgmEntityStatusUnknown);
+    }
 }
 
 // ===========================================================================
@@ -2427,11 +3018,9 @@ TEST_CASE("DcgmHostEngineHandler: GetEntityStatus via mock cache manager")
 // ---------------------------------------------------------------------------
 // GetCachedOrLiveValueForEntity
 // ---------------------------------------------------------------------------
-TEST_CASE("DcgmHostEngineHandler: GetCachedOrLiveValueForEntity")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: GetCachedOrLiveValueForEntity")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Returns cached value when GetLatestSample succeeds")
     {
         mock.m_getLatestSampleRet = DCGM_ST_OK;
@@ -2488,15 +3077,10 @@ TEST_CASE("DcgmHostEngineHandler: GetCachedOrLiveValueForEntity")
 // ---------------------------------------------------------------------------
 // HelperGetFieldSummary
 // ---------------------------------------------------------------------------
-TEST_CASE("DcgmHostEngineHandler: HelperGetFieldSummary")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: HelperGetFieldSummary")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Unknown field ID returns DCGM_ST_BADPARAM")
     {
-        handler.SetMockCacheManager();
-
         dcgmFieldSummaryRequest_t req {};
         req.fieldId         = 0xFFFF; // guaranteed unknown
         req.entityGroupId   = DCGM_FE_GPU;
@@ -2554,14 +3138,10 @@ TEST_CASE("DcgmHostEngineHandler: HelperGetFieldSummary")
 // ---------------------------------------------------------------------------
 // HelperSelectGpusByTopology
 // ---------------------------------------------------------------------------
-TEST_CASE("DcgmHostEngineHandler: HelperSelectGpusByTopology")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: HelperSelectGpusByTopology")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Returns DCGM_ST_NVML_NOT_LOADED when NVML not loaded")
     {
-        handler.SetMockCacheManager();
         handler.SetNvmlLoaded(false);
 
         uint64_t outputGpus = 0;
@@ -2591,14 +3171,20 @@ TEST_CASE("DcgmHostEngineHandler: HelperSelectGpusByTopology")
     }
 }
 
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: TranslateBitmapToGpuVector")
+{
+    std::vector<unsigned int> gpuIds;
+
+    REQUIRE(handler.CallTranslateBitmapToGpuVector(0x15, gpuIds) == DCGM_ST_OK);
+    REQUIRE(gpuIds == std::vector<unsigned int> { 0, 2, 4 });
+}
+
 // ---------------------------------------------------------------------------
 // HelperCreateFakeEntities via mock (GPU path)
 // ---------------------------------------------------------------------------
-TEST_CASE("DcgmHostEngineHandler: HelperCreateFakeEntities via mock")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: HelperCreateFakeEntities via mock")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("GPU entity: entityId populated from mock AddFakeGpu")
     {
         mock.m_addFakeGpuRet = 7u;
@@ -2647,7 +3233,6 @@ TEST_CASE("DcgmHostEngineHandler: HelperCreateFakeEntities via mock")
 
     SECTION("Null pointer returns DCGM_ST_BADPARAM")
     {
-        handler.SetMockCacheManager();
         REQUIRE(handler.HelperCreateFakeEntities(nullptr) == DCGM_ST_BADPARAM);
     }
 
@@ -2744,11 +3329,9 @@ TEST_CASE("DcgmHostEngineHandler: HelperCreateFakeEntities via mock")
 // ---------------------------------------------------------------------------
 // HelperCreateFakeEntities – SWITCH / CPU / CPU_CORE paths via module hooks
 // ---------------------------------------------------------------------------
-TEST_CASE("DcgmHostEngineHandler: HelperCreateFakeEntities module paths")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: HelperCreateFakeEntities module paths")
 {
-    TestDcgmHostEngineHandler handler;
-    handler.SetMockCacheManager();
-
     SECTION("SWITCH: denylisted module returns MODULE_NOT_LOADED")
     {
         handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusDenylisted);
@@ -2911,10 +3494,9 @@ TEST_CASE("DcgmHostEngineHandler: HelperCreateFakeEntities module paths")
 // logic inside WatchFieldGroup/UnwatchFieldGroup can be exercised against the
 // mock cache manager.
 // ---------------------------------------------------------------------------
-TEST_CASE("DcgmHostEngineHandler: WatchFieldGroup / UnwatchFieldGroup entity filtering")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: WatchFieldGroup / UnwatchFieldGroup entity filtering")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock                 = handler.SetMockCacheManager();
     mock.m_defaultEntityStatus = DcgmEntityStatusOk;
     DcgmFieldGroupManager fgm;
     MockDcgmCacheManagerBridge bridge(mock);
@@ -2943,6 +3525,70 @@ TEST_CASE("DcgmHostEngineHandler: WatchFieldGroup / UnwatchFieldGroup entity fil
         // 2 entities x 1 field = 2 AddFieldWatch calls
         REQUIRE(mock.m_addFieldWatchCalls.size() == 2u);
         REQUIRE(mock.m_addMetaGroupWatchedFieldCallCount == 1); // 1 field
+    }
+
+    SECTION("High-frequency profiling fields are rejected before AddFieldWatch")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "profHighFreq", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("profHighFreqFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS - 1, 30.0, 0, watcher)
+                == DCGM_ST_WATCH_FREQUENCY);
+        REQUIRE(mock.m_addFieldWatchCalls.empty());
+        REQUIRE(mock.m_addMetaGroupWatchedFieldCallCount == 0);
+        REQUIRE(mock.m_updateAllFieldsCallCount == 0);
+        REQUIRE(mock.m_removeFieldWatchCallCount == 0);
+    }
+
+    SECTION("Profiling fields are allowed at the 10Hz boundary")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "profBoundary", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("profBoundaryFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS, 30.0, 0, watcher)
+                == DCGM_ST_OK);
+        REQUIRE(mock.m_addFieldWatchCalls.size() == 1u);
+    }
+
+    SECTION("Mixed groups with one high-frequency profiling field are rejected before AddFieldWatch")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "mixedHighFreq", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_DEV_SM_CLOCK, DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("mixedHighFreqFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS - 1, 30.0, 0, watcher)
+                == DCGM_ST_WATCH_FREQUENCY);
+        REQUIRE(mock.m_addFieldWatchCalls.empty());
+        REQUIRE(mock.m_addMetaGroupWatchedFieldCallCount == 0);
+    }
+
+    SECTION("High-frequency non-profiling fields keep existing behavior")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "nonProfHighFreq", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_DEV_SM_CLOCK };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("nonProfHighFreqFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS - 1, 30.0, 0, watcher)
+                == DCGM_ST_OK);
+        REQUIRE(mock.m_addFieldWatchCalls.size() == 1u);
     }
 
     SECTION("Detached entities are filtered out before AddFieldWatch")
@@ -3035,12 +3681,137 @@ TEST_CASE("DcgmHostEngineHandler: WatchFieldGroup / UnwatchFieldGroup entity fil
         // Rollback: UnwatchFieldGroup was called, which calls RemoveFieldWatch
         REQUIRE(mock.m_removeFieldWatchCallCount > 0); // rollback attempted
     }
+
+    SECTION("Profiling fields are forwarded to the profiling module after cache watches")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "profWatch", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_PROF_SM_UTIL_RATIO, DCGM_FI_DEV_SM_CLOCK };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("profFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        mock.m_profModuleServicedEntities = std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } };
+        dcgm_profiling_msg_watch_fields_t captured {};
+        bool profilingCalled = false;
+        handler.m_moduleCommandHooks[{ DcgmModuleIdProfiling, DCGM_PROFILING_SR_WATCH_FIELDS }]
+            = [&](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            captured        = *reinterpret_cast<dcgm_profiling_msg_watch_fields_t *>(hdr);
+            profilingCalled = true;
+            return DCGM_ST_OK;
+        };
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS, 5.5, 7, watcher)
+                == DCGM_ST_OK);
+        REQUIRE(profilingCalled);
+        REQUIRE(captured.header.moduleId == DcgmModuleIdProfiling);
+        REQUIRE(captured.header.subCommand == DCGM_PROFILING_SR_WATCH_FIELDS);
+        REQUIRE(captured.header.connectionId == watcher.connectionId);
+        REQUIRE(captured.watchFields.version == dcgmProfWatchFields_version);
+        REQUIRE(captured.watchFields.groupId == static_cast<dcgmGpuGrp_t>(groupId));
+        REQUIRE(captured.watchFields.numFieldIds == 1u);
+        REQUIRE(captured.watchFields.fieldIds[0] == DCGM_FI_PROF_SM_UTIL_RATIO);
+        REQUIRE(captured.watchFields.updateFreq == DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS);
+        REQUIRE(captured.watchFields.maxKeepAge == 5.5);
+        REQUIRE(captured.watchFields.maxKeepSamples == 7);
+    }
+
+    SECTION("Profiling watch failure rolls back established cache watches")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "profWatchFail", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_PROF_SM_UTIL_RATIO };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("profFailFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        mock.m_profModuleServicedEntities = std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } };
+        handler.m_moduleCommandHooks[{ DcgmModuleIdProfiling, DCGM_PROFILING_SR_WATCH_FIELDS }]
+            = [](dcgm_module_command_header_t *) -> dcgmReturn_t {
+            return DCGM_ST_GENERIC_ERROR;
+        };
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS, 30.0, 0, watcher)
+                == DCGM_ST_GENERIC_ERROR);
+        REQUIRE(mock.m_removeFieldWatchCallCount == 1);
+    }
+
+    SECTION("Sysmon watch filters CPU entities and sysmon fields into a sysmon command")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_GET_ENTITY_STATUS }]
+            = [](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            reinterpret_cast<dcgm_sysmon_msg_get_entity_status_t *>(hdr)->entityStatus = DcgmEntityStatusOk;
+            return DCGM_ST_OK;
+        };
+
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "sysmonWatch", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_CPU, 2) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_CPU_CORE, 4) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_DEV_CPU_UTIL_RATIO, DCGM_FI_DEV_SM_CLOCK };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("sysmonFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        dcgm_sysmon_msg_watch_fields_t captured {};
+        bool sysmonCalled = false;
+        handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_WATCH_FIELDS }]
+            = [&](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            captured     = *reinterpret_cast<dcgm_sysmon_msg_watch_fields_t *>(hdr);
+            sysmonCalled = true;
+            return DCGM_ST_OK;
+        };
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, 2222, 8.5, 3, watcher) == DCGM_ST_OK);
+        REQUIRE(sysmonCalled);
+        REQUIRE(captured.header.moduleId == DcgmModuleIdSysmon);
+        REQUIRE(captured.header.subCommand == DCGM_SYSMON_SR_WATCH_FIELDS);
+        REQUIRE(captured.header.connectionId == watcher.connectionId);
+        REQUIRE(captured.header.version == dcgm_sysmon_msg_watch_fields_version);
+        REQUIRE(captured.numEntities == 2u);
+        REQUIRE(captured.entityPairs[0].entityGroupId == DCGM_FE_CPU);
+        REQUIRE(captured.entityPairs[0].entityId == 2u);
+        REQUIRE(captured.entityPairs[1].entityGroupId == DCGM_FE_CPU_CORE);
+        REQUIRE(captured.entityPairs[1].entityId == 4u);
+        REQUIRE(captured.numFieldIds == 1u);
+        REQUIRE(captured.fieldIds[0] == DCGM_FI_DEV_CPU_UTIL_RATIO);
+        REQUIRE(captured.updateIntervalUsec == 2222);
+        REQUIRE(captured.maxKeepAge == 8.5);
+        REQUIRE(captured.maxKeepSamples == 3);
+    }
+
+    SECTION("Sysmon watch failure rolls back established cache watches")
+    {
+        handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_GET_ENTITY_STATUS }]
+            = [](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            reinterpret_cast<dcgm_sysmon_msg_get_entity_status_t *>(hdr)->entityStatus = DcgmEntityStatusOk;
+            return DCGM_ST_OK;
+        };
+
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "sysmonWatchFail", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_CPU, 2) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_DEV_CPU_UTIL_RATIO };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("sysmonFailFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_WATCH_FIELDS }]
+            = [](dcgm_module_command_header_t *) -> dcgmReturn_t {
+            return DCGM_ST_GENERIC_ERROR;
+        };
+
+        REQUIRE(handler.WatchFieldGroup(groupId, fgId, 1000, 30.0, 0, watcher) == DCGM_ST_GENERIC_ERROR);
+        REQUIRE(mock.m_removeFieldWatchCallCount == 1);
+    }
 }
 
-TEST_CASE("DcgmHostEngineHandler: UnwatchFieldGroup removes watches for all entities and fields")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: UnwatchFieldGroup removes watches for all entities and fields")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock                 = handler.SetMockCacheManager();
     mock.m_defaultEntityStatus = DcgmEntityStatusOk;
     DcgmFieldGroupManager fgm;
     MockDcgmCacheManagerBridge bridge(mock);
@@ -3104,6 +3875,100 @@ TEST_CASE("DcgmHostEngineHandler: UnwatchFieldGroup removes watches for all enti
         REQUIRE(ret == DCGM_ST_GENERIC_ERROR);
         REQUIRE(mock.m_removeFieldWatchCallCount == 4);
     }
+
+    SECTION("Profiling fields are forwarded to the profiling module for unwatch")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "profUnwatch", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_PROF_SM_UTIL_RATIO, DCGM_FI_DEV_SM_CLOCK };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("profUnwatchFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        mock.m_profModuleServicedEntities = std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } };
+        dcgm_profiling_msg_unwatch_fields_t captured {};
+        bool profilingCalled = false;
+        handler.m_moduleCommandHooks[{ DcgmModuleIdProfiling, DCGM_PROFILING_SR_UNWATCH_FIELDS }]
+            = [&](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            captured        = *reinterpret_cast<dcgm_profiling_msg_unwatch_fields_t *>(hdr);
+            profilingCalled = true;
+            return DCGM_ST_OK;
+        };
+
+        REQUIRE(handler.UnwatchFieldGroup(groupId, fgId, watcher) == DCGM_ST_OK);
+        REQUIRE(profilingCalled);
+        REQUIRE(captured.header.moduleId == DcgmModuleIdProfiling);
+        REQUIRE(captured.header.subCommand == DCGM_PROFILING_SR_UNWATCH_FIELDS);
+        REQUIRE(captured.header.connectionId == watcher.connectionId);
+        REQUIRE(captured.header.version == dcgm_profiling_msg_unwatch_fields_version);
+        REQUIRE(captured.unwatchFields.version == dcgmProfUnwatchFields_version);
+        REQUIRE(captured.unwatchFields.groupId == static_cast<dcgmGpuGrp_t>(groupId));
+    }
+
+    SECTION("Profiling unwatch failure is returned after cache watches are removed")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "profUnwatchFail", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+        REQUIRE(gm.AddEntityToGroup(groupId, DCGM_FE_GPU, 0) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_PROF_SM_UTIL_RATIO };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("profUnwatchFailFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        mock.m_profModuleServicedEntities = std::vector<dcgmGroupEntityPair_t> { { DCGM_FE_GPU, 0 } };
+        handler.m_moduleCommandHooks[{ DcgmModuleIdProfiling, DCGM_PROFILING_SR_UNWATCH_FIELDS }]
+            = [](dcgm_module_command_header_t *) -> dcgmReturn_t {
+            return DCGM_ST_GENERIC_ERROR;
+        };
+
+        REQUIRE(handler.UnwatchFieldGroup(groupId, fgId, watcher) == DCGM_ST_GENERIC_ERROR);
+        REQUIRE(mock.m_removeFieldWatchCallCount == 1);
+    }
+
+    SECTION("Sysmon fields send a single sysmon unwatch command")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "sysmonUnwatch", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_DEV_CPU_UTIL_RATIO, DCGM_FI_DEV_CPU_TEMP_CELSIUS };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("sysmonUnwatchFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        dcgm_sysmon_msg_unwatch_fields_t captured {};
+        int sysmonCallCount = 0;
+        handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_UNWATCH_FIELDS }]
+            = [&](dcgm_module_command_header_t *hdr) -> dcgmReturn_t {
+            captured = *reinterpret_cast<dcgm_sysmon_msg_unwatch_fields_t *>(hdr);
+            ++sysmonCallCount;
+            return DCGM_ST_OK;
+        };
+
+        REQUIRE(handler.UnwatchFieldGroup(groupId, fgId, watcher) == DCGM_ST_OK);
+        REQUIRE(sysmonCallCount == 1);
+        REQUIRE(captured.header.moduleId == DcgmModuleIdSysmon);
+        REQUIRE(captured.header.subCommand == DCGM_SYSMON_SR_UNWATCH_FIELDS);
+        REQUIRE(captured.header.connectionId == watcher.connectionId);
+        REQUIRE(captured.header.version == dcgm_sysmon_msg_unwatch_fields_version);
+        REQUIRE(captured.watcher.connectionId == watcher.connectionId);
+    }
+
+    SECTION("Sysmon unwatch failure is returned")
+    {
+        unsigned int groupId = 0;
+        REQUIRE(gm.AddNewGroup(0, "sysmonUnwatchFail", DCGM_GROUP_EMPTY, &groupId) == DCGM_ST_OK);
+
+        std::vector<unsigned short> fields = { DCGM_FI_DEV_CPU_UTIL_RATIO };
+        dcgmFieldGrp_t fgId                = 0;
+        REQUIRE(fgm.AddFieldGroup("sysmonUnwatchFailFg", fields, &fgId, watcher) == DCGM_ST_OK);
+
+        handler.m_moduleCommandHooks[{ DcgmModuleIdSysmon, DCGM_SYSMON_SR_UNWATCH_FIELDS }]
+            = [](dcgm_module_command_header_t *) -> dcgmReturn_t {
+            return DCGM_ST_GENERIC_ERROR;
+        };
+
+        REQUIRE(handler.UnwatchFieldGroup(groupId, fgId, watcher) == DCGM_ST_GENERIC_ERROR);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3118,11 +3983,8 @@ static void SetHealthHook(TestDcgmHostEngineHandler &handler,
     };
 }
 
-TEST_CASE("DcgmHostEngineHandler: RemoveUnhealthyGpus")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: RemoveUnhealthyGpus")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("Health module not loaded leaves gpuIds unchanged")
     {
         SetHealthHook(handler, [](dcgm_health_msg_check_gpus_t *) { return DCGM_ST_MODULE_NOT_LOADED; });
@@ -3315,10 +4177,8 @@ TEST_CASE("DcgmHostEngineHandler: RemoveUnhealthyGpus")
 /* -----------------------------------------------------------------------
  * NotifyLoggingSeverityChange
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler: NotifyLoggingSeverityChange")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: NotifyLoggingSeverityChange")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("No modules loaded: SendModuleMessage never called")
     {
         handler.NotifyLoggingSeverityChange();
@@ -3369,10 +4229,8 @@ TEST_CASE("DcgmHostEngineHandler: NotifyLoggingSeverityChange")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: GetCacheManagerFieldInfo")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: GetCacheManagerFieldInfo")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
     SECTION("Returns DCGM_ST_OK from cache manager")
     {
         dcgmCacheManagerFieldInfo_v4_t info {};
@@ -3395,9 +4253,8 @@ TEST_CASE("DcgmHostEngineHandler: GetCacheManagerFieldInfo")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: DetachGpusFromModules")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: DetachGpusFromModules")
 {
-    TestDcgmHostEngineHandler handler;
     SECTION("No loaded modules: gpusDetached set, no messages sent")
     {
         handler.DetachGpusFromModules();
@@ -3441,11 +4298,10 @@ TEST_CASE("DcgmHostEngineHandler: DetachGpusFromModules")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: AttachGpusToModules")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: AttachGpusToModules")
 {
     SECTION("No loaded modules: gpusDetached cleared, no messages sent")
     {
-        TestDcgmHostEngineHandler handler;
         handler.DetachGpusFromModules();
         REQUIRE(handler.GetGpusDetached() == true);
         handler.AttachGpusToModules();
@@ -3455,7 +4311,6 @@ TEST_CASE("DcgmHostEngineHandler: AttachGpusToModules")
 
     SECTION("One loaded module: message sent with correct header")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         handler.AttachGpusToModules();
         REQUIRE(handler.GetGpusDetached() == false);
@@ -3469,7 +4324,6 @@ TEST_CASE("DcgmHostEngineHandler: AttachGpusToModules")
 
     SECTION("Multiple loaded modules: message sent to each")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         handler.SetModuleLoaded(DcgmModuleIdNvSwitch);
         handler.AttachGpusToModules();
@@ -3483,7 +4337,6 @@ TEST_CASE("DcgmHostEngineHandler: AttachGpusToModules")
 
     SECTION("Unloaded module is skipped")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         handler.AttachGpusToModules();
         REQUIRE(handler.m_moduleMessages.size() == 1u);
@@ -3528,6 +4381,55 @@ static std::unique_ptr<DcgmMessage> MakeModuleCmdMsg(dcgmModuleId_t moduleId,
 
 TEST_CASE("DcgmHostEngineHandler: ProcessModuleCommandMsg")
 {
+    SECTION("Disabled injection API returns a response without dispatching")
+    {
+        ScopedEnvVars envVars({ { INJECTION_APIS_ENV_VAR, std::nullopt } });
+        TestDcgmHostEngineHandler handler;
+        bool hookCalled = false;
+        handler.m_moduleCommandHooks[{ DcgmModuleIdCore, DCGM_CORE_SR_INJECT_FIELD_VALUE }]
+            = [&](dcgm_module_command_header_t *) {
+                  hookCalled = true;
+                  return DCGM_ST_OK;
+              };
+
+        auto msg = MakeModuleCmdMsgWithLength(DcgmModuleIdCore,
+                                              DCGM_CORE_SR_INJECT_FIELD_VALUE,
+                                              dcgm_core_msg_inject_field_value_version,
+                                              sizeof(dcgm_core_msg_inject_field_value_t));
+        msg->SetRequestId(19);
+
+        CHECK(handler.ProcessModuleCommandMsg(42, std::move(msg)) == DCGM_ST_OK);
+        CHECK_FALSE(hookCalled);
+        REQUIRE(handler.m_ipcSends.size() == 1u);
+        CHECK(handler.m_ipcSends[0].connectionId == 42u);
+        auto const *header = handler.m_ipcSends[0].message->GetMessageHdr();
+        CHECK(header->msgType == DCGM_MSG_MODULE_COMMAND);
+        CHECK(header->requestId == 19u);
+        CHECK(header->status == DCGM_ST_NOT_SUPPORTED);
+    }
+
+    SECTION("Enabled injection API dispatches normally")
+    {
+        ScopedEnvVars envVars({ { INJECTION_APIS_ENV_VAR, "1" } });
+        TestDcgmHostEngineHandler handler;
+        bool hookCalled = false;
+        handler.m_moduleCommandHooks[{ DcgmModuleIdCore, DCGM_CORE_SR_INJECT_FIELD_VALUE }]
+            = [&](dcgm_module_command_header_t *) {
+                  hookCalled = true;
+                  return DCGM_ST_OK;
+              };
+
+        auto msg = MakeModuleCmdMsgWithLength(DcgmModuleIdCore,
+                                              DCGM_CORE_SR_INJECT_FIELD_VALUE,
+                                              dcgm_core_msg_inject_field_value_version,
+                                              sizeof(dcgm_core_msg_inject_field_value_t));
+
+        CHECK(handler.ProcessModuleCommandMsg(42, std::move(msg)) == DCGM_ST_OK);
+        CHECK(hookCalled);
+        REQUIRE(handler.m_ipcSends.size() == 1u);
+        CHECK(handler.m_ipcSends[0].message->GetMessageHdr()->status == DCGM_ST_OK);
+    }
+
     SECTION("Length mismatch: DCGM_ST_BADPARAM, no IPC send")
     {
         TestDcgmHostEngineHandler handler;
@@ -3687,6 +4589,11 @@ TEST_CASE("DcgmHostEngineHandler: ProcessModuleCommandMsg")
 
     SECTION("Truncated exact-version core PID_GET_INFO: bad parameter, no dispatch")
     {
+        auto const [version, messageSize] = GENERATE(table<unsigned int, size_t>(
+            { { dcgm_core_msg_pid_get_info_version1, sizeof(dcgm_core_msg_pid_get_info_v1) },
+              { dcgm_core_msg_pid_get_info_version2, sizeof(dcgm_core_msg_pid_get_info_v2) } }));
+        auto const prefixOnly             = GENERATE(true, false);
+        CAPTURE(version, prefixOnly);
         TestDcgmHostEngineHandler handler;
         bool hookCalled = false;
         handler.m_moduleCommandHooks[{ DcgmModuleIdCore, DCGM_CORE_SR_PID_GET_INFO }]
@@ -3697,29 +4604,45 @@ TEST_CASE("DcgmHostEngineHandler: ProcessModuleCommandMsg")
 
         auto msg = MakeModuleCmdMsgWithLength(DcgmModuleIdCore,
                                               DCGM_CORE_SR_PID_GET_INFO,
-                                              dcgm_core_msg_pid_get_info_version,
-                                              sizeof(dcgm_module_command_header_t));
+                                              version,
+                                              prefixOnly ? sizeof(dcgm_module_command_header_t) : messageSize - 1);
 
         REQUIRE(handler.ProcessModuleCommandMsg(1, std::move(msg)) == DCGM_ST_BADPARAM);
         REQUIRE_FALSE(hookCalled);
         REQUIRE(handler.m_ipcSends.empty());
     }
 
-    SECTION("Truncated current-version diag DIAG_SR_RUN: bad parameter, no dispatch")
+    SECTION("Truncated exact-version diag DIAG_SR_RUN variants: bad parameter, no dispatch")
     {
-        TestDcgmHostEngineHandler handler;
-        bool hookCalled                                                      = false;
-        handler.m_moduleCommandHooks[{ DcgmModuleIdDiag, DCGM_DIAG_SR_RUN }] = [&](dcgm_module_command_header_t *) {
-            hookCalled = true;
-            return DCGM_ST_OK;
+        struct RunVersion
+        {
+            unsigned int version;
+            std::size_t size;
         };
 
-        auto msg = MakeModuleCmdMsgWithLength(
-            DcgmModuleIdDiag, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version13, sizeof(dcgm_diag_msg_run_v12) - 1);
+        RunVersion const versions[] = {
+            { dcgm_diag_msg_run_version14, sizeof(dcgm_diag_msg_run_v14) },
+            { dcgm_diag_msg_run_version13, sizeof(dcgm_diag_msg_run_v12) },
+            { dcgm_diag_msg_run_version12, sizeof(dcgm_diag_msg_run_v12) },
+            { dcgm_diag_msg_run_version11, sizeof(dcgm_diag_msg_run_v11) },
+        };
 
-        CHECK(handler.ProcessModuleCommandMsg(1, std::move(msg)) == DCGM_ST_BADPARAM);
-        CHECK_FALSE(hookCalled);
-        CHECK(handler.m_ipcSends.empty());
+        for (auto const &version : versions)
+        {
+            TestDcgmHostEngineHandler handler;
+            bool hookCalled                                                      = false;
+            handler.m_moduleCommandHooks[{ DcgmModuleIdDiag, DCGM_DIAG_SR_RUN }] = [&](dcgm_module_command_header_t *) {
+                hookCalled = true;
+                return DCGM_ST_OK;
+            };
+
+            auto msg
+                = MakeModuleCmdMsgWithLength(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN, version.version, version.size - 1);
+
+            CHECK(handler.ProcessModuleCommandMsg(1, std::move(msg)) == DCGM_ST_BADPARAM);
+            CHECK_FALSE(hookCalled);
+            CHECK(handler.m_ipcSends.empty());
+        }
     }
 
     SECTION("Full-sized exact-version core GET_GPU_STATUS dispatches")
@@ -3788,20 +4711,325 @@ TEST_CASE("DcgmHostEngineHandler: ProcessModuleCommandMsg")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: ProcessMessage")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture,
+                 "DcgmHostEngineHandler: ProcessModuleCommand direct dispatch")
+{
+    SECTION("Invalid module IDs are rejected")
+    {
+        dcgm_module_command_header_t cmd {};
+        cmd.length     = sizeof(cmd);
+        cmd.moduleId   = DcgmModuleIdCount;
+        cmd.subCommand = DCGM_CORE_SR_LOGGING_CHANGED;
+
+        REQUIRE(handler.ProcessModuleCommand(&cmd) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.m_moduleMessages.empty());
+    }
+
+    SECTION("Denylisted modules report not loaded without dispatch")
+    {
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusDenylisted);
+
+        dcgm_module_command_header_t cmd {};
+        cmd.length     = sizeof(cmd);
+        cmd.moduleId   = DcgmModuleIdNvSwitch;
+        cmd.subCommand = DCGM_NVSWITCH_SR_GET_SWITCH_IDS;
+
+        REQUIRE(handler.ProcessModuleCommand(&cmd) == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.m_moduleMessages.empty());
+    }
+
+    SECTION("Loaded modules receive the module command")
+    {
+        handler.SetModuleLoaded(DcgmModuleIdNvSwitch);
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusLoaded);
+
+        dcgm_module_command_header_t cmd {};
+        cmd.length     = sizeof(cmd);
+        cmd.moduleId   = DcgmModuleIdNvSwitch;
+        cmd.subCommand = DCGM_NVSWITCH_SR_GET_SWITCH_IDS;
+        cmd.version    = dcgm_nvswitch_msg_get_switches_version;
+
+        REQUIRE(handler.ProcessModuleCommand(&cmd) == DCGM_ST_OK);
+        REQUIRE(handler.m_moduleMessages.size() == 1u);
+        REQUIRE(handler.m_moduleMessages[0].moduleId == DcgmModuleIdNvSwitch);
+        REQUIRE(handler.m_moduleMessages[0].subCommand == DCGM_NVSWITCH_SR_GET_SWITCH_IDS);
+        REQUIRE(handler.m_moduleMessages[0].version == dcgm_nvswitch_msg_get_switches_version);
+    }
+
+    SECTION("Reloadable loaded modules are marked loaded before dispatch")
+    {
+        handler.SetModuleLoaded(DcgmModuleIdNvSwitch);
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusReloadable);
+
+        dcgm_module_command_header_t cmd {};
+        cmd.length     = sizeof(cmd);
+        cmd.moduleId   = DcgmModuleIdNvSwitch;
+        cmd.subCommand = DCGM_NVSWITCH_SR_GET_SWITCH_IDS;
+
+        REQUIRE(handler.ProcessModuleCommand(&cmd) == DCGM_ST_OK);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdNvSwitch) == DcgmModuleStatusLoaded);
+        REQUIRE(handler.m_moduleMessages.size() == 1u);
+    }
+}
+
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler: LoadModule state guards")
+{
+    // Suppress glibc dlopen loader-internal allocations, not DCGM-owned module instances.
+    DCGM_TEST_LSAN_SCOPE_DISABLE();
+
+    SECTION("Core and out-of-range module ids are rejected")
+    {
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdCore) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdCount) == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("Already loaded module returns OK")
+    {
+        handler.SetModuleLoaded(DcgmModuleIdNvSwitch);
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusLoaded);
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdNvSwitch) == DCGM_ST_OK);
+    }
+
+    SECTION("Modules in terminal not-loaded states are skipped")
+    {
+        auto status = GENERATE(DcgmModuleStatusDenylisted, DcgmModuleStatusFailed, DcgmModuleStatusUnloaded);
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, status);
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdNvSwitch) == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdNvSwitch) == status);
+    }
+
+    SECTION("Reloadable module without an instance falls through to normal loading")
+    {
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusReloadable);
+        handler.SetModuleFilename(DcgmModuleIdNvSwitch, nullptr);
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdNvSwitch) == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdNvSwitch) == DcgmModuleStatusFailed);
+    }
+
+    SECTION("Missing filename marks module failed")
+    {
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdNvSwitch, nullptr);
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdNvSwitch) == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdNvSwitch) == DcgmModuleStatusFailed);
+    }
+
+    SECTION("dlopen failure marks module failed")
+    {
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdNvSwitch, "libdcgm-loadmodule-test-missing.so");
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdNvSwitch) == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdNvSwitch) == DcgmModuleStatusFailed);
+    }
+
+    SECTION("Test module library loads, resolves callbacks, and unloads")
+    {
+        auto modulePath = FindBuildArtifact("libdcgm_hostengine_loadmodule_test_module.so");
+        if (modulePath.empty())
+        {
+            SKIP("libdcgm_hostengine_loadmodule_test_module.so not found");
+        }
+
+        std::string filename = modulePath.string();
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdHealth, filename.c_str());
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdHealth) == DCGM_ST_OK);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusLoaded);
+
+        uint32_t loadedMask   = 0;
+        uint32_t unloadedMask = 0;
+        handler.CallUnloadModules(false, &loadedMask, &unloadedMask);
+
+        REQUIRE((loadedMask & (1u << DcgmModuleIdHealth)) != 0);
+        REQUIRE((unloadedMask & (1u << DcgmModuleIdHealth)) != 0);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusUnloaded);
+    }
+
+    SECTION("Module library missing required symbols fails after dlopen")
+    {
+        auto modulePath = FindBuildArtifact("libdcgm_hostengine_loadmodule_missing_symbols_test_module.so");
+        if (modulePath.empty())
+        {
+            SKIP("libdcgm_hostengine_loadmodule_missing_symbols_test_module.so not found");
+        }
+
+        std::string filename = modulePath.string();
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdHealth, filename.c_str());
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdHealth) == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusFailed);
+    }
+
+    SECTION("Module allocation returning null marks the module failed")
+    {
+        auto modulePath = FindBuildArtifact("libdcgm_hostengine_loadmodule_null_alloc_test_module.so");
+        if (modulePath.empty())
+        {
+            SKIP("libdcgm_hostengine_loadmodule_null_alloc_test_module.so not found");
+        }
+
+        std::string filename = modulePath.string();
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdHealth, filename.c_str());
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdHealth) == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusFailed);
+    }
+
+    SECTION("Loaded module is paused when core is paused")
+    {
+        auto modulePath = FindBuildArtifact("libdcgm_hostengine_loadmodule_test_module.so");
+        if (modulePath.empty())
+        {
+            SKIP("libdcgm_hostengine_loadmodule_test_module.so not found");
+        }
+
+        std::string filename = modulePath.string();
+        handler.SetModuleStatus(DcgmModuleIdCore, DcgmModuleStatusPaused);
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdHealth, filename.c_str());
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdHealth) == DCGM_ST_OK);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusPaused);
+
+        handler.CallUnloadModules();
+    }
+
+    SECTION("Pause failure during load unloads the module and reports not loaded")
+    {
+        auto modulePath = FindBuildArtifact("libdcgm_hostengine_loadmodule_test_module.so");
+        if (modulePath.empty())
+        {
+            SKIP("libdcgm_hostengine_loadmodule_test_module.so not found");
+        }
+
+        std::string filename = modulePath.string();
+        handler.SetModuleStatus(DcgmModuleIdCore, DcgmModuleStatusPaused);
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdHealth, filename.c_str());
+        handler.SetSendModuleMessageReturn(DCGM_ST_GENERIC_ERROR);
+
+        auto const ret = handler.CallLoadModule(DcgmModuleIdHealth);
+
+        REQUIRE(ret == DCGM_ST_MODULE_NOT_LOADED);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusFailed);
+    }
+
+    SECTION("Detached GPUs prevent dlopen")
+    {
+        handler.SetModuleStatus(DcgmModuleIdNvSwitch, DcgmModuleStatusNotLoaded);
+        handler.SetModuleFilename(DcgmModuleIdNvSwitch, "libunused-for-detached-test.so");
+        handler.SetGpusDetached(true);
+
+        REQUIRE(handler.CallLoadModule(DcgmModuleIdNvSwitch) == DCGM_ST_GPUS_DETACHED);
+    }
+}
+
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: UnloadModules state transitions")
+{
+    SECTION("Real unload frees loaded module and clears callbacks")
+    {
+        g_freeModuleCallCount = 0;
+        handler.SetModuleLoaded(DcgmModuleIdHealth);
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusLoaded);
+        handler.SetModuleFreeCallback(DcgmModuleIdHealth, CountModuleFree);
+
+        uint32_t loadedMask   = 0;
+        uint32_t unloadedMask = 0;
+        handler.CallUnloadModules(false, &loadedMask, &unloadedMask);
+
+        REQUIRE(g_freeModuleCallCount == 1);
+        REQUIRE((loadedMask & (1u << DcgmModuleIdHealth)) != 0);
+        REQUIRE((unloadedMask & (1u << DcgmModuleIdHealth)) != 0);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusUnloaded);
+    }
+
+    SECTION("notLoad skips modules outside the mask")
+    {
+        handler.SetModuleLoaded(DcgmModuleIdHealth);
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusLoaded);
+
+        uint32_t mask         = 0;
+        uint32_t unloadedMask = 0;
+        handler.CallUnloadModules(true, &mask, &unloadedMask);
+
+        REQUIRE((mask & (1u << DcgmModuleIdHealth)) != 0);
+        REQUIRE((unloadedMask & (1u << DcgmModuleIdHealth)) == 0);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusLoaded);
+    }
+
+    SECTION("notLoad marks loaded and denylisted modules reloadable")
+    {
+        handler.SetModuleLoaded(DcgmModuleIdHealth);
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusLoaded);
+        handler.SetModuleLoaded(DcgmModuleIdPolicy);
+        handler.SetModuleStatus(DcgmModuleIdPolicy, DcgmModuleStatusDenylisted);
+
+        uint32_t mask = (1u << DcgmModuleIdHealth) | (1u << DcgmModuleIdPolicy);
+        handler.CallUnloadModules(true, &mask, nullptr);
+
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusReloadable);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdPolicy) == DcgmModuleStatusReloadable);
+    }
+
+    SECTION("notLoad resumes paused modules and then resumes paused core")
+    {
+        handler.SetModuleLoaded(DcgmModuleIdCore);
+        handler.SetModuleStatus(DcgmModuleIdCore, DcgmModuleStatusPaused);
+        handler.SetModuleLoaded(DcgmModuleIdHealth);
+        handler.SetModuleStatus(DcgmModuleIdHealth, DcgmModuleStatusPaused);
+
+        uint32_t mask = (1u << DcgmModuleIdCore) | (1u << DcgmModuleIdHealth);
+        handler.CallUnloadModules(true, &mask, nullptr);
+
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdHealth) == DcgmModuleStatusReloadable);
+        REQUIRE(handler.GetModuleStatus(DcgmModuleIdCore) == DcgmModuleStatusLoaded);
+        REQUIRE(handler.m_moduleMessages.size() == 2u);
+        REQUIRE(handler.m_moduleMessages[0].moduleId == DcgmModuleIdHealth);
+        REQUIRE(handler.m_moduleMessages[1].moduleId == DcgmModuleIdCore);
+    }
+}
+
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: ProcessMessage")
 {
     SECTION("DCGM_MSG_MODULE_COMMAND: routed to ProcessModuleCommandMsg")
     {
-        TestDcgmHostEngineHandler handler;
         auto msg = MakeModuleCmdMsg(DcgmModuleIdCore, DCGM_CORE_SR_LOGGING_CHANGED);
         msg->UpdateMsgHdr(DCGM_MSG_MODULE_COMMAND, 0, 0, sizeof(dcgm_module_command_header_t));
         handler.CallProcessMessage(1, std::move(msg));
         REQUIRE(handler.m_ipcSends.size() == 1u);
     }
 
+    SECTION("StaticProcessMessage routes through the supplied handler")
+    {
+        auto msg = MakeModuleCmdMsg(DcgmModuleIdCore, DCGM_CORE_SR_LOGGING_CHANGED);
+        msg->UpdateMsgHdr(DCGM_MSG_MODULE_COMMAND, 0, 0, sizeof(dcgm_module_command_header_t));
+
+        handler.CallStaticProcessMessage(7, std::move(msg));
+
+        REQUIRE(handler.m_ipcSends.size() == 1u);
+        REQUIRE(handler.m_ipcSends[0].connectionId == 7u);
+    }
+
+    SECTION("StaticProcessDisconnect routes through the supplied handler")
+    {
+        dcgm_connection_id_t const connectionId = 9;
+        handler.SetPersistAfterDisconnect(connectionId);
+
+        handler.CallStaticProcessDisconnect(connectionId);
+
+        REQUIRE_FALSE(handler.GetPersistAfterDisconnect(connectionId));
+    }
+
     SECTION("DCGM_MSG_PROTO_REQUEST: silently dropped, no IPC send")
     {
-        TestDcgmHostEngineHandler handler;
         auto msg = std::make_unique<DcgmMessage>();
         msg->UpdateMsgHdr(DCGM_MSG_PROTO_REQUEST, 0, 0, 0);
         handler.CallProcessMessage(1, std::move(msg));
@@ -3810,7 +5038,6 @@ TEST_CASE("DcgmHostEngineHandler: ProcessMessage")
 
     SECTION("Unknown msgType: silently dropped, no IPC send")
     {
-        TestDcgmHostEngineHandler handler;
         auto msg = std::make_unique<DcgmMessage>();
         msg->UpdateMsgHdr(0xDEAD, 0, 0, 0);
         handler.CallProcessMessage(1, std::move(msg));
@@ -3818,9 +5045,8 @@ TEST_CASE("DcgmHostEngineHandler: ProcessMessage")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: WatchHostEngineFields")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: WatchHostEngineFields")
 {
-    TestDcgmHostEngineHandler handler;
     SECTION("NVML not loaded: returns DCGM_ST_OK without touching managers")
     {
         /* m_nvmlLoaded defaults to false — no managers needed */
@@ -3867,9 +5093,8 @@ TEST_CASE("DcgmHostEngineHandler: WatchHostEngineFields")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: OnGroupRemove")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: OnGroupRemove")
 {
-    TestDcgmHostEngineHandler handler;
     SECTION("No loaded modules: no messages sent")
     {
         handler.OnGroupRemove(42);
@@ -3910,11 +5135,10 @@ TEST_CASE("DcgmHostEngineHandler: OnGroupRemove")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: OnFvUpdates")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: OnFvUpdates")
 {
     SECTION("Core-mapped watcher type: no message sent")
     {
-        TestDcgmHostEngineHandler handler;
         DcgmFvBuffer fvBuffer;
         DcgmWatcherType_t watcherTypes[] = { DcgmWatcherTypeClient };
         handler.OnFvUpdates(&fvBuffer, watcherTypes, 1, nullptr);
@@ -3923,7 +5147,6 @@ TEST_CASE("DcgmHostEngineHandler: OnFvUpdates")
 
     SECTION("Non-core watcher, module not loaded: no message sent")
     {
-        TestDcgmHostEngineHandler handler;
         DcgmFvBuffer fvBuffer;
         DcgmWatcherType_t watcherTypes[] = { DcgmWatcherTypeHealthWatch };
         handler.OnFvUpdates(&fvBuffer, watcherTypes, 1, nullptr);
@@ -3932,7 +5155,6 @@ TEST_CASE("DcgmHostEngineHandler: OnFvUpdates")
 
     SECTION("Non-core watcher, module loaded: message sent with correct header")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         DcgmFvBuffer fvBuffer;
         DcgmWatcherType_t watcherTypes[] = { DcgmWatcherTypeHealthWatch };
@@ -3947,7 +5169,6 @@ TEST_CASE("DcgmHostEngineHandler: OnFvUpdates")
 
     SECTION("Multiple watcher types: each routes to the correct module")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         handler.SetModuleLoaded(DcgmModuleIdNvSwitch);
         DcgmFvBuffer fvBuffer;
@@ -3963,7 +5184,6 @@ TEST_CASE("DcgmHostEngineHandler: OnFvUpdates")
 
     SECTION("numWatcherTypes == 0: no messages sent")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         DcgmFvBuffer fvBuffer;
         handler.OnFvUpdates(&fvBuffer, nullptr, 0, nullptr);
@@ -3971,18 +5191,16 @@ TEST_CASE("DcgmHostEngineHandler: OnFvUpdates")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler: OnMigUpdates")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: OnMigUpdates")
 {
     SECTION("No loaded modules: no messages sent")
     {
-        TestDcgmHostEngineHandler handler;
         handler.OnMigUpdates(0);
         REQUIRE(handler.m_moduleMessages.empty());
     }
 
     SECTION("DcgmModuleIdCore skipped even when loaded")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdCore);
         handler.OnMigUpdates(0);
         REQUIRE(handler.m_moduleMessages.empty());
@@ -3990,7 +5208,6 @@ TEST_CASE("DcgmHostEngineHandler: OnMigUpdates")
 
     SECTION("Non-core module loaded: correct header and gpuId forwarded")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         handler.OnMigUpdates(5);
         REQUIRE(handler.m_moduleMessages.size() == 1u);
@@ -4004,7 +5221,6 @@ TEST_CASE("DcgmHostEngineHandler: OnMigUpdates")
 
     SECTION("Multiple loaded modules: Core skipped, others notified")
     {
-        TestDcgmHostEngineHandler handler;
         handler.SetModuleLoaded(DcgmModuleIdHealth);
         handler.SetModuleLoaded(DcgmModuleIdNvSwitch);
         handler.SetModuleLoaded(DcgmModuleIdCore);
@@ -4081,13 +5297,11 @@ TEST_CASE("DcgmHostEngineHandler::LoadNvml injection failure")
     REQUIRE_THROWS_AS(handler.LoadNvml(), std::runtime_error);
     REQUIRE(!handler.IsNvmlLoaded());
 }
+
 #endif
 
-TEST_CASE("DcgmHostEngineHandler::GetLatestSample")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler::GetLatestSample")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("returns DCGM_ST_OK when cache manager succeeds")
     {
         mock.m_getLatestSampleRet = DCGM_ST_OK;
@@ -4110,11 +5324,8 @@ TEST_CASE("DcgmHostEngineHandler::GetLatestSample")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler::HelperGetInt64StatSummary")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler::HelperGetInt64StatSummary")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("error from GetInt64SummaryData is returned directly")
     {
         mock.m_getInt64SummaryRet      = DCGM_ST_NOT_WATCHED;
@@ -4136,11 +5347,8 @@ TEST_CASE("DcgmHostEngineHandler::HelperGetInt64StatSummary")
     }
 }
 
-TEST_CASE("DcgmHostEngineHandler::HelperGetInt32StatSummary")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler::HelperGetInt32StatSummary")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
-
     SECTION("error is propagated from HelperGetInt64StatSummary")
     {
         mock.m_getInt64SummaryRet      = DCGM_ST_NOT_WATCHED;
@@ -4177,10 +5385,8 @@ TEST_CASE("DcgmHostEngineHandler::HelperGetInt32StatSummary")
 /* -----------------------------------------------------------------------
  * GetProcessInfo
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler::GetProcessInfo")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler::GetProcessInfo")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
     MockDcgmCacheManagerBridge bridge(mock);
     DcgmGroupManager gm(&bridge, HostEngineHandler {}, true);
     handler.SetGroupManager(&gm);
@@ -4249,16 +5455,224 @@ TEST_CASE("DcgmHostEngineHandler::GetProcessInfo")
         REQUIRE(handler.GetProcessInfo(DCGM_GROUP_ALL_GPUS, &pidInfo) == DCGM_ST_OK);
         REQUIRE(pidInfo.numGpus == 1u);
         REQUIRE(pidInfo.gpus[0].gpuId == 0u);
-        REQUIRE(pidInfo.summary.startTime == 1000LL);
+        REQUIRE(pidInfo.summary.startTime == 0.001);
+    }
+
+    SECTION("two GPUs aggregate running process stats, PID lists, samples, and health")
+    {
+        auto const [millijoules, expectedJoules] = GENERATE(
+            table<long long, double>({ { 0, 0.0 }, { 1, 0.001 }, { 600, 0.6 }, { 999, 0.999 }, { 1000, 1.0 } }));
+        CAPTURE(millijoules, expectedJoules);
+        handler.SetNvmlLoaded(true);
+        mock.m_entitiesMap[DCGM_FE_GPU] = { { DCGM_FE_GPU, 0 }, { DCGM_FE_GPU, 1 } };
+        mock.m_getLatestProcessInfoRet  = DCGM_ST_OK;
+        mock.m_fp64SummaryValues        = { DCGM_FP64_BLANK, DCGM_FP64_BLANK, DCGM_FP64_BLANK };
+        mock.m_int64SummaryValues       = { DCGM_INT64_BLANK, DCGM_INT64_BLANK, DCGM_INT64_BLANK };
+
+        auto makeKey = [](unsigned int gpuId, unsigned short fieldId) {
+            return MockDcgmCacheManager::FieldEntityKey { DCGM_FE_GPU, gpuId, fieldId };
+        };
+
+        dcgmDevicePidAccountingStats_t runningAccounting {};
+        runningAccounting.startTimestamp = 1000;
+        runningAccounting.activeTimeUsec = 0;
+        runningAccounting.maxMemoryUsage = 4096;
+        dcgmDevicePidAccountingStats_t finishedAccounting {};
+        finishedAccounting.startTimestamp                 = 900;
+        finishedAccounting.activeTimeUsec                 = 200;
+        finishedAccounting.maxMemoryUsage                 = 8192;
+        mock.m_latestProcessInfoByKey[{ 0, pidInfo.pid }] = runningAccounting;
+        mock.m_latestProcessInfoByKey[{ 1, pidInfo.pid }] = finishedAccounting;
+
+        mock.m_int64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION)] = { DCGM_INT64_BLANK };
+        mock.m_fp64SummaryValuesByKey[makeKey(0, DCGM_FI_DEV_BOARD_POWER_WATTS)]         = { 2000.0 };
+        mock.m_int64SummaryValuesByKey[makeKey(1, DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION)] = { millijoules };
+
+        for (unsigned int gpuId : { 0u, 1u })
+        {
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_PCIE_RX_THROUGHPUT)]
+                = { 1, 9, gpuId == 0 ? 4LL : 8LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_PCIE_TX_THROUGHPUT)]
+                = { 2, 10, gpuId == 0 ? 5LL : 9LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_PCIE_REPLAY_TOTAL)] = { gpuId == 0 ? 3LL : 5LL };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_UTIL_RATIO)]
+                = { 0.1, 0.9, gpuId == 0 ? 0.2 : 0.4 };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_MEMORY_UTIL_RATIO)]
+                = { 0.11, 0.8, gpuId == 0 ? 0.3 : 0.5 };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_ECC_DBE_VOL_TOTAL)] = { gpuId == 0 ? 1LL : 2LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_SM_CLOCK_HERTZ)]
+                = { 1000000000, 1600000000, gpuId == 0 ? 1200000000LL : 1400000000LL };
+            mock.m_int64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_MEMORY_CLOCK_HERTZ)]
+                = { 4000000000LL, 5200000000LL, gpuId == 0 ? 4500000000LL : 4700000000LL };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_POWER_THROTTLE_SECONDS_TOTAL)]
+                = { gpuId == 0 ? 10.0 : 20.0 };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_THERMAL_THROTTLE_SECONDS_TOTAL)]
+                = { gpuId == 0 ? 11.0 : 21.0 };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_LIMIT_THROTTLE_SECONDS_TOTAL)]
+                = { gpuId == 0 ? 12.0 : 22.0 };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_LOW_UTIL_THROTTLE_SECONDS_TOTAL)]
+                = { gpuId == 0 ? 13.0 : 23.0 };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_RELIABILITY_THROTTLE_SECONDS_TOTAL)]
+                = { gpuId == 0 ? 14.0 : 24.0 };
+            mock.m_fp64SummaryValuesByKey[makeKey(gpuId, DCGM_FI_DEV_GPU_SYNC_BOOST_THROTTLE_SECONDS_TOTAL)]
+                = { gpuId == 0 ? 15.0 : 25.0 };
+
+            dcgmcm_sample_t xidSample {};
+            xidSample.timestamp                                        = 100000 + gpuId;
+            mock.m_samplesByKey[makeKey(gpuId, DCGM_FI_DEV_XID_ERROR)] = { xidSample };
+            mock.m_uniquePidUtilSamplesByKey[makeKey(gpuId, DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO)]
+                = { dcgmProcessUtilSample_t { gpuId == 0 ? 0.7 : 0.71, pidInfo.pid } };
+            mock.m_uniquePidUtilSamplesByKey[makeKey(gpuId, DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO)]
+                = { dcgmProcessUtilSample_t { gpuId == 0 ? 0.3 : 0.31, pidInfo.pid } };
+        }
+
+        mock.m_uniquePidsByKey[makeKey(0, DCGM_FI_DEV_GPU_COMPUTE_PIDS)] = { 2000, 2001 };
+        mock.m_uniquePidsByKey[makeKey(1, DCGM_FI_DEV_GPU_COMPUTE_PIDS)] = { 2001, 2002 };
+        mock.m_uniquePidsByKey[makeKey(0, DCGM_FI_DEV_GRAPHICS_PIDS)]    = { 3000 };
+        mock.m_uniquePidsByKey[makeKey(1, DCGM_FI_DEV_GRAPHICS_PIDS)]    = { 3000, 3001 };
+
+        auto const healthKey = std::make_pair(DcgmModuleIdHealth, static_cast<unsigned int>(DCGM_HEALTH_SR_CHECK_V5));
+        handler.m_moduleCommandHooks[healthKey] = [](dcgm_module_command_header_t *hdr) {
+            auto *msg                             = reinterpret_cast<dcgm_health_msg_check_v5 *>(hdr);
+            msg->response.version                 = dcgmHealthResponse_version5;
+            msg->response.overallHealth           = DCGM_HEALTH_RESULT_FAIL;
+            msg->response.incidentCount           = 2;
+            msg->response.incidents[0].entityInfo = { DCGM_FE_GPU, 0 };
+            msg->response.incidents[0].system     = DCGM_HEALTH_WATCH_PCIE;
+            msg->response.incidents[0].health     = DCGM_HEALTH_RESULT_WARN;
+            msg->response.incidents[1].entityInfo = { DCGM_FE_GPU, 1 };
+            msg->response.incidents[1].system     = DCGM_HEALTH_WATCH_MEM;
+            msg->response.incidents[1].health     = DCGM_HEALTH_RESULT_FAIL;
+            return DCGM_ST_OK;
+        };
+
+        REQUIRE(handler.GetProcessInfo(DCGM_GROUP_ALL_GPUS, &pidInfo) == DCGM_ST_OK);
+        REQUIRE(pidInfo.numGpus == 2u);
+        REQUIRE(pidInfo.summary.startTime == 0.0009);
+        REQUIRE(pidInfo.summary.endTime == 0.0011);
+        REQUIRE(pidInfo.gpus[0].endTime == 0LL);
+        REQUIRE(pidInfo.gpus[0].energyConsumed == 0.002);
+        CHECK_THAT(pidInfo.gpus[1].energyConsumed, Catch::Matchers::WithinRel(expectedJoules, 1e-12));
+        CHECK_THAT(pidInfo.summary.energyConsumed, Catch::Matchers::WithinRel(expectedJoules + 0.002, 1e-12));
+        CHECK(pidInfo.gpus[0].pcieRxBandwidth.average == 4000LL);
+        CHECK(pidInfo.gpus[1].pcieTxBandwidth.maxValue == 10000LL);
+        CHECK(pidInfo.gpus[0].smClock.average == 1200000000LL);
+        CHECK(pidInfo.gpus[1].memoryClock.maxValue == 5200000000LL);
+        CHECK(pidInfo.gpus[0].smUtilization.average == 0.2);
+        CHECK(pidInfo.gpus[1].memoryUtilization.average == 0.5);
+        CHECK(pidInfo.gpus[0].xidCriticalErrorsTs[0] == 0.1);
+        CHECK(pidInfo.summary.xidCriticalErrorsTs[1] == 0.100001);
+        REQUIRE(pidInfo.summary.pcieReplays == 8LL);
+        REQUIRE(pidInfo.summary.eccDoubleBit == 3u);
+        REQUIRE(pidInfo.summary.maxGpuMemoryUsed == 8192LL);
+        REQUIRE(pidInfo.summary.powerViolationTime == 30LL);
+        REQUIRE(pidInfo.summary.thermalViolationTime == 32LL);
+        REQUIRE(pidInfo.summary.boardLimitViolationTime == 34LL);
+        REQUIRE(pidInfo.summary.lowUtilizationTime == 36LL);
+        REQUIRE(pidInfo.summary.reliabilityViolationTime == 38LL);
+        REQUIRE(pidInfo.summary.syncBoostTime == 40LL);
+        REQUIRE(pidInfo.summary.numOtherComputePids == 3);
+        REQUIRE(pidInfo.summary.otherComputePids[0] == 2000u);
+        REQUIRE(pidInfo.summary.otherComputePids[1] == 2001u);
+        REQUIRE(pidInfo.summary.otherComputePids[2] == 2002u);
+        REQUIRE(pidInfo.summary.numOtherGraphicsPids == 2);
+        REQUIRE(pidInfo.summary.numXidCriticalErrors == 2);
+        REQUIRE(pidInfo.summary.overallHealth == DCGM_HEALTH_RESULT_FAIL);
+        REQUIRE(pidInfo.gpus[0].processUtilization.smUtil == 0.7);
+        REQUIRE(pidInfo.gpus[1].processUtilization.memUtil == 0.31);
+        REQUIRE(pidInfo.gpus[0].incidentCount == 1u);
+        REQUIRE(pidInfo.gpus[1].overallHealth == DCGM_HEALTH_RESULT_FAIL);
+        REQUIRE(mock.m_freeSamplesCallCount == 2);
+    }
+
+    SECTION("PCIe bandwidth scaling rejects negative and overflowing values")
+    {
+        auto const [kilobytes, expectedBytes] = GENERATE(table<long long, long long>(
+            { { LLONG_MIN, DCGM_INT64_BLANK },
+              { -1, DCGM_INT64_BLANK },
+              { 0, 0 },
+              { 1, 1000 },
+              { (DCGM_INT64_BLANK - 1) / 1000 - 1, ((DCGM_INT64_BLANK - 1) / 1000 - 1) * 1000 },
+              { (DCGM_INT64_BLANK - 1) / 1000, (DCGM_INT64_BLANK - 1) / 1000 * 1000 },
+              { (DCGM_INT64_BLANK - 1) / 1000 + 1, DCGM_INT64_BLANK } }));
+        CAPTURE(kilobytes, expectedBytes);
+        handler.SetNvmlLoaded(true);
+        mock.m_entitiesMap[DCGM_FE_GPU] = { { DCGM_FE_GPU, 0 } };
+        for (auto fieldId : { DCGM_FI_DEV_PCIE_RX_THROUGHPUT, DCGM_FI_DEV_PCIE_TX_THROUGHPUT })
+        {
+            mock.m_int64SummaryValuesByKey[{ DCGM_FE_GPU, 0, fieldId }] = { kilobytes, kilobytes, kilobytes };
+        }
+
+        REQUIRE(handler.GetProcessInfo(DCGM_GROUP_ALL_GPUS, &pidInfo) == DCGM_ST_OK);
+        for (auto const &bandwidth : { pidInfo.gpus[0].pcieRxBandwidth, pidInfo.gpus[0].pcieTxBandwidth })
+        {
+            CHECK(bandwidth.minValue == expectedBytes);
+            CHECK(bandwidth.maxValue == expectedBytes);
+            CHECK(bandwidth.average == expectedBytes);
+        }
+    }
+
+    SECTION("base-unit population preserves blank and error sentinels")
+    {
+        auto const [integerBlank, floatingBlank]
+            = GENERATE(table<long long, double>({ { DCGM_INT64_BLANK, DCGM_FP64_BLANK },
+                                                  { DCGM_INT64_NOT_FOUND, DCGM_FP64_NOT_FOUND },
+                                                  { DCGM_INT64_NOT_SUPPORTED, DCGM_FP64_NOT_SUPPORTED },
+                                                  { DCGM_INT64_NOT_PERMISSIONED, DCGM_FP64_NOT_PERMISSIONED } }));
+        CAPTURE(integerBlank, floatingBlank);
+        handler.SetNvmlLoaded(true);
+        mock.m_entitiesMap[DCGM_FE_GPU] = { { DCGM_FE_GPU, 0 } };
+        mock.m_int64SummaryValues       = { integerBlank, integerBlank, integerBlank };
+        mock.m_fp64SummaryValues        = { floatingBlank, floatingBlank, floatingBlank };
+        mock.m_uniquePidUtilSamplesByKey[{ DCGM_FE_GPU, 0, DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO }]
+            = { dcgmProcessUtilSample_t { floatingBlank, pidInfo.pid } };
+        mock.m_uniquePidUtilSamplesByKey[{ DCGM_FE_GPU, 0, DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO }]
+            = { dcgmProcessUtilSample_t { floatingBlank, pidInfo.pid } };
+
+        REQUIRE(handler.GetProcessInfo(DCGM_GROUP_ALL_GPUS, &pidInfo) == DCGM_ST_OK);
+        CHECK(pidInfo.gpus[0].energyConsumed == floatingBlank);
+        CHECK(pidInfo.gpus[0].powerViolationTime == floatingBlank);
+        CHECK(pidInfo.gpus[0].thermalViolationTime == floatingBlank);
+        CHECK(pidInfo.gpus[0].boardLimitViolationTime == floatingBlank);
+        CHECK(pidInfo.gpus[0].lowUtilizationTime == floatingBlank);
+        CHECK(pidInfo.gpus[0].reliabilityViolationTime == floatingBlank);
+        CHECK(pidInfo.gpus[0].syncBoostTime == floatingBlank);
+        CHECK(pidInfo.gpus[0].smUtilization.average == floatingBlank);
+        CHECK(pidInfo.gpus[0].processUtilization.smUtil == floatingBlank);
+        CHECK(pidInfo.gpus[0].processUtilization.memUtil == floatingBlank);
+        CHECK(pidInfo.gpus[0].memoryClock.maxValue == integerBlank);
+        CHECK(pidInfo.gpus[0].pcieRxBandwidth.average == integerBlank);
+    }
+
+    SECTION("sample and PID-list failures are logged but do not fail the request")
+    {
+        handler.SetNvmlLoaded(true);
+        mock.m_entitiesMap[DCGM_FE_GPU]         = { { DCGM_FE_GPU, 0 } };
+        mock.m_getLatestProcessInfoRet          = DCGM_ST_OK;
+        mock.m_latestProcessInfo.startTimestamp = 1000;
+        mock.m_latestProcessInfo.activeTimeUsec = 500;
+        auto makeKey                            = [](unsigned int gpuId, unsigned short fieldId) {
+            return MockDcgmCacheManager::FieldEntityKey { DCGM_FE_GPU, gpuId, fieldId };
+        };
+        mock.m_int64SummaryValues = { DCGM_INT64_BLANK, DCGM_INT64_BLANK, DCGM_INT64_BLANK };
+        mock.m_fp64SummaryValues  = { DCGM_FP64_BLANK };
+        mock.m_uniquePidUtilSamplesByKey[makeKey(0, DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO)]
+            = { dcgmProcessUtilSample_t { 0.0, pidInfo.pid } };
+        mock.m_uniquePidUtilSamplesByKey[makeKey(0, DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO)]
+            = { dcgmProcessUtilSample_t { 0.0, pidInfo.pid } };
+        mock.m_getSamplesRetByKey[makeKey(0, DCGM_FI_DEV_XID_ERROR)]               = DCGM_ST_GENERIC_ERROR;
+        mock.m_getUniquePidListsRetByKey[makeKey(0, DCGM_FI_DEV_GPU_COMPUTE_PIDS)] = DCGM_ST_GENERIC_ERROR;
+
+        REQUIRE(handler.GetProcessInfo(DCGM_GROUP_ALL_GPUS, &pidInfo) == DCGM_ST_OK);
+        REQUIRE(pidInfo.numGpus == 1u);
     }
 }
 
 /* -----------------------------------------------------------------------
  * HelperHealthCheck
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler::HelperHealthCheck")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler::HelperHealthCheck")
 {
-    TestDcgmHostEngineHandler handler;
     dcgmHealthResponse_v5 response = {};
     auto healthKey                 = std::make_pair(DcgmModuleIdHealth, (unsigned int)DCGM_HEALTH_SR_CHECK_V5);
 
@@ -4327,10 +5741,8 @@ TEST_CASE("DcgmHostEngineHandler::HelperHealthCheck")
 /* -----------------------------------------------------------------------
  * WatchFieldGroupAllGpus
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler::WatchFieldGroupAllGpus")
+TEST_CASE_METHOD(DcgmHostEngineHandlerMockCacheManagerTestFixture, "DcgmHostEngineHandler::WatchFieldGroupAllGpus")
 {
-    TestDcgmHostEngineHandler handler;
-    auto &mock = handler.SetMockCacheManager();
     DcgmFieldGroupManager fgm;
     handler.SetFieldGroupManager(&fgm);
     DcgmWatcher watcher(DcgmWatcherTypeClient, DCGM_CONNECTION_ID_NONE);
@@ -4408,15 +5820,28 @@ TEST_CASE("DcgmHostEngineHandler::WatchFieldGroupAllGpus")
         for (auto const &call : mock.m_addFieldWatchCalls)
             REQUIRE(call.entityGroupId == DCGM_FE_GPU);
     }
+
+    SECTION("high-frequency profiling fields are rejected before AddFieldWatch")
+    {
+        mock.m_gpuIds = { 0 };
+
+        std::vector<unsigned short> profField = { DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO };
+        dcgmFieldGrp_t profFg                 = 0;
+        REQUIRE(fgm.AddFieldGroup("allGpusProfHighFreq", profField, &profFg, watcher) == DCGM_ST_OK);
+
+        REQUIRE(handler.CallWatchFieldGroupAllGpus(
+                    profFg, DCGM_PROF_FIELD_MIN_WATCH_INTERVAL_USECS - 1, 30.0, 0, 0, watcher)
+                == DCGM_ST_WATCH_FREQUENCY);
+        REQUIRE(mock.m_addFieldWatchCalls.empty());
+        REQUIRE(mock.m_updateAllFieldsCallCount == 0);
+    }
 }
 
 /* -----------------------------------------------------------------------
  * RunServer
  * ---------------------------------------------------------------------- */
-TEST_CASE("DcgmHostEngineHandler::RunServer")
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler::RunServer")
 {
-    TestDcgmHostEngineHandler handler;
-
     SECTION("vsock with non-numeric socketPath returns DCGM_ST_BADPARAM")
     {
         /* Returns before m_dcgmIpc->Init — m_dcgmIpc stays null, safe */
@@ -4444,8 +5869,74 @@ TEST_CASE("DcgmHostEngineHandler::RunServer")
         handler.SetDcgmIpc(std::make_unique<DcgmIpc>(1));
         auto socketDir      = TempDir::Random("dcgm-runserver-test-");
         auto const sockPath = (socketDir.Path() / "dcgm-runserver-test.sock").string();
+        SkipConditions::SkipIfUnixDomainSocketBindIsForbidden(sockPath);
         REQUIRE(handler.RunServer(0, sockPath.c_str(), DcgmConnectionTypeDomainSocket) == DCGM_ST_OK);
         /* DcgmIpc thread is stopped cleanly by the base-class destructor */
+    }
+
+    SECTION("TCP Init success returns DCGM_ST_OK")
+    {
+        SkipConditions::SkipIfTcpListenIsForbidden();
+        handler.SetDcgmIpc(std::make_unique<DcgmIpc>(1));
+        REQUIRE(handler.RunServer(0, "127.0.0.1", DcgmConnectionTypeTcp) == DCGM_ST_OK);
+    }
+
+    SECTION("vsock with empty socketPath requests bind-any")
+    {
+        handler.SetDcgmIpc(std::make_unique<DcgmIpc>(1));
+        dcgmReturn_t ret = handler.RunServer(0, "", DcgmConnectionTypeVsock);
+        REQUIRE((ret == DCGM_ST_OK || ret == DCGM_ST_INIT_ERROR));
+    }
+
+    SECTION("vsock with numeric socketPath parses cid")
+    {
+        handler.SetDcgmIpc(std::make_unique<DcgmIpc>(1));
+        dcgmReturn_t ret = handler.RunServer(0, "3", DcgmConnectionTypeVsock);
+        REQUIRE((ret == DCGM_ST_OK || ret == DCGM_ST_INIT_ERROR));
+    }
+}
+
+TEST_CASE_METHOD(DcgmHostEngineHandlerTestFixture, "DcgmHostEngineHandler: Child process wrapper error paths")
+{
+    SECTION("Spawn propagates parameter validation failures")
+    {
+        dcgmChildProcessParams_t params {};
+        ChildProcessHandle_t handle = 1;
+        int pid                     = 1;
+
+        REQUIRE(handler.ChildProcessSpawn(params, handle, pid) == DCGM_ST_VER_MISMATCH);
+        REQUIRE(handle == INVALID_CHILD_PROCESS_HANDLE);
+        REQUIRE(pid == 0);
+
+        params.version = dcgmChildProcessParams_version1;
+        handle         = 1;
+        pid            = 1;
+
+        REQUIRE(handler.ChildProcessSpawn(params, handle, pid) == DCGM_ST_BADPARAM);
+        REQUIRE(handle == INVALID_CHILD_PROCESS_HANDLE);
+        REQUIRE(pid == 0);
+    }
+
+    SECTION("Invalid handles are rejected by all handle-based wrappers")
+    {
+        ChildProcessHandle_t const handle = INVALID_CHILD_PROCESS_HANDLE;
+        dcgmChildProcessStatus_t status {};
+        status.version = dcgmChildProcessStatus_version1;
+        int fd         = -1;
+
+        REQUIRE(handler.ChildProcessStop(handle, false) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.ChildProcessGetStatus(handle, status) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.ChildProcessWait(handle, 0) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.ChildProcessDestroy(handle, 0) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.ChildProcessGetStdErrHandle(handle, fd) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.ChildProcessGetStdOutHandle(handle, fd) == DCGM_ST_BADPARAM);
+        REQUIRE(handler.ChildProcessGetDataChannelHandle(handle, fd) == DCGM_ST_BADPARAM);
+        REQUIRE(fd == -1);
+    }
+
+    SECTION("Reset succeeds with no tracked child processes")
+    {
+        REQUIRE(handler.ChildProcessManagerReset() == DCGM_ST_OK);
     }
 }
 

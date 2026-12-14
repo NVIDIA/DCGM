@@ -19,9 +19,9 @@
 #include "Plugin.h"
 
 #include <CudaCommonAnyUniquePtr.hpp>
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <CudaOpsAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <NvvsStructs.h>
 #include <PluginInterface.h>
@@ -37,7 +37,7 @@ public:
                   DcgmNs::DcgmOpsAnyUniquePtr dcgmOps,
                   CudaOpsAnyUniquePtr cudaOps,
                   CudaCommonAnyUniquePtr cudaCommon,
-                  NvvsCommon *nvvsCommon);
+                  NvvsCommon &nvvsCommon);
 
     void Go(std::string const &testName,
             dcgmDiagPluginEntityList_v1 const *entityInfo,
@@ -51,7 +51,7 @@ private:
     CudaOpsAnyUniquePtr m_cudaOpsUnique;         //!< Owned CUDA API interface.
     CudaCommonAnyUniquePtr m_cudaCommonUnique;   //!< Owned CUDA error/reporting helper.
                                                  //! NVVS common state
-    NvvsCommon *m_nvvsCommon;
+    NvvsCommon &m_nvvsCommon;
     dcgmHandle_t m_handle;
     std::unique_ptr<TestParameters> m_defaultTestParameters;
 };

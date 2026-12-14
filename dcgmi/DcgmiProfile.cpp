@@ -33,7 +33,7 @@
 #define COLUMN_FIELD_TAG "Field Tag"
 
 /*****************************************************************************/
-DcgmiProfile::DcgmiProfile(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+DcgmiProfile::DcgmiProfile(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -49,7 +49,7 @@ dcgmReturn_t DcgmiProfile::RunProfileList(dcgmHandle_t dcgmHandle, unsigned int 
     gmg.version = dcgmProfGetMetricGroups_version;
     gmg.gpuId   = gpuId;
 
-    dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmProfGetSupportedMetricGroups(dcgmHandle, &gmg);
+    dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmProfGetSupportedMetricGroups(dcgmHandle, &gmg);
     if (dcgmReturn != DCGM_ST_OK)
     {
         std::cout << "Error: Unable to Get supported metric groups: " << errorString(dcgmReturn) << "." << std::endl;
@@ -105,12 +105,12 @@ dcgmReturn_t DcgmiProfile::RunProfileSetPause(dcgmHandle_t dcgmHandle, bool paus
     if (pause)
     {
         action     = "pause";
-        dcgmReturn = m_dcgmOps->dcgmProfPause(dcgmHandle);
+        dcgmReturn = m_dcgmOps.dcgmProfPause(dcgmHandle);
     }
     else
     {
         action     = "resume";
-        dcgmReturn = m_dcgmOps->dcgmProfResume(dcgmHandle);
+        dcgmReturn = m_dcgmOps.dcgmProfResume(dcgmHandle);
     }
 
     if (dcgmReturn != DCGM_ST_OK)
@@ -130,7 +130,7 @@ DcgmiProfileList::DcgmiProfileList(std::string hostname,
                                    std::string gpuIdsStr,
                                    std::string groupIdStr,
                                    bool outputAsJson,
-                                   DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                   DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProfileObj(dcgmOps)
     , mGpuIdsStr(std::move(gpuIdsStr))
@@ -186,7 +186,7 @@ dcgmReturn_t DcgmiProfileList::SetGpuId(void)
     {
         unsigned int gpuIdList[DCGM_MAX_NUM_DEVICES];
         int count  = 0;
-        dcgmReturn = m_dcgmOps->dcgmGetAllSupportedDevices(m_dcgmHandle, gpuIdList, &count);
+        dcgmReturn = m_dcgmOps.dcgmGetAllSupportedDevices(m_dcgmHandle, gpuIdList, &count);
 
         if (dcgmReturn != DCGM_ST_OK)
         {
@@ -225,7 +225,7 @@ dcgmReturn_t DcgmiProfileList::SetGpuId(void)
     std::unique_ptr<dcgmGroupInfo_t> groupInfo = std::make_unique<dcgmGroupInfo_t>();
     groupInfo->version                         = dcgmGroupInfo_version;
 
-    dcgmReturn = m_dcgmOps->dcgmGroupGetInfo(m_dcgmHandle, groupId, groupInfo.get());
+    dcgmReturn = m_dcgmOps.dcgmGroupGetInfo(m_dcgmHandle, groupId, groupInfo.get());
     if (DCGM_ST_OK != dcgmReturn)
     {
         std::string error = (dcgmReturn == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(dcgmReturn);
@@ -261,7 +261,7 @@ dcgmReturn_t DcgmiProfileList::DoExecuteConnected()
 }
 
 /*****************************************************************************/
-DcgmiProfileSetPause::DcgmiProfileSetPause(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+DcgmiProfileSetPause::DcgmiProfileSetPause(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , mProfileObj(dcgmOps)
     , m_pause(pause)

@@ -23,7 +23,7 @@
 #ifndef COMMANDOUTPUTCONTROLLER_H_
 #define COMMANDOUTPUTCONTROLLER_H_
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <DcgmLogging.h>
 #include <dcgm_structs.h>
@@ -123,7 +123,7 @@ typedef struct
 class GPUErrorOutputController : CommandOutputController
 {
 public:
-    explicit GPUErrorOutputController(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit GPUErrorOutputController(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~GPUErrorOutputController();
 
     /* Display a preset error display containing all the error codes and error
@@ -140,7 +140,7 @@ public:
     void addErrorStringOverride(short fieldId, dcgmReturn_t errorCode, std::string replacement);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
     dcgmStatus_t mErrHandle {};
     std::vector<dcgmErrorStringOverride_t> mStringOverriders;
 };

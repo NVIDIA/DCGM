@@ -22,7 +22,10 @@ target_sources(pcietests
         ../PcieMain.cpp
         ../Pcie.cpp
         ../Brokenp2p.cpp
+        ../PciePluginInfo.cpp
+        ../PciePluginInfo.h
         PciePluginTests.cpp
+        PcieWrapperTests.cpp
         Brokenp2pTests.cpp
 )
 
@@ -36,8 +39,10 @@ target_link_libraries(pcietests
         mock_cublas_ops
         mock_common
         mock_dcgm_ops
+        mock_nvvs
         pcie_bw_checker_interface
         test-utils
+        fmt::fmt
 )
 
 target_link_libraries(pcietests PUBLIC nvvs_interface)

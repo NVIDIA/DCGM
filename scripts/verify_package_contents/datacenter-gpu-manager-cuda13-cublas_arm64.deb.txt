@@ -5,10 +5,10 @@
 ./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/
 ./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublas.so
 ./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublas.so.13
-./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublas.so.13.4.0.1
+./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublas.so.13.10.0.20
 ./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublasLt.so
 ./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublasLt.so.13
-./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublasLt.so.13.4.0.1
+./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/cuda13/lib/libcublasLt.so.13.10.0.20
 ./usr/share/
 ./usr/share/doc/
 ./usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>-cuda13-cublas/

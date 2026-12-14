@@ -19,14 +19,14 @@
 #include "Command.h"
 #include "DcgmiOutput.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs.h>
 
 
 class Module
 {
 public:
-    explicit Module(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Module(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Module();
     dcgmReturn_t RunDenylistModule(dcgmHandle_t dcgmHandle, dcgmModuleId_t moduleId, DcgmiOutput &out);
     dcgmReturn_t RunListModule(dcgmHandle_t dcgmHandle, DcgmiOutput &out);
@@ -34,7 +34,7 @@ public:
     static dcgmReturn_t moduleIdToName(dcgmModuleId_t moduleId, std::string &str);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 };
 
 class DenylistModule : public Command
@@ -43,7 +43,7 @@ public:
     DenylistModule(const std::string &hostname,
                    const std::string &moduleName,
                    bool json,
-                   DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                   DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -57,7 +57,7 @@ private:
 class ListModule : public Command
 {
 public:
-    ListModule(const std::string &hostname, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    ListModule(const std::string &hostname, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

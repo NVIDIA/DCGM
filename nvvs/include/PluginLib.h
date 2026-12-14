@@ -20,7 +20,7 @@
 #include "TestParameters.h"
 #include "dcgm_fields.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <any>
 #include <memory>
@@ -49,7 +49,7 @@ class PluginLib
 {
 public:
     /*****************************************************************************/
-    PluginLib(DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon);
+    PluginLib(DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon);
 
     /*****************************************************************************/
     PluginLib(const PluginLib &other) = delete;
@@ -89,10 +89,26 @@ public:
     std::vector<unsigned short> GetStatFieldIds() const;
 
     /*****************************************************************************/
-    void RunTest(std::string const &testName,
-                 std::vector<dcgmDiagPluginEntityInfo_v1> const &entityInfos,
-                 unsigned int timeout,
-                 TestParameters *tp);
+    /**
+     * Run the named plugin test.
+     *
+     * @param[in] testName Test to run.
+     * @param[in] entityInfos Entities to test.
+     * @param[in] timeout Maximum time allowed for the test.
+     * @param[in] tp Optional test parameters; may be nullptr.
+     *
+     * @return DCGM_ST_OK if the plugin ran and its stats and results were retrieved.
+     *         DCGM_ST_BADPARAM if a required argument is invalid.
+     *         DCGM_ST_PLUGIN_EXCEPTION if a plugin callback throws.
+     *         DCGM_ST_* if PluginLib could not run the test, including the status
+     *         returned by the plugin RunTest, RetrieveCustomStats, or RetrieveResults callback.
+     *
+     * @note GPU pass or fail is reported through GetResult / GetEntityResults, not this return.
+     */
+    dcgmReturn_t RunTest(std::string const &testName,
+                         std::vector<dcgmDiagPluginEntityInfo_v1> const &entityInfos,
+                         unsigned int timeout,
+                         TestParameters *tp);
 
     /*****************************************************************************/
     const std::vector<dcgmDiagCustomStats_t> &GetCustomStats(std::string const &testName) const;
@@ -172,8 +188,8 @@ private:
 
     std::unordered_map<std::string, PluginLibTest> m_tests;
 
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
-    NvvsCommon *m_nvvsCommon;        //!< NVVS common state
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
+    NvvsCommon &m_nvvsCommon;        //!< NVVS common state
     PluginCoreFunctionality m_coreFunctionality;
 
     /**

@@ -79,12 +79,15 @@ public:
     virtual bool NotifyDiagnosticFinished() = 0;
 
     /**
-     * @brief Set the process execution timeout
+     * @brief Set the process execution timeout to @p timeToRun plus @p startupAllowance
      *
-     * @param timeoutInSeconds The timeout for the process execution
-     * @param keepReserved Keep resources reserved for the same duration while no process is detected
+     * @param[in] timeToRun        The diagnostic run time
+     * @param[in] startupAllowance Time allowed between process start and the start of @p timeToRun
+     * @param[in] keepReserved     Keep resources reserved for the same duration while no process is detected
      */
-    virtual void SetProcessExecutionTimeout(std::chrono::seconds timeoutInSeconds, bool keepReserved = false) = 0;
+    virtual void SetProcessExecutionTimeout(std::chrono::seconds timeToRun,
+                                            std::chrono::seconds startupAllowance,
+                                            bool keepReserved) = 0;
 
     /**
      * @brief Set the expected binary path

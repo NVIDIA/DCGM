@@ -15,6 +15,7 @@
 from collections import namedtuple
 from functools import wraps
 import ctypes
+import errno
 import os
 import sys
 import fnmatch
@@ -26,6 +27,7 @@ import stat
 import getpass
 import signal
 import socket
+import time
 try:
     from distro import linux_distribution
 except ImportError:
@@ -185,6 +187,13 @@ def get_user_idinfo(username):
 def get_name_by_uid(uid):
     from pwd import getpwuid
     return getpwuid(uid).pw_name
+
+
+def get_current_user_name():
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return "uid %d" % os.getuid()
 
 
 script_dir = os.path.realpath(sys.path[0])
@@ -437,15 +446,18 @@ def verify_file_permissions(user):
 
     # Not a complete check, but enough to verify absolute path permission
     # issues
+    # Parallel test workers run this concurrently, so the name is per process.
+    filename = os.path.join(os.path.realpath(
+        script_dir), f"test.{os.getpid()}.txt")
     try:
-        filename = os.path.join(os.path.realpath(script_dir), "test.txt")
         f = open(filename, "w")
         f.write("Permission test")
         f.close()
         os.remove(filename)
-    except BaseException:
+    except OSError as e:
         print("Please run the test framework under a less restrictive directory, with RW access to the full path.")
         print("The user '%s' doesn't have sufficient permissions here." % user)
+        print("Failed to write %s: %r" % (filename, e))
         sys.exit(1)
 
 # Exit if either the current user, or specified non-root user appear to lack sufficient
@@ -456,7 +468,7 @@ def verify_user_file_permissions():
     import test_utils
 
     # Check current user
-    verify_file_permissions(getpass.getuser())
+    verify_file_permissions(get_current_user_name())
 
     # Check non-root user, if specified
     user = option_parser.options.non_root_user
@@ -530,13 +542,22 @@ def create_dir(path):
             raise
 
 
-def wait_for_pid_to_die(pid):
-    '''This function returns once the pid no longer exists'''
+def wait_for_pid_to_die(pid, timeout=None):
+    '''Wait for a PID to stop existing; return whether it did when timed out.'''
+    deadline = None if timeout is None else time.monotonic() + timeout
     while True:
         try:
             os.kill(pid, 0)
-        except OSError:
+        except OSError as error:
+            if deadline is not None:
+                if error.errno == errno.ESRCH:
+                    return True
+                raise
             break
+        if deadline is not None:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
 
 def verify_dcgm_service_not_active():
@@ -591,6 +612,7 @@ def verify_nvidia_fabricmanager_service_active_if_needed():
 
 
 def checkDmesgForProblems():
+    ignore_reason = ''
     if not option_parser.options.dvssc_testing:
         ignore_reason = 'Ignored as \'--dvssc-testing\' is not set'
     if option_parser.options.ignore_dmesg_checks:
@@ -710,7 +732,14 @@ def checkProcesses():
 
 def checkSystemLoad():
     try:
-        nproc = os.cpu_count()
+        # Only some platforms can tell which CPUs this process may run on.
+        # The load average has to be measured against those, as a restricted
+        # affinity mask or a container CPU limit leaves fewer than the host
+        # has.
+        if hasattr(os, "sched_getaffinity"):
+            nproc = len(os.sched_getaffinity(0))
+        else:
+            nproc = os.cpu_count() or 1
         warnAt = 0.85 * nproc
         failAt = 1.0 * nproc
     except BaseException:

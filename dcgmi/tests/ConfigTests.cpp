@@ -88,8 +88,8 @@ dcgmConfig_t MakeConfig(unsigned int gpuId, unsigned int computeMode, unsigned i
     config.computeMode                     = computeMode;
     config.eccMode                         = eccMode;
     config.perfState.syncBoost             = 1;
-    config.perfState.targetClocks.memClock = 5100 + gpuId;
-    config.perfState.targetClocks.smClock  = 1500 + gpuId;
+    config.perfState.targetClocks.memClock = (5100LL + gpuId) * 1000000;
+    config.perfState.targetClocks.smClock  = (1500LL + gpuId) * 1000000;
     config.powerLimit.type                 = DCGM_CONFIG_POWER_CAP_INDIVIDUAL;
     config.powerLimit.val                  = 250 + gpuId;
     config.workloadPowerProfiles[0]        = 0x3;
@@ -98,7 +98,7 @@ dcgmConfig_t MakeConfig(unsigned int gpuId, unsigned int computeMode, unsigned i
 
 Config MakeConfigObject(unsigned int groupId, dcgmConfig_t const &config, DcgmNs::MockDcgmOps &mockDcgmOps)
 {
-    Config configObj(&mockDcgmOps);
+    Config configObj(mockDcgmOps);
     dcgmConfig_t configCopy = config;
     REQUIRE(configObj.SetArgs(groupId, &configCopy) == 0);
     return configObj;
@@ -118,7 +118,7 @@ void SetConfigGroup(DcgmNs::MockDcgmOps &mockDcgmOps, std::string const &name, s
 struct ConfigTestFixture
 {
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps { &mockDcgmOps };
+    DcgmNs::DcgmOpsAnyRef dcgmOps { mockDcgmOps };
 };
 } //namespace
 
@@ -255,7 +255,7 @@ TEST_CASE_METHOD(ConfigTestFixture, "Config workload power profile")
     GIVEN("a workload power profile argument")
     {
         auto handle = static_cast<dcgmHandle_t>(0x62);
-        Config config(&mockDcgmOps);
+        Config config(mockDcgmOps);
         dcgmWorkloadPowerProfile_t profile {};
         profile.version        = dcgmWorkloadPowerProfile_version;
         profile.groupId        = 4;

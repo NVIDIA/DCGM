@@ -58,6 +58,7 @@ use arc_swap::ArcSwapOption;
 
 pub mod sinks;
 
+/// Decodes the compact [`LevelFilter`] discriminant stored in [`SinkingLog::max_level`].
 const fn usize_to_level_filter(value: usize) -> LevelFilter {
     match value {
         1 => LevelFilter::Error,
@@ -84,7 +85,9 @@ const fn usize_to_level_filter(value: usize) -> LevelFilter {
 /// All public methods are safe to call from multiple threads. Construction
 /// is `const`, so a `SinkingLog` may live in a `static`.
 pub struct SinkingLog {
+    /// Installed sinks, swapped atomically by [`set_sinks`] and [`add_sink`].
     sinks: ArcSwapOption<Vec<Arc<dyn Log>>>,
+    /// Early-out [`LevelFilter`] stored as `LevelFilter as usize` for the macro fast path.
     max_level: AtomicUsize,
 }
 

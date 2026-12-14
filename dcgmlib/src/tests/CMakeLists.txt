@@ -49,13 +49,63 @@ target_sources(dcgmlibtests
         DcgmVgpuTests.cpp
 )
 
+add_library(dcgm_hostengine_loadmodule_test_module SHARED
+        DcgmHostEngineHandlerLoadModuleTestModule.cpp
+)
+target_link_libraries(dcgm_hostengine_loadmodule_test_module PRIVATE
+        dcgm
+        dcgm_common
+        dcgm_logging
+        dcgm_mutex
+        fmt::fmt
+        modules_objects
+)
+target_compile_definitions(dcgm_hostengine_loadmodule_test_module PRIVATE DCGM_API_EXPORT=1)
+
+add_library(dcgm_hostengine_loadmodule_missing_symbols_test_module SHARED
+        DcgmHostEngineHandlerLoadModuleTestModule.cpp
+)
+target_link_libraries(dcgm_hostengine_loadmodule_missing_symbols_test_module PRIVATE
+        dcgm
+        dcgm_common
+        dcgm_logging
+        dcgm_mutex
+        fmt::fmt
+        modules_objects
+)
+target_compile_definitions(dcgm_hostengine_loadmodule_missing_symbols_test_module PRIVATE
+        DCGM_API_EXPORT=1
+        DCGM_LOAD_MODULE_TEST_OMIT_ALLOC=1
+)
+
+add_library(dcgm_hostengine_loadmodule_null_alloc_test_module SHARED
+        DcgmHostEngineHandlerLoadModuleTestModule.cpp
+)
+target_link_libraries(dcgm_hostengine_loadmodule_null_alloc_test_module PRIVATE
+        dcgm
+        dcgm_common
+        dcgm_logging
+        dcgm_mutex
+        fmt::fmt
+        modules_objects
+)
+target_compile_definitions(dcgm_hostengine_loadmodule_null_alloc_test_module PRIVATE
+        DCGM_API_EXPORT=1
+        DCGM_LOAD_MODULE_TEST_NULL_ALLOC=1
+)
+
+add_dependencies(dcgmlibtests
+        dcgm_hostengine_loadmodule_test_module
+        dcgm_hostengine_loadmodule_missing_symbols_test_module
+        dcgm_hostengine_loadmodule_null_alloc_test_module
+)
+
 target_link_libraries(dcgmlibtests PRIVATE
         dcgmtest_interface
         common_interface
         dcgm_interface
         health_interface
         policy_interface
-        diag_interface
         test-utils
 )
 

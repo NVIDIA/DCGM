@@ -87,7 +87,9 @@ pub type HostEngineAppenderCallbackFp = Option<LoggerCallbackFp>;
 /// borrowed [`CString`] buffers used to populate the C record only need to live
 /// for the duration of the callback invocation.
 pub struct NvvsPluginSink {
+    /// Host-supplied callback; records are dropped when `None`.
     callback: HostEngineAppenderCallbackFp,
+    /// Records more verbose than this level are dropped.
     max_level: LevelFilter,
 }
 
@@ -100,6 +102,7 @@ impl NvvsPluginSink {
     }
 }
 
+/// Maps a [`Level`] to the corresponding NVVS/DCGM `severity` constant.
 const fn level_to_severity(level: Level) -> i32 {
     match level {
         Level::Error => severity::ERROR,
@@ -110,6 +113,7 @@ const fn level_to_severity(level: Level) -> i32 {
     }
 }
 
+/// Converts `value` to a [`CString`], truncating at the first interior NUL byte.
 fn cstring_from_record_field(value: &str) -> CString {
     let prefix = value.split_once('\0').map_or(value, |(prefix, _)| prefix);
     CString::new(prefix).unwrap_or_default()

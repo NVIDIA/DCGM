@@ -37,23 +37,17 @@
 /**
  * The structure stores details about the list options
  * of the dmon by being used as placeholder for
- * storing details like long name, short name and field id.
+ * storing the field name and field id.
  */
 struct FieldDetails
 {
-    FieldDetails(std::string longName, std::string shortName, unsigned short fieldId)
+    FieldDetails(std::string longName, unsigned short fieldId)
         : m_longName(std::move(longName))
-        , m_shortName(std::move(shortName))
         , m_fieldId(fieldId)
     {}
 
-    std::string m_longName;  /*!< Long name of the field. It could be used to lookup the field id
-                                  and short name with -l option. */
-    std::string m_shortName; /*!< Short name of the field. This short name can be used to identify the
-                                  fields used to see the field details when listed using -l option. */
-    unsigned int m_fieldId;  /*!< The Field Id. This could be used with -e option in dcgmi dmon. */
-
-    char m_padding[4] {}; /*!< Padding for alignment */
+    std::string m_longName;   /*!< Field name used to look up the field id with the -l option. */
+    unsigned short m_fieldId; /*!< The Field Id. This could be used with -e option in dcgmi dmon. */
 };
 
 /**
@@ -92,7 +86,9 @@ public:
                   std::chrono::milliseconds updateDelay,
                   int numOfIterations,
                   bool listOptionMentioned,
-                  DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                  bool summaryMode,
+                  bool jsonOutput,
+                  DcgmNs::DcgmOpsAnyRef dcgmOps);
 
     using EntityStats = std::unordered_map<dcgmi_entity_pair_t, std::vector<EntityStatItem>>;
 
@@ -124,6 +120,8 @@ private:
     dcgmGpuGrp_t m_myGroupId;          /*!< Gpu group id of the group created by dmon. */
     dcgmFieldGrp_t m_fieldGroupId;     /*!< Field group id of the fieldgroup created by the dmon.*/
     bool m_list;                       /*!< Boolean value that states if list option is mentioned in the command line.*/
+    bool m_summary;                    /*!< Whether to print cached XID history and exit. */
+    bool m_json;                       /*!< Whether summary output should use JSON. */
     std::vector<FieldDetails> m_fieldDetails {}; /*!< Vector or the field details structure for each field. Populated
                                                     and used when list option is mentioned with command.  */
     std::string m_header;                        /*!< The header for formatting the output. */
@@ -168,6 +166,7 @@ private:
      */
     dcgmReturn_t GetSortedEntities(dcgmGroupInfo_t &dcgmGroupInfo);
 
+    dcgmReturn_t DisplayXidSummary();
     dcgmReturn_t LockWatchAndUpdate();
     void PrintHeaderForOutput() const;
     void SetHeaderForOutput(unsigned short fieldIds[], unsigned int numFields);

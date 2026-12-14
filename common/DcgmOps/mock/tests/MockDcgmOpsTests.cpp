@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <DcgmStringHelpers.h>
 #include <MockDcgmOps.h>
@@ -84,23 +84,23 @@ struct MockDcgmOpsTestFixture
 
 } //namespace
 
-TEST_CASE("DcgmOpsAnyPtr forwards calls to a borrowed DCGM operations object")
+TEST_CASE("DcgmOpsAnyRef forwards calls to a borrowed DCGM operations object")
 {
-    STATIC_REQUIRE(std::is_constructible_v<DcgmNs::DcgmOpsAnyPtr, DcgmNs::MockDcgmOps *>);
+    STATIC_REQUIRE(std::is_constructible_v<DcgmNs::DcgmOpsAnyRef, DcgmNs::MockDcgmOps &>);
     STATIC_REQUIRE_FALSE(std::is_polymorphic_v<DcgmNs::DcgmOps>);
     STATIC_REQUIRE_FALSE(std::is_polymorphic_v<DcgmNs::MockDcgmOps>);
 
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps(&mockDcgmOps);
+    DcgmNs::DcgmOpsAnyRef dcgmOps(mockDcgmOps);
 
     dcgmHandle_t handle = 0;
     dcgmConnectV2Params_t params {};
     params.version = dcgmConnectV2Params_version;
 
-    CHECK(dcgmOps->dcgmInit() == DCGM_ST_OK);
-    CHECK(dcgmOps->dcgmConnect_v2("localhost", &params, &handle) == DCGM_ST_OK);
+    CHECK(dcgmOps.dcgmInit() == DCGM_ST_OK);
+    CHECK(dcgmOps.dcgmConnect_v2("localhost", &params, &handle) == DCGM_ST_OK);
     CHECK(handle == mockDcgmOps.m_handleId);
-    CHECK(dcgmOps->dcgmShutdown() == DCGM_ST_OK);
+    CHECK(dcgmOps.dcgmShutdown() == DCGM_ST_OK);
 }
 
 TEST_CASE("DcgmOpsAnyUniquePtr owns and exposes a borrowed DCGM operations view")
@@ -112,13 +112,13 @@ TEST_CASE("DcgmOpsAnyUniquePtr owns and exposes a borrowed DCGM operations view"
     auto mockDcgmOps                         = std::make_unique<DcgmNs::MockDcgmOps>();
     auto const mockHandle                    = mockDcgmOps->m_handleId;
     DcgmNs::DcgmOpsAnyUniquePtr ownedDcgmOps = std::move(mockDcgmOps);
-    auto borrowedDcgmOps                     = ownedDcgmOps.AsAnyPtr();
+    auto borrowedDcgmOps                     = ownedDcgmOps.AsAnyRef();
     dcgmHandle_t handle                      = 0;
     dcgmConnectV2Params_t params {};
     params.version = dcgmConnectV2Params_version;
 
     CHECK(ownedDcgmOps->dcgmInit() == DCGM_ST_OK);
-    CHECK(borrowedDcgmOps->dcgmConnect_v2("localhost", &params, &handle) == DCGM_ST_OK);
+    CHECK(borrowedDcgmOps.dcgmConnect_v2("localhost", &params, &handle) == DCGM_ST_OK);
     CHECK(handle == mockHandle);
     CHECK(ownedDcgmOps->dcgmShutdown() == DCGM_ST_OK);
 }
@@ -234,6 +234,43 @@ TEST_CASE_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps::dcgmConnect_v3 tracks con
         CHECK(dcgmHandle == 99);
         CHECK(mockDcgmOps.GetConnectV3CallCount() == 1);
         CHECK_FALSE(mockDcgmOps.HasConnection(mockDcgmOps.m_handleId));
+    }
+
+    SECTION("successful disconnect removes the connection before invoking the callback")
+    {
+        dcgmHandle_t dcgmHandle = 0;
+        REQUIRE(mockDcgmOps.dcgmConnect_v3("tcp://127.0.0.1:5555", &connectParams, &dcgmHandle) == DCGM_ST_OK);
+
+        bool callbackCalled                              = false;
+        mockDcgmOps.m_hostEngineState.disconnectCallback = [&](dcgmHandle_t disconnectedHandle) {
+            callbackCalled = true;
+            CHECK(disconnectedHandle == dcgmHandle);
+            CHECK_FALSE(mockDcgmOps.HasConnection(disconnectedHandle));
+            CHECK_FALSE(mockDcgmOps.GetConnectionInfo(disconnectedHandle).has_value());
+        };
+
+        CHECK(mockDcgmOps.dcgmDisconnect(dcgmHandle) == DCGM_ST_OK);
+        CHECK(callbackCalled);
+        CHECK_FALSE(mockDcgmOps.HasConnection(dcgmHandle));
+    }
+
+    SECTION("failed disconnect preserves the connection before invoking the callback")
+    {
+        dcgmHandle_t dcgmHandle = 0;
+        REQUIRE(mockDcgmOps.dcgmConnect_v3("tcp://127.0.0.1:5555", &connectParams, &dcgmHandle) == DCGM_ST_OK);
+        mockDcgmOps.SetDisconnectResult(DCGM_ST_CONNECTION_NOT_VALID);
+
+        bool callbackCalled                              = false;
+        mockDcgmOps.m_hostEngineState.disconnectCallback = [&](dcgmHandle_t disconnectedHandle) {
+            callbackCalled = true;
+            CHECK(disconnectedHandle == dcgmHandle);
+            CHECK(mockDcgmOps.HasConnection(disconnectedHandle));
+            CHECK(mockDcgmOps.GetConnectionInfo(disconnectedHandle).has_value());
+        };
+
+        CHECK(mockDcgmOps.dcgmDisconnect(dcgmHandle) == DCGM_ST_CONNECTION_NOT_VALID);
+        CHECK(callbackCalled);
+        CHECK(mockDcgmOps.HasConnection(dcgmHandle));
     }
 
     CHECK(mockDcgmOps.dcgmConnect_v3("tcp://127.0.0.1:5555", &connectParams, nullptr) == DCGM_ST_BADPARAM);
@@ -726,6 +763,9 @@ TEST_CASE_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps::field value override APIs
             configuredValues[i].fieldId   = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
             configuredValues[i].fieldType = DCGM_FT_INT64;
             configuredValues[i].status    = DCGM_ST_OK;
+            // Keep these timestamps inside the requested [10, 20] window so capacity, not the time filter,
+            // limits the result.
+            configuredValues[i].ts        = 10 + static_cast<long long>(i);
             configuredValues[i].value.i64 = 40 + i;
         }
         mockDcgmOps.m_multipleValuesForFieldState.values
@@ -738,7 +778,7 @@ TEST_CASE_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps::field value override APIs
                 == DCGM_ST_OK);
 
         CHECK(count == 2);
-        CHECK(values[0].value.i64 == 40);
+        CHECK(values[0].value.i64 == 42);
         CHECK(values[1].value.i64 == 41);
         CHECK(mockDcgmOps.m_multipleValuesForFieldState.callCount == 1);
         CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastHandle == handle);
@@ -748,10 +788,54 @@ TEST_CASE_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps::field value override APIs
         CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastEndTs == 20);
         CHECK(mockDcgmOps.m_multipleValuesForFieldState.lastOrder == DCGM_ORDER_DESCENDING);
 
+        count = static_cast<int>(values.size());
+        REQUIRE(mockDcgmOps.dcgmGetMultipleValuesForField(
+                    handle, 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &count, 10, 20, DCGM_ORDER_ASCENDING, values.data())
+                == DCGM_ST_OK);
+        CHECK(count == 2);
+        CHECK(values[0].value.i64 == 40);
+        CHECK(values[1].value.i64 == 41);
+
         count = -1;
         CHECK(mockDcgmOps.dcgmGetMultipleValuesForField(
                   handle, 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &count, 10, 20, DCGM_ORDER_DESCENDING, values.data())
               == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("dcgmGetMultipleValuesForField orders samples by timestamp regardless of configured order")
+    {
+        std::vector<dcgmFieldValue_v1> configuredValues;
+        for (long long const ts : { 30LL, 10LL, 20LL })
+        {
+            dcgmFieldValue_v1 value {};
+            value.version   = dcgmFieldValue_version1;
+            value.fieldId   = DCGM_FI_DEV_GPU_TEMP_CELSIUS;
+            value.fieldType = DCGM_FT_INT64;
+            value.status    = DCGM_ST_OK;
+            value.ts        = ts;
+            value.value.i64 = ts;
+            configuredValues.push_back(value);
+        }
+        mockDcgmOps.m_multipleValuesForFieldState.values = std::move(configuredValues);
+
+        std::array<dcgmFieldValue_v1, 3> values {};
+        int count = static_cast<int>(values.size());
+        REQUIRE(mockDcgmOps.dcgmGetMultipleValuesForField(
+                    handle, 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &count, 0, 0, DCGM_ORDER_ASCENDING, values.data())
+                == DCGM_ST_OK);
+        REQUIRE(count == 3);
+        CHECK(values[0].ts == 10);
+        CHECK(values[1].ts == 20);
+        CHECK(values[2].ts == 30);
+
+        count = static_cast<int>(values.size());
+        REQUIRE(mockDcgmOps.dcgmGetMultipleValuesForField(
+                    handle, 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS, &count, 0, 0, DCGM_ORDER_DESCENDING, values.data())
+                == DCGM_ST_OK);
+        REQUIRE(count == 3);
+        CHECK(values[0].ts == 30);
+        CHECK(values[1].ts == 20);
+        CHECK(values[2].ts == 10);
     }
 
     SECTION("dcgmGetValuesSince_v2 invokes callbacks and updates the next timestamp")
@@ -947,7 +1031,6 @@ TEST_CASE_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps::configuration policy and 
 
     SECTION("health calls copy configured data and record request state")
     {
-        DcgmNs::DcgmOpsAnyPtr dcgmOps(&mockDcgmOps);
         mockDcgmOps.m_healthState.systems = DCGM_HEALTH_WATCH_PCIE;
 
         dcgmHealthSystems_t systems {};
@@ -971,21 +1054,21 @@ TEST_CASE_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps::configuration policy and 
 
         setParams.systems                         = DCGM_HEALTH_WATCH_IMEX;
         mockDcgmOps.m_healthState.strictSetReturn = DCGM_ST_NOT_SUPPORTED;
-        CHECK(dcgmOps->dcgmHealthSet_v3(handle, &setParams) == DCGM_ST_NOT_SUPPORTED);
+        CHECK(mockDcgmOps.dcgmHealthSet_v3(handle, &setParams) == DCGM_ST_NOT_SUPPORTED);
         CHECK(mockDcgmOps.m_healthState.strictSetCallCount == 1);
         CHECK(mockDcgmOps.m_healthState.lastStrictSetParams.groupId == groupId);
         CHECK(mockDcgmOps.m_healthState.lastStrictSetParams.systems == DCGM_HEALTH_WATCH_IMEX);
 
         mockDcgmOps.m_healthState.supportedSystems.systems = DCGM_HEALTH_WATCH_PCIE | DCGM_HEALTH_WATCH_IMEX;
         dcgmHealthSupportedSystems_t supportedSystems {};
-        REQUIRE(dcgmOps->dcgmHealthGetSupportedSystems(handle, &supportedSystems) == DCGM_ST_OK);
+        REQUIRE(mockDcgmOps.dcgmHealthGetSupportedSystems(handle, &supportedSystems) == DCGM_ST_OK);
         CHECK(supportedSystems.version == dcgmHealthSupportedSystems_version);
         CHECK(supportedSystems.systems == (DCGM_HEALTH_WATCH_PCIE | DCGM_HEALTH_WATCH_IMEX));
         CHECK(mockDcgmOps.m_healthState.getSupportedCallCount == 1);
 
         mockDcgmOps.m_healthState.getSupportedReturn = DCGM_ST_FUNCTION_NOT_FOUND;
         supportedSystems.systems                     = 0x4000;
-        CHECK(dcgmOps->dcgmHealthGetSupportedSystems(handle, &supportedSystems) == DCGM_ST_FUNCTION_NOT_FOUND);
+        CHECK(mockDcgmOps.dcgmHealthGetSupportedSystems(handle, &supportedSystems) == DCGM_ST_FUNCTION_NOT_FOUND);
         CHECK(supportedSystems.systems == 0x4000);
 
         mockDcgmOps.m_healthState.response.incidentCount       = 1;
@@ -997,8 +1080,8 @@ TEST_CASE_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps::configuration policy and 
         CHECK(mockDcgmOps.m_healthState.checkCallCount == 1);
         CHECK(mockDcgmOps.dcgmHealthGet(handle, groupId, nullptr) == DCGM_ST_BADPARAM);
         CHECK(mockDcgmOps.dcgmHealthSet_v2(handle, nullptr) == DCGM_ST_BADPARAM);
-        CHECK(dcgmOps->dcgmHealthSet_v3(handle, nullptr) == DCGM_ST_BADPARAM);
-        CHECK(dcgmOps->dcgmHealthGetSupportedSystems(handle, nullptr) == DCGM_ST_BADPARAM);
+        CHECK(mockDcgmOps.dcgmHealthSet_v3(handle, nullptr) == DCGM_ST_BADPARAM);
+        CHECK(mockDcgmOps.dcgmHealthGetSupportedSystems(handle, nullptr) == DCGM_ST_BADPARAM);
         CHECK(mockDcgmOps.dcgmHealthCheck(handle, groupId, nullptr) == DCGM_ST_BADPARAM);
     }
 }
@@ -1422,6 +1505,33 @@ SCENARIO_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps: device attributes override
             mockDcgmOps.m_deviceAttributesState.returnCode = DCGM_ST_GENERIC_ERROR;
             dcgmDeviceAttributes_t attributes {};
             CHECK(mockDcgmOps.dcgmGetDeviceAttributes(handle, 3, &attributes) == DCGM_ST_GENERIC_ERROR);
+        }
+    }
+}
+
+SCENARIO_METHOD(MockDcgmOpsTestFixture, "MockDcgmOps: dcgmPolicyImport_v2 exposes configured parse counts")
+{
+    GIVEN("configured import counts")
+    {
+        mockDcgmOps.m_fieldPolicyState.importReturn       = DCGM_ST_BADPARAM;
+        mockDcgmOps.m_fieldPolicyState.importParsedCount  = 1;
+        mockDcgmOps.m_fieldPolicyState.importSkippedCount = 2;
+
+        THEN("v2 OUT pointers receive the configured counts")
+        {
+            unsigned int parsedCount  = 0;
+            unsigned int skippedCount = 0;
+            CHECK(mockDcgmOps.dcgmPolicyImport_v2(handle, "/tmp/policies.yaml", &parsedCount, &skippedCount)
+                  == DCGM_ST_BADPARAM);
+            CHECK(parsedCount == 1);
+            CHECK(skippedCount == 2);
+            CHECK(mockDcgmOps.m_fieldPolicyState.importCallCount == 1);
+            CHECK(mockDcgmOps.m_fieldPolicyState.lastImportPath == "/tmp/policies.yaml");
+        }
+
+        THEN("null OUT pointers are ignored")
+        {
+            CHECK(mockDcgmOps.dcgmPolicyImport_v2(handle, "/tmp/policies.yaml", nullptr, nullptr) == DCGM_ST_BADPARAM);
         }
     }
 }

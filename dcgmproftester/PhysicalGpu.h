@@ -22,8 +22,8 @@
 #include <CudaWorkerThreadAnyUniquePtr.hpp>
 #include <CudaWorkerThreadFactoryAnyPtr.hpp>
 
-#include <CudaOpsAnyPtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <cuda.h>
 #include <dcgm_structs.h>
 #include <map>
@@ -82,8 +82,8 @@ public:
     PhysicalGpu(DcgmProfTesterAnyPtr tester,
                 unsigned int gpuId,
                 const Arguments_t::Parameters &parameters,
-                DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                CudaOpsAnyPtr cudaOps,
+                DcgmNs::DcgmOpsAnyRef const &dcgmOps,
+                CudaOpsAnyRef cudaOps,
                 CudaWorkerThreadFactoryAnyPtr cudaWorkerFactory,
                 DistributedCudaContextRuntimeAnyUniquePtr runtime);
 
@@ -346,8 +346,8 @@ private:
     /*************************************************************************/
 
     DcgmProfTesterAnyPtr m_tester;                       /* Borrowed controlling tester. */
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;                     /* DCGM API interface */
-    CudaOpsAnyPtr m_cudaOps;                             //!< Borrowed CUDA API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;                     /* DCGM API interface */
+    CudaOpsAnyRef m_cudaOps;                             //!< Borrowed CUDA API interface.
     CudaWorkerThreadFactoryAnyPtr m_cudaWorkerFactory;   //!< Factory used to create CUDA worker threads.
     DistributedCudaContextRuntimeAnyUniquePtr m_runtime; //!< Runtime owned for use by this GPU's contexts.
 

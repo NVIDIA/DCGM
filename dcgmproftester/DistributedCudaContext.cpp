@@ -78,10 +78,10 @@ dcgmReturn_t DistributedCudaContext::Init(int inFd, int outFd)
         return cvdResult;
     }
 
-    if (cuSt = m_cudaOps->cuInit(0); cuSt != CUDA_SUCCESS)
+    if (cuSt = m_cudaOps.cuInit(0); cuSt != CUDA_SUCCESS)
     {
         const char *errorString { nullptr };
-        m_cudaOps->cuGetErrorString(cuSt, &errorString);
+        m_cudaOps.cuGetErrorString(cuSt, &errorString);
 
         m_error << "cuInit returned " << static_cast<unsigned int>(cuSt) << " - " << errorString << " for "
                 << (GetPhysicalGpu()->IsMIG() ? m_cudaVisibleDevices.c_str() : std::to_string(m_device)) << '\n';
@@ -97,10 +97,10 @@ dcgmReturn_t DistributedCudaContext::Init(int inFd, int outFd)
 
         std::string busId = GetPhysicalGpu()->GetGpuBusId().c_str();
 
-        if (cuSt = m_cudaOps->cuDeviceGetByPCIBusId(&m_device, busId.c_str()); cuSt != CUDA_SUCCESS)
+        if (cuSt = m_cudaOps.cuDeviceGetByPCIBusId(&m_device, busId.c_str()); cuSt != CUDA_SUCCESS)
         {
             const char *errorString { nullptr };
-            m_cudaOps->cuGetErrorString(cuSt, &errorString);
+            m_cudaOps.cuGetErrorString(cuSt, &errorString);
             m_error << "cuDeviceGetByPCIBusId returned " << static_cast<unsigned int>(cuSt) << " - " << errorString
                     << " for " << busId.c_str() << '\n';
             return DCGM_ST_GENERIC_ERROR;
@@ -127,10 +127,10 @@ dcgmReturn_t DistributedCudaContext::Init(int inFd, int outFd)
     for (auto [value, cuDevAttr] : attributes)
     {
         bool const isMIG = GetPhysicalGpu()->IsMIG();
-        if (cuSt = m_cudaOps->cuDeviceGetAttribute(value, cuDevAttr, m_device); cuSt != CUDA_SUCCESS)
+        if (cuSt = m_cudaOps.cuDeviceGetAttribute(value, cuDevAttr, m_device); cuSt != CUDA_SUCCESS)
         {
             const char *errorString { nullptr };
-            m_cudaOps->cuGetErrorString(cuSt, &errorString);
+            m_cudaOps.cuGetErrorString(cuSt, &errorString);
             m_error << "cuDeviceGetAttribute(" << static_cast<unsigned int>(cuDevAttr) << ") returned "
                     << static_cast<unsigned int>(cuSt) << " - " << errorString << " for "
                     << (isMIG ? m_cudaVisibleDevices.c_str() : std::to_string(m_device)) << "\n";
@@ -507,8 +507,8 @@ DistributedCudaContext::DistributedCudaContext(PhysicalGpuAnyPtr physicalGpu,
                                                std::map<dcgm_field_entity_group_t, dcgm_field_eid_t> entities,
                                                const dcgmGroupEntityPair_t &entity,
                                                const std::string &cudaVisibleDevices,
-                                               DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                                               CudaOpsAnyPtr cudaOps,
+                                               DcgmNs::DcgmOpsAnyRef dcgmOps,
+                                               CudaOpsAnyRef cudaOps,
                                                DistributedCudaContextRuntimeAnyPtr runtime,
                                                CudaWorkerThreadAnyUniquePtr cudaWorker)
     : m_physicalGpu(physicalGpu)
@@ -606,7 +606,7 @@ dcgmReturn_t DistributedCudaContext::CreateDcgmGroups(void)
     char groupName[256] = { 0 };
     snprintf(groupName, sizeof(groupName), "dpt_%d_%s", getpid(), Device().c_str());
 
-    dcgmReturn = m_dcgmOps->dcgmGroupCreate(GetPhysicalGpu()->GetHandle(), DCGM_GROUP_EMPTY, groupName, &m_groupId);
+    dcgmReturn = m_dcgmOps.dcgmGroupCreate(GetPhysicalGpu()->GetHandle(), DCGM_GROUP_EMPTY, groupName, &m_groupId);
 
     if (dcgmReturn != DCGM_ST_OK)
     {
@@ -621,8 +621,8 @@ dcgmReturn_t DistributedCudaContext::CreateDcgmGroups(void)
          * once.
          */
 
-        m_dcgmOps->dcgmGroupRemoveEntity(GetPhysicalGpu()->GetHandle(), m_groupId, type, id);
-        dcgmReturn = m_dcgmOps->dcgmGroupAddEntity(GetPhysicalGpu()->GetHandle(), m_groupId, type, id);
+        m_dcgmOps.dcgmGroupRemoveEntity(GetPhysicalGpu()->GetHandle(), m_groupId, type, id);
+        dcgmReturn = m_dcgmOps.dcgmGroupAddEntity(GetPhysicalGpu()->GetHandle(), m_groupId, type, id);
 
         if (dcgmReturn != DCGM_ST_OK)
         {
@@ -647,7 +647,7 @@ dcgmReturn_t DistributedCudaContext::DestroyDcgmGroups(void)
             return DCGM_ST_OK;
         }
 
-        dcgmReturn = m_dcgmOps->dcgmGroupDestroy(GetPhysicalGpu()->GetHandle(), m_groupId);
+        dcgmReturn = m_dcgmOps.dcgmGroupDestroy(GetPhysicalGpu()->GetHandle(), m_groupId);
 
         if (dcgmReturn != DCGM_ST_OK)
         {
@@ -742,13 +742,13 @@ dcgmReturn_t DistributedCudaContext::GetLatestDcgmValues(std::map<Entity, dcgmFi
 
     DistributedDcgmValueCbData data(GetPhysicalGpu()->GetGpuId(), m_dcgmValues);
 
-    dcgmReturn = m_dcgmOps->dcgmGetValuesSince_v2(GetPhysicalGpu()->GetHandle(),
-                                                  m_groupId,
-                                                  GetPhysicalGpu()->GetFieldGroupId(),
-                                                  m_sinceTimestamp,
-                                                  &nextSinceTimestamp,
-                                                  dptGetLatestDcgmValueCB,
-                                                  &data);
+    dcgmReturn = m_dcgmOps.dcgmGetValuesSince_v2(GetPhysicalGpu()->GetHandle(),
+                                                 m_groupId,
+                                                 GetPhysicalGpu()->GetFieldGroupId(),
+                                                 m_sinceTimestamp,
+                                                 &nextSinceTimestamp,
+                                                 dptGetLatestDcgmValueCB,
+                                                 &data);
 
     if (dcgmReturn == DCGM_ST_OK)
     {
@@ -1388,8 +1388,8 @@ int DistributedCudaContext::RunTest(void)
                 retSt = RunSubtestSmOccupancy();
             break;
 
-        case DCGM_FI_PROF_PCIE_RX_BYTES:
-        case DCGM_FI_PROF_PCIE_TX_BYTES:
+        case DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
             retSt = RunSubtestPcieBandwidth();
             break;
 
@@ -1407,8 +1407,8 @@ int DistributedCudaContext::RunTest(void)
             retSt = RunSubtestGemmUtil();
             break;
 
-        case DCGM_FI_PROF_NVLINK_RX_BYTES:
-        case DCGM_FI_PROF_NVLINK_TX_BYTES:
+        case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
             retSt = RunSubtestNvLinkBandwidth();
             break;
 
@@ -1641,7 +1641,8 @@ dcgmReturn_t DistributedCudaContext::HandleCudaVisibleDevices()
                                      m_cudaVisibleDevices.c_str());
             respectExisting = false;
         }
-        else if (m_testFieldId == DCGM_FI_PROF_NVLINK_RX_BYTES || m_testFieldId == DCGM_FI_PROF_NVLINK_TX_BYTES)
+        else if (m_testFieldId == DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND
+                 || m_testFieldId == DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND)
         {
             // NvLink tests need all connected GPUs visible for peer-to-peer transfers
             m_message << fmt::format("Overriding CUDA_VISIBLE_DEVICES ({}) for NvLink test: {}\n",

@@ -64,7 +64,7 @@ public:
 class DcgmConfigManager
 {
 public:
-    DcgmConfigManager(dcgmCoreCallbacks_t &pDcc);
+    explicit DcgmConfigManager(dcgmCoreCallbacks_t &pDcc, bool usingInjectionNvml = false);
     virtual ~DcgmConfigManager();
 
     /*****************************************************************************
@@ -122,6 +122,12 @@ public:
      * This method is used to set workload power profile for a GPU group
      *****************************************************************************/
     dcgmReturn_t SetWorkloadPowerProfile(dcgmWorkloadPowerProfile_t *workloadPowerProfile);
+
+    /*****************************************************************************
+     * Clears any previously set target configuration for every GPU in a group, reverting each GPU's
+     * target configuration back to blank. Does not change the GPUs' current/live configuration.
+     *****************************************************************************/
+    dcgmReturn_t ResetConfig(unsigned int groupId, DcgmConfigManagerStatusList *statusList);
 
     /*****************************************************************************
      * Helper method to attach GPUs. This method will set the preserved config for each active GPU.
@@ -225,6 +231,11 @@ protected:
      *****************************************************************************/
     dcgmReturn_t SetConfigGpu(unsigned int gpuId, dcgmConfig_t *setConfig, DcgmConfigManagerStatusList *statusList);
 
+    /******************************************************************************
+     * Helper to clear the target config for a single GPU, reverting it back to blank
+     *****************************************************************************/
+    dcgmReturn_t ResetConfigGpu(unsigned int gpuId, DcgmConfigManagerStatusList *statusList);
+
     /*****************************************************************************
      * Helper method to initialize the alive entities set, this should be called in the constructor and will throw an
      * exception if it fails
@@ -243,6 +254,8 @@ protected:
     }
 
 private:
+    [[nodiscard]] bool HasRequiredPrivileges() const;
+
     /* Array of currently-active target configs. These can be null, so you may have to alloc them */
     dcgmConfig_t *m_activeConfig[DCGM_MAX_NUM_DEVICES];
 
@@ -253,6 +266,7 @@ private:
 
     /* Set of alive entities (e.g., attached GPUs) */
     std::unordered_set<dcgmGroupEntityPair_t> m_aliveEntities;
+    bool m_usingInjectionNvml;
 };
 
 #endif /* DCGMCONFIGMANAGER_H */

@@ -18,9 +18,11 @@
 #include <DcgmNvLinkCachedWatch.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace
@@ -75,6 +77,35 @@ protected:
         return fieldValue;
     }
 
+    static void CheckCachedWatchBandwidthRequest(
+        std::optional<DcgmNs::Cache::NvLinkBandwidthReadRequest> const &request,
+        unsigned int gpuId,
+        unsigned int scopeId,
+        DcgmcmDirection_t direction,
+        unsigned short fieldId,
+        timelib64_t lastQueried)
+    {
+        REQUIRE(request.has_value());
+        CHECK(request->key.gpuId == gpuId);
+        CHECK(request->key.scopeId == scopeId);
+        CHECK(request->direction == direction);
+        CHECK(request->fieldId == fieldId);
+        CHECK(request->lastQueriedUsec == lastQueried);
+    }
+
+    static void CheckBytesPerSecondTranslateIntent(DcgmNs::Cache::NvLinkBandwidthSampleIntent const &intent,
+                                                   long long rawValue)
+    {
+        auto const expectedBytesPerSecond = 1000LL * 1024LL;
+        CHECK(intent.shouldAppend);
+        CHECK(intent.value == expectedBytesPerSecond);
+        CHECK(intent.rawValue == rawValue);
+        CHECK(intent.timestampUsec == 3000000);
+        CHECK(intent.shouldSetLastStatus);
+        CHECK(intent.lastStatus == NVML_SUCCESS);
+        CHECK(intent.logReason == DcgmNs::Cache::NvLinkBandwidthLogReason::None);
+    }
+
     static nvmlFieldValue_t BerField(unsigned int fieldId, nvmlReturn_t nvmlReturn, unsigned long long value)
     {
         nvmlFieldValue_t fieldValue {};
@@ -92,12 +123,20 @@ SCENARIO_METHOD(DcgmNvLinkCachedWatchTestFixture, "DcgmNvLinkCachedWatch: classi
 
     GIVEN("a FE_LINK throughput watch")
     {
+        auto const [fieldId, direction] = GENERATE(table<unsigned short, DcgmcmDirection_t>({
+            { DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK, DcgmcmDirectionAll },
+            { DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK, DcgmcmDirectionTx },
+            { DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK, DcgmcmDirectionRx },
+            { DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND, DcgmcmDirectionAll },
+            { DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND, DcgmcmDirectionTx },
+            { DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND, DcgmcmDirectionRx },
+        }));
+        CAPTURE(fieldId, direction);
         auto watchInfo = LinkWatch(2, 7);
 
-        WHEN("the public field is per-link TX throughput")
+        WHEN("the public field is per-link throughput")
         {
-            auto request
-                = TryGetNvLinkCachedWatchBandwidthRead(watchInfo, DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK, 12345);
+            auto request = TryGetNvLinkCachedWatchBandwidthRead(watchInfo, fieldId, 12345);
 
             THEN("the request identifies the raw GPU, link, and direction")
             {
@@ -106,12 +145,15 @@ SCENARIO_METHOD(DcgmNvLinkCachedWatchTestFixture, "DcgmNvLinkCachedWatch: classi
                 CHECK(request->key.scopeId == 7);
                 CHECK(request->entityGroupId == DCGM_FE_LINK);
                 CHECK(request->entityId == watchInfo.practicalEntityId);
-                CHECK(request->fieldId == DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK);
-                CHECK(request->direction == DcgmcmDirectionTx);
+                CHECK(request->fieldId == fieldId);
+                CHECK(request->direction == direction);
                 CHECK(request->watchGeneration == 23);
                 CHECK(request->maxAgeUsec == 1200);
                 CHECK(request->lastQueriedUsec == 0);
                 CHECK(request->updateLastQueriedUsec);
+                CHECK(IsNvLinkPerLinkBandwidthField(DCGM_FE_LINK, fieldId));
+                CHECK_FALSE(IsNvLinkPerLinkBandwidthField(DCGM_FE_GPU, fieldId));
+                CHECK_FALSE(TryGetNvLinkCachedWatchBandwidthRead(GpuWatch(2), fieldId, 12345).has_value());
             }
         }
     }
@@ -183,6 +225,50 @@ SCENARIO_METHOD(DcgmNvLinkCachedWatchTestFixture, "DcgmNvLinkCachedWatch: classi
                 CHECK(request->direction == DcgmcmDirectionAll);
                 CHECK(request->fieldId == DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND);
                 CHECK(request->lastQueriedUsec == 0);
+            }
+        }
+    }
+
+    GIVEN("a GPU throughput watch with a directional lane bytes-per-second field")
+    {
+        auto watchInfo  = GpuWatch(4);
+        auto const isTx = GENERATE(true, false);
+        auto const lane = GENERATE(0u, 1u, 8u, 16u, 17u);
+        unsigned short const baseFieldId
+            = isTx ? DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND : DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND;
+        unsigned short const fieldId      = static_cast<unsigned short>(baseFieldId + lane);
+        timelib64_t const lastQueried     = static_cast<timelib64_t>(100 + lane);
+        DcgmcmDirection_t const direction = isTx ? DcgmcmDirectionTx : DcgmcmDirectionRx;
+        CAPTURE(isTx, lane, fieldId);
+
+        WHEN("the public field is mapped")
+        {
+            auto request = TryGetNvLinkCachedWatchBandwidthRead(watchInfo, fieldId, lastQueried);
+
+            THEN("the request maps that link with the matching direction")
+            {
+                CheckCachedWatchBandwidthRequest(request, 4, lane, direction, fieldId, lastQueried);
+            }
+        }
+    }
+
+    GIVEN("a GPU throughput watch with a directional all-lanes bytes-per-second field")
+    {
+        auto watchInfo  = GpuWatch(4);
+        auto const isTx = GENERATE(true, false);
+        unsigned short const fieldId
+            = isTx ? DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND : DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND;
+        DcgmcmDirection_t const direction = isTx ? DcgmcmDirectionTx : DcgmcmDirectionRx;
+        CAPTURE(isTx, fieldId);
+
+        WHEN("the public field is mapped")
+        {
+            auto request = TryGetNvLinkCachedWatchBandwidthRead(watchInfo, fieldId, 115);
+
+            THEN("the request uses the aggregate NVML scope with the matching direction")
+            {
+                CheckCachedWatchBandwidthRequest(
+                    request, 4, std::numeric_limits<unsigned>::max(), direction, fieldId, 0);
             }
         }
     }
@@ -700,98 +786,330 @@ SCENARIO_METHOD(DcgmNvLinkCachedWatchTestFixture, "DcgmNvLinkCachedWatch: transl
         }
     }
 
-    GIVEN("a successful combined sample for a bytes-per-second field")
+    GIVEN("a successful sample for a bytes-per-second field")
     {
+        auto const [direction, fieldId] = GENERATE(table<DcgmcmDirection_t, unsigned short>({
+            { DcgmcmDirectionAll, DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND },
+            { DcgmcmDirectionAll, DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND },
+            { DcgmcmDirectionTx, DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND },
+            { DcgmcmDirectionTx, DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND },
+            { DcgmcmDirectionRx, DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND },
+            { DcgmcmDirectionRx, DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND },
+            { DcgmcmDirectionAll, DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND },
+            { DcgmcmDirectionTx, DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND },
+            { DcgmcmDirectionRx, DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND },
+        }));
+        CAPTURE(direction, fieldId);
+
+        unsigned long long const counter = direction == DcgmcmDirectionAll ? 1100ull : 2200ull;
         DcgmNvLinkBandwidthRawResult result { .nvmlReturn = NVML_SUCCESS };
-        result.rx = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, NVML_SUCCESS, 1100, 3000000);
-        result.tx = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, NVML_SUCCESS, 1100, 3000000);
+        if (direction != DcgmcmDirectionTx)
+        {
+            result.rx = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, NVML_SUCCESS, counter, 3000000);
+        }
+        if (direction != DcgmcmDirectionRx)
+        {
+            result.tx = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, NVML_SUCCESS, counter, 3000000);
+        }
         NvLinkBandwidthPreviousSample previous { .rawValue = 200, .timestampUsec = 1000000 };
 
-        WHEN("the result is translated for combined all-lanes bytes per second")
+        WHEN("the result is translated")
         {
-            auto intent = TranslateNvLinkBandwidthResult(
-                result, DcgmcmDirectionAll, previous, 908, DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND);
+            auto intent = TranslateNvLinkBandwidthResult(result, direction, previous, 909, fieldId);
 
             THEN("KiB/s is converted directly to bytes per second")
             {
-                // delta = 2000 KiB over 2 s -> 1000 KiB/s -> 1000 * 1024 bytes/s
-                CHECK(intent.shouldAppend);
-                CHECK(intent.value == 1000LL * 1024LL);
-                CHECK(intent.rawValue == 2200);
-                CHECK(intent.logReason == NvLinkBandwidthLogReason::None);
+                CheckBytesPerSecondTranslateIntent(intent, 2200);
             }
         }
+    }
 
-        WHEN("the result is translated for combined lane L0 bytes per second")
+    GIVEN("per-link samples at conversion boundaries")
+    {
+        auto const [direction, fieldId, legacyFieldId]
+            = GENERATE(table<DcgmcmDirection_t, unsigned short, unsigned short>({
+                { DcgmcmDirectionAll,
+                  DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+                  DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK },
+                { DcgmcmDirectionTx,
+                  DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND,
+                  DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK },
+                { DcgmcmDirectionRx,
+                  DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND,
+                  DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK },
+            }));
+        auto const [counter, previousCounter, expected, legacyExpected]
+            = GENERATE(table<unsigned long long, long long, long long, long long>({
+                { 0, 0, 0, 0 },
+                { 1, 0, 1024, 0 },
+                { 1, 2, DCGM_INT64_BLANK, 0 },
+                { 42000, 0, 43008000, 43 },
+                { 9007199254740990ULL, 0, 9223372036854773760LL, 9223372036854LL },
+                { 9007199254740991ULL, 0, 9223372036854774784LL, 9223372036854LL },
+                { 9007199254740992ULL, 0, DCGM_INT64_BLANK, 9223372036854LL },
+            }));
+        CAPTURE(direction, fieldId, counter, previousCounter);
+        DcgmNvLinkBandwidthRawResult result { .nvmlReturn = NVML_SUCCESS };
+        auto const rx = direction == DcgmcmDirectionTx ? 0ULL : counter;
+        auto const tx = direction == DcgmcmDirectionTx ? counter : 0ULL;
+        result.rx     = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, NVML_SUCCESS, rx, 2000000);
+        result.tx     = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, NVML_SUCCESS, tx, 2000000);
+        NvLinkBandwidthPreviousSample previous { .rawValue = previousCounter, .timestampUsec = 1000000 };
+
+        WHEN("the same counters are translated for old and new fields")
         {
-            auto intent = TranslateNvLinkBandwidthResult(
-                result, DcgmcmDirectionAll, previous, 908, DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND);
+            auto const current = TranslateNvLinkBandwidthResult(result, direction, previous, 2000000, fieldId);
+            auto const legacy  = TranslateNvLinkBandwidthResult(result, direction, previous, 2000000, legacyFieldId);
 
-            THEN("KiB/s is converted directly to bytes per second")
+            THEN("the new field publishes bytes per second or blank and the legacy field publishes MB/s")
+            {
+                CHECK(current.shouldAppend);
+                CHECK(current.value == expected);
+                CHECK(current.rawValue == static_cast<long long>(counter));
+                CHECK(current.timestampUsec == 2000000);
+                CHECK(current.lastStatus == NVML_SUCCESS);
+                CHECK(legacy.shouldAppend);
+                CHECK(legacy.value == legacyExpected);
+                CHECK(legacy.rawValue == current.rawValue);
+            }
+        }
+    }
+
+    GIVEN("a successful sample for a legacy MB/s field")
+    {
+        constexpr auto c_counterValue                = 42'000ULL;
+        constexpr auto c_expectedDirectionalValue    = 43LL;
+        constexpr auto c_expectedCombinedValue       = 86LL;
+        constexpr auto c_expectedDirectionalRawValue = static_cast<long long>(c_counterValue);
+        constexpr auto c_expectedCombinedRawValue    = 2 * c_expectedDirectionalRawValue;
+
+        auto const [direction, fieldId] = GENERATE(table<DcgmcmDirection_t, unsigned short>({
+            { DcgmcmDirectionAll, DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL },
+            { DcgmcmDirectionAll, DCGM_FI_DEV_NVLINK_THROUGHPUT_L0 },
+            { DcgmcmDirectionTx, DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0 },
+            { DcgmcmDirectionRx, DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0 },
+        }));
+        CAPTURE(direction, fieldId);
+
+        DcgmNvLinkBandwidthRawResult result { .nvmlReturn = NVML_SUCCESS };
+        // 84000 KiB combined over 1 s -> 84000 KiB/s
+        result.rx = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, NVML_SUCCESS, c_counterValue, 2000000);
+        result.tx = BandwidthField(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, NVML_SUCCESS, c_counterValue, 2000000);
+        NvLinkBandwidthPreviousSample previous { .rawValue = 0, .timestampUsec = 1000000 };
+
+        WHEN("the result is translated")
+        {
+            auto intent = TranslateNvLinkBandwidthResult(result, direction, previous, 909, fieldId);
+
+            THEN("KiB/s is converted to MB/s using 1024/1e6")
             {
                 CHECK(intent.shouldAppend);
-                CHECK(intent.value == 1000LL * 1024LL);
-                CHECK(intent.rawValue == 2200);
+                CHECK(intent.value
+                      == (direction == DcgmcmDirectionAll ? c_expectedCombinedValue : c_expectedDirectionalValue));
+                CHECK(
+                    intent.rawValue
+                    == (direction == DcgmcmDirectionAll ? c_expectedCombinedRawValue : c_expectedDirectionalRawValue));
                 CHECK(intent.logReason == NvLinkBandwidthLogReason::None);
             }
         }
     }
 }
 
-SCENARIO_METHOD(DcgmNvLinkCachedWatchTestFixture,
-                "DcgmNvLinkCachedWatch: classifies combined throughput bytes-per-second fields")
+SCENARIO_METHOD(DcgmNvLinkCachedWatchTestFixture, "DcgmNvLinkCachedWatch: classifies bytes-per-second field families")
 {
     using namespace DcgmNs::Cache;
 
-    GIVEN("field IDs in and around the combined throughput bytes-per-second range")
-    {
-        THEN("lane and all-lanes IDs in 1630-1648 are classified as bytes-per-second")
-        {
-            CHECK(IsNvLinkCombinedThroughputBytesPerSecondField(DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND));
-            CHECK(IsNvLinkCombinedThroughputBytesPerSecondField(DCGM_FI_DEV_NVLINK_THROUGHPUT_L17_BYTES_PER_SECOND));
-            CHECK(IsNvLinkCombinedThroughputBytesPerSecondField(DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND));
-        }
+    STATIC_REQUIRE(noexcept(IsNvLinkBytesPerSecondField(0)));
 
-        THEN("legacy combined MB/s and unrelated fields are not classified as bytes-per-second")
+    GIVEN("a combined throughput bytes-per-second field id")
+    {
+        auto const fieldId = GENERATE(DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_L1_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_L8_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_L16_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_L17_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND);
+        CAPTURE(fieldId);
+
+        WHEN("the bytes-per-second classifier is queried")
         {
-            CHECK_FALSE(IsNvLinkCombinedThroughputBytesPerSecondField(DCGM_FI_DEV_NVLINK_THROUGHPUT_L0));
-            CHECK_FALSE(IsNvLinkCombinedThroughputBytesPerSecondField(DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL));
-            CHECK_FALSE(IsNvLinkCombinedThroughputBytesPerSecondField(DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0));
-            CHECK_FALSE(IsNvLinkCombinedThroughputBytesPerSecondField(DCGM_FI_DEV_C2C_MAX_BANDWIDTH_BYTES_PER_SECOND));
+            bool const isBytesPerSecond = IsNvLinkBytesPerSecondField(fieldId);
+
+            THEN("the field is recognized as bytes per second")
+            {
+                CHECK(isBytesPerSecond);
+            }
+        }
+    }
+
+    GIVEN("a TX bytes-per-second field id")
+    {
+        auto const fieldId = GENERATE(DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L1_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L8_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L16_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_L17_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND);
+        CAPTURE(fieldId);
+
+        WHEN("the bytes-per-second classifier is queried")
+        {
+            bool const isBytesPerSecond = IsNvLinkBytesPerSecondField(fieldId);
+
+            THEN("the field is recognized as bytes per second")
+            {
+                CHECK(isBytesPerSecond);
+            }
+        }
+    }
+
+    GIVEN("an RX bytes-per-second field id")
+    {
+        auto const fieldId = GENERATE(DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L1_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L8_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L16_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_L17_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND,
+                                      DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND);
+        CAPTURE(fieldId);
+
+        WHEN("the bytes-per-second classifier is queried")
+        {
+            bool const isBytesPerSecond = IsNvLinkBytesPerSecondField(fieldId);
+
+            THEN("the field is recognized as bytes per second")
+            {
+                CHECK(isBytesPerSecond);
+            }
+        }
+    }
+
+    GIVEN("a legacy or unrelated field id")
+    {
+        auto const fieldId = GENERATE(DCGM_FI_DEV_NVLINK_THROUGHPUT_L0,
+                                      DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL,
+                                      DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0,
+                                      DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL,
+                                      DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0,
+                                      DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL,
+                                      DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL,
+                                      DCGM_FI_SYSTEM_FIELD_MAX_IDS,
+                                      DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_TMP_FLOOR_RATIO,
+                                      DCGM_FI_DEV_C2C_MAX_BANDWIDTH_BYTES_PER_SECOND);
+        CAPTURE(fieldId);
+
+        WHEN("the bytes-per-second classifier is queried")
+        {
+            bool const isBytesPerSecond = IsNvLinkBytesPerSecondField(fieldId);
+
+            THEN("the field is not recognized as NVLink bytes per second")
+            {
+                CHECK_FALSE(isBytesPerSecond);
+            }
         }
     }
 }
 
 SCENARIO_METHOD(DcgmNvLinkCachedWatchTestFixture,
-                "DcgmNvLinkCachedWatch: scales combined throughput from KiB/s to published units")
+                "DcgmNvLinkCachedWatch: scales NVLink throughput from KiB/s to published units")
 {
     using namespace DcgmNs::Cache;
 
-    STATIC_REQUIRE(noexcept(ScaleNvLinkCombinedThroughputKiBPerSec(0.0, 0)));
+    STATIC_REQUIRE(noexcept(ScaleNvLinkThroughputKiBPerSec(0.0, 0)));
 
-    GIVEN("KiB/s rates for bytes-per-second combined fields")
+    GIVEN("KiB/s rates for bytes-per-second fields")
     {
-        THEN("inclusive range bounds and an interior ID multiply by 1024")
+        auto const fieldId               = GENERATE(DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_L1_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_L8_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_L16_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_L17_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_TX_L1_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_TX_L8_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_TX_L16_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_TX_L17_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_RX_L1_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_RX_L8_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_RX_L16_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_RX_L17_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND,
+                                                    DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND);
+        auto const [kibPerSec, expected] = GENERATE(table<double, long long>({
+            { 0.0, 0 },
+            { std::numeric_limits<double>::denorm_min(), 0 },
+            { 0.00048828125, 0 },
+            { 0.00146484375, 1 },
+            { 1.0, 1024 },
+            { 1000.0, 1024000 },
+            { 0x1.ffffffffffffep+52, 9223372036854773760LL },
+            { 0x1.fffffffffffffp+52, 9223372036854774784LL },
+        }));
+        CAPTURE(fieldId, kibPerSec);
+
+        WHEN("the rate is scaled")
         {
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(0.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND)
-                  == 0.0);
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(1.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND)
-                  == 1024.0);
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(1000.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_L8_BYTES_PER_SECOND)
-                  == 1000.0 * 1024.0);
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(1000.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND)
-                  == 1000.0 * 1024.0);
+            auto const published = ScaleNvLinkThroughputKiBPerSec(kibPerSec, fieldId);
+
+            THEN("the published unit is bytes per second")
+            {
+                CHECK(published == expected);
+            }
         }
     }
 
-    GIVEN("KiB/s rates for legacy MB/s combined fields")
+    GIVEN("unpublishable rates for per-link bytes-per-second fields")
     {
-        THEN("IDs outside the bytes-per-second range divide by 1000")
+        auto const fieldId   = GENERATE(DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+                                        DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND,
+                                        DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND);
+        auto const kibPerSec = GENERATE(-std::numeric_limits<double>::denorm_min(),
+                                        -1.0,
+                                        0x1p53,
+                                        std::numeric_limits<double>::max(),
+                                        std::numeric_limits<double>::infinity(),
+                                        -std::numeric_limits<double>::infinity(),
+                                        std::numeric_limits<double>::quiet_NaN());
+        CAPTURE(fieldId, kibPerSec);
+
+        THEN("the conversion returns an integer blank without an out-of-range cast")
         {
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(0.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL) == 0.0);
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(1000.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_L0) == 1.0);
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(1000.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL) == 1.0);
-            CHECK(ScaleNvLinkCombinedThroughputKiBPerSec(2500.0, DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL) == 2.5);
+            CHECK(ScaleNvLinkThroughputKiBPerSec(kibPerSec, fieldId) == DCGM_INT64_BLANK);
+        }
+    }
+
+    GIVEN("KiB/s rates for legacy MB/s fields")
+    {
+        auto const fieldId               = GENERATE(DCGM_FI_DEV_NVLINK_THROUGHPUT_L0,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_L17,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL,
+                                                    DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK,
+                                                    DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0,
+                                                    DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L17,
+                                                    DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL,
+                                                    DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK,
+                                                    DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0,
+                                                    DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L17,
+                                                    DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL,
+                                                    DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK);
+        auto const [kibPerSec, expected] = GENERATE(table<double, long long>({
+            { 0.0, 0 },
+            { 1.0, 0 },
+            { 42000.0, 43 },
+        }));
+        CAPTURE(fieldId, kibPerSec);
+
+        THEN("the published unit is decimal megabytes per second")
+        {
+            CHECK(ScaleNvLinkThroughputKiBPerSec(kibPerSec, fieldId) == expected);
         }
     }
 }

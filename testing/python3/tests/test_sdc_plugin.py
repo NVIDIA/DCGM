@@ -229,8 +229,6 @@ def _find_dcgmi_json_test(output, test_name):
         f"dcgmi JSON output did not contain test {test_name}: {output}")
 
 
-# NO HARDWARE
-
 @test_utils.run_only_as_root()
 @test_utils.run_only_on_numa_systems()
 @test_utils.run_only_when_path_exists(
@@ -238,13 +236,15 @@ def _find_dcgmi_json_test(output, test_name):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_heartbeat_timeout_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env(
         "system_pass",
         heartbeat_timeout_seconds=1,
         mocked_missed_heartbeat_interval_sec=4),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_heartbeat_timeout_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_heartbeat_timeout_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_cpu_sdc_heartbeat_timeout_seconds(handle, cpuIds):
     response = _run_cpu_sdc_diag(handle, cpuIds)
@@ -265,8 +265,6 @@ def test_dcgm_cpu_sdc_heartbeat_timeout_seconds(handle, cpuIds):
         "Child process heartbeat timed out")
 
 
-# NO HARDWARE
-
 @test_utils.run_only_as_root()
 @test_utils.run_only_on_numa_systems()
 @test_utils.run_only_when_path_exists(
@@ -274,6 +272,8 @@ def test_dcgm_cpu_sdc_heartbeat_timeout_seconds(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_heartbeat_disabled_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env(
@@ -281,7 +281,7 @@ def test_dcgm_cpu_sdc_heartbeat_timeout_seconds(handle, cpuIds):
         heartbeat_timeout_disabled=1,
         heartbeat_timeout_seconds=1,
         mocked_missed_heartbeat_interval_sec=4),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_heartbeat_disabled_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_heartbeat_disabled_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_cpu_sdc_heartbeat_timeout_disabled(handle, cpuIds):
     response = _run_cpu_sdc_diag(handle, cpuIds)
@@ -313,7 +313,7 @@ def test_dcgmi_cpu_sdc_missing_package_without_binary_env():
         with test_utils.RunStandaloneHostEngine(
                 120,
                 heEnv={"DCGM_SUPPORT_NON_NVIDIA_CPU": "1"},
-                heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_missing_package_home_dir']):
+                heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_missing_package_home_dir')]):
             dcgmi = apps.DcgmiApp(
                 ["diag", "-r", CPU_SDC_TEST_NAME, "-i", "cpu:*"])
             dcgmi.start(timeout=30)
@@ -339,10 +339,12 @@ def test_dcgmi_cpu_sdc_missing_package_without_binary_env():
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("cpu0_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("cpu0_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_cpu_sdc_with_cpu_pass(handle, cpuIds):
     _require_cpu0(cpuIds)
@@ -375,10 +377,12 @@ def test_dcgm_cpu_sdc_with_cpu_pass(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("cpu0_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("cpu0_pass", exit_code=7),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_cpu_sdc_with_cpu_pass_nonzero_exit(handle, cpuIds):
     _require_cpu0(cpuIds)
@@ -409,10 +413,12 @@ def test_dcgm_cpu_sdc_with_cpu_pass_nonzero_exit(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("cpu0_fail_then_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("cpu0_fail_then_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_cpu_sdc_with_cpu_fail_then_pass(handle, cpuIds):
     _require_cpu0(cpuIds)
@@ -448,10 +454,12 @@ def test_dcgm_cpu_sdc_with_cpu_fail_then_pass(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("system_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_cpu_sdc_with_system_pass(handle, cpuIds):
     response = _run_cpu_sdc_diag(handle, cpuIds)
@@ -478,10 +486,12 @@ def test_dcgm_cpu_sdc_with_system_pass(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_r3_r4_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("system_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_r3_r4_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_r3_r4_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_diag_r_3_4_include_cpu_sdc(handle, cpuIds):
     _assert_diag_level_includes_cpu_sdc(handle, cpuIds, skipCpuEud=True)
@@ -496,15 +506,17 @@ def test_dcgm_diag_r_3_4_include_cpu_sdc(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_r3_r4_service_account_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("system_pass"),
     heArgs=[
         '--service-account',
-        'dcgm-tests-service-account',
+        test_utils.service_account_name(),
         '--home-dir',
-        '/var/tmp/test_dcgm_sdc_r3_r4_service_account_home_dir'])
+        test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_r3_r4_service_account_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_diag_r_3_4_include_cpu_sdc_with_service_account(handle, cpuIds):
     _assert_diag_level_includes_cpu_sdc(handle, cpuIds, skipCpuEud=True)
@@ -519,10 +531,12 @@ def test_dcgm_diag_r_3_4_include_cpu_sdc_with_service_account(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_fail_then_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("system_fail_then_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgm_cpu_sdc_with_system_fail_then_pass(handle, cpuIds):
     response = _run_cpu_sdc_diag(handle, cpuIds)
@@ -552,10 +566,12 @@ def test_dcgm_cpu_sdc_with_system_fail_then_pass(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("cpu0_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("cpu0_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_cpu_sdc_plugin_is_allowed(handle, cpuIds):
     response = _run_cpu_sdc_diag(
@@ -582,10 +598,12 @@ def test_cpu_sdc_plugin_is_allowed(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_dcgmi_json_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("system_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_dcgmi_json_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_dcgmi_json_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgmi_cpu_sdc_json_output_has_sdc_binary_version(handle, cpuIds):
     output = _dcgmi_json(_run_cpu_sdc_dcgmi(json_output=True))
@@ -603,10 +621,12 @@ def test_dcgmi_cpu_sdc_json_output_has_sdc_binary_version(handle, cpuIds):
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass_no_version"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_dcgmi_no_version_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("system_pass_no_version"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_dcgmi_no_version_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_dcgmi_no_version_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgmi_cpu_sdc_output_skips_sdc_binary_version_without_version_payload(handle, cpuIds):
     output = _dcgmi_json(_run_cpu_sdc_dcgmi(json_output=True))
@@ -631,10 +651,12 @@ def test_dcgmi_cpu_sdc_output_skips_sdc_binary_version_without_version_payload(h
 @test_utils.run_only_when_path_exists(
     test_helpers.helper_sdc_plugin.result_file_path("system_pass"))
 @test_utils.run_only_when_path_exists("/var/tmp")
+@test_helpers.helper_sdc_plugin.with_clean_sdc_logs(
+    test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_dcgmi_cli_home_dir'))
 @test_utils.run_with_standalone_host_engine(
     120,
     heEnv=test_helpers.helper_sdc_plugin.HE_Env("system_pass"),
-    heArgs=['--home-dir', '/var/tmp/test_dcgm_sdc_dcgmi_cli_home_dir'])
+    heArgs=['--home-dir', test_utils.worker_unique_path('/var/tmp/test_dcgm_sdc_dcgmi_cli_home_dir')])
 @test_utils.run_only_with_live_cpus()
 def test_dcgmi_cpu_sdc_cli_output_has_sdc_binary_version(handle, cpuIds):
     stdout = _dcgmi_stdout(_run_cpu_sdc_dcgmi())

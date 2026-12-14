@@ -16,7 +16,7 @@
 #pragma once
 
 #include <DcgmLogging.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs.h>
 
 /********************************************************************/
@@ -59,7 +59,7 @@ inline unsigned int GetCompatibleCudaMajorVersionForGpu(unsigned int gpuId,
  * @param cudaDriverMinorVersion Current CUDA driver minor version
  * @return CUDA major version to use for CUDA-linked binaries
  */
-inline unsigned int GetCompatibleCudaMajorVersionForGpu(DcgmNs::DcgmOpsAnyPtr dcgmOps,
+inline unsigned int GetCompatibleCudaMajorVersionForGpu(DcgmNs::DcgmOpsAnyRef dcgmOps,
                                                         dcgmHandle_t handle,
                                                         unsigned int gpuId,
                                                         unsigned int cudaDriverMajorVersion,
@@ -72,7 +72,7 @@ inline unsigned int GetCompatibleCudaMajorVersionForGpu(DcgmNs::DcgmOpsAnyPtr dc
     }
 
     dcgmChipArchitecture_t chipArchitecture {};
-    dcgmReturn_t const ret = dcgmOps->dcgmGetGpuChipArchitecture(handle, gpuId, &chipArchitecture);
+    dcgmReturn_t const ret = dcgmOps.dcgmGetGpuChipArchitecture(handle, gpuId, &chipArchitecture);
     if (ret != DCGM_ST_OK)
     {
         log_warning(

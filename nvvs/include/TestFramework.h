@@ -64,14 +64,25 @@ class TestFramework
 {
 public:
     TestFramework(std::vector<std::unique_ptr<EntitySet>> &entitySets,
-                  DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                  NvvsCommon *nvvsCommon,
-                  DcgmHandle *dcgmHandle,
-                  DcgmSystemBase *dcgmSystem);
+                  DcgmNs::DcgmOpsAnyRef dcgmOps,
+                  NvvsCommon &nvvsCommon,
+                  DcgmHandle &dcgmHandle,
+                  DcgmSystemBase &dcgmSystem);
     ~TestFramework();
 
     // methods
     void Go(std::vector<std::unique_ptr<EntitySet>> &entitySets);
+
+    /**
+     * Runs the tests and sends the final frames through the supplied channel.
+     *
+     * @tparam ChannelClientT Channel type providing bool Write(std::span<char const>).
+     * @param[in,out] entitySets Entity sets whose requested tests will run.
+     * @param[in,out] channel Channel receiving the run status and final response.
+     * @note A failed run-status write suppresses the final response.
+     */
+    template <typename ChannelClientT>
+    void Go(std::vector<std::unique_ptr<EntitySet>> &entitySets, ChannelClientT &channel);
 
     void loadPlugins(HangDetectMonitor *monitor);
 
@@ -191,10 +202,10 @@ private:
     // Arch, etc.
     std::optional<dcgm_field_eid_t> m_validGpuId;
 
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
-    NvvsCommon *m_nvvsCommon;        // NVVS common state
-    DcgmHandle *m_dcgmHandle;        // DCGM connection handle.
-    DcgmSystemBase *m_dcgmSystem;    // DCGM system interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
+    NvvsCommon &m_nvvsCommon;        // NVVS common state
+    DcgmHandle &m_dcgmHandle;        // DCGM connection handle.
+    DcgmSystemBase &m_dcgmSystem;    // DCGM system interface.
 
     // new plugin loading
     std::vector<std::unique_ptr<PluginLibT>> m_plugins;

@@ -116,6 +116,32 @@ TEST_CASE("EqualsAsciiCaseInsensitive")
     CHECK_FALSE(DcgmNs::EqualsAsciiCaseInsensitive("true", "trua"));
 }
 
+SCENARIO("StringHelpers: diagnostic filenames reject paths and unsafe basenames")
+{
+    auto const [filename, valid] = GENERATE(Catch::Generators::table<std::string, bool>({
+        { "a", true },
+        { "ab", true },
+        { "stats", true },
+        { "run-2_gpu.json", true },
+        { "_stats", true },
+        { std::string(DCGM_PATH_LEN - 2, 'a'), true },
+        { std::string(DCGM_PATH_LEN - 1, 'a'), true },
+        { std::string(DCGM_PATH_LEN, 'a'), false },
+        { std::string(DCGM_PATH_LEN + 1, 'a'), false },
+        { "", false },
+        { "/tmp/stats", false },
+        { "dir/stats", false },
+        { "../stats", false },
+        { "stats..json", false },
+        { ".stats", false },
+        { "-stats", false },
+        { "stats name", false },
+        { std::string("stats\0suffix", 12), false },
+    }));
+    CAPTURE(filename);
+    CHECK(DcgmNs::IsValidDiagFilename(filename) == valid);
+}
+
 TEST_CASE("strictStrToInt")
 {
     using namespace DcgmNs;

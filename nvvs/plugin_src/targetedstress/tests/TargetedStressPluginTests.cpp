@@ -110,7 +110,7 @@ public:
                      std::unique_ptr<MockCudaOps> cudaOps,
                      std::unique_ptr<MockCublasOps> cublasOps,
                      std::unique_ptr<MockCudaCommon> cudaCommon,
-                     NvvsCommon *nvvsCommon)
+                     NvvsCommon &nvvsCommon)
         : ConstantPerf(handle,
                        std::move(dcgmOps),
                        std::move(cudaOps),
@@ -142,7 +142,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::Init handles empty 
                                                      std::move(mockCudaOpsUnique),
                                                      std::move(mockCublasOpsUnique),
                                                      std::move(mockCudaCommonUnique),
-                                                     &nvvsCommon);
+                                                     nvvsCommon);
 
         SECTION("nullptr entity list is rejected")
         {
@@ -177,7 +177,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::Go handles early ex
                                                      std::move(mockCudaOpsUnique),
                                                      std::move(mockCublasOpsUnique),
                                                      std::move(mockCudaCommonUnique),
-                                                     &nvvsCommon);
+                                                     nvvsCommon);
 
         SECTION("unknown test names return before initialization")
         {
@@ -223,7 +223,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::Go generic mode kee
                                                          std::move(mockCudaOpsUnique),
                                                          std::move(mockCublasOpsUnique),
                                                          std::move(mockCudaCommonUnique),
-                                                         &nvvsCommon);
+                                                         nvvsCommon);
     auto entityList = MakeTargetedStressEntityListPtr(1, DcgmEntityStatusOk, 0);
     std::array<dcgmDiagPluginTestParameter_t, 3> params {
         MakeTargetedStressStringParameter(TS_STR_IS_ALLOWED, "False"),
@@ -245,7 +245,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::CheckGpuPerf valida
                             std::move(mockCudaOpsUnique),
                             std::move(mockCublasOpsUnique),
                             std::move(mockCudaCommonUnique),
-                            &nvvsCommon);
+                            nvvsCommon);
         dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(1, DcgmEntityStatusOk, 1);
         cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
         REQUIRE(cp.Init(&entityList));
@@ -299,7 +299,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture,
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(1, DcgmEntityStatusOk, 1);
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
     REQUIRE(cp.Init(&entityList));
@@ -322,7 +322,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::CheckPassFail sets 
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(2, DcgmEntityStatusOk, 1);
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
     REQUIRE(cp.Init(&entityList));
@@ -344,7 +344,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::RunTest rejects nul
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
 
     CHECK_FALSE(cp.RunTest(nullptr));
 }
@@ -357,7 +357,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture,
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(1, DcgmEntityStatusOk, 1);
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
@@ -384,7 +384,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::RunTest queues shor
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(1, DcgmEntityStatusOk, 1);
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
@@ -410,7 +410,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::RunTest queues SGEM
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(1, DcgmEntityStatusOk, 1);
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
@@ -447,7 +447,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::CudaInit()")
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     mockCudaOps->cudaStreamCreateResult = cudaErrorInvalidValue;
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), *entityList);
     CHECK(cp.Init(entityList.get()) == true);
@@ -487,7 +487,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::CudaInit initialize
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(1, DcgmEntityStatusOk, 1);
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
@@ -520,7 +520,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::CudaInit handles CU
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityList = MakeTargetedStressEntityList(1, DcgmEntityStatusOk, 1);
     cp.InitializeForEntityList(cp.GetTargetedStressTestName(), entityList);
@@ -584,7 +584,7 @@ TEST_CASE_METHOD(TargetedStressTestFixture, "TargetedStress::Go reports DCGM_FR_
                         std::move(mockCudaOpsUnique),
                         std::move(mockCublasOpsUnique),
                         std::move(mockCudaCommonUnique),
-                        &nvvsCommon);
+                        nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory = true;
     ScopedAtomic stopGuard(main_should_stop, 1);
 

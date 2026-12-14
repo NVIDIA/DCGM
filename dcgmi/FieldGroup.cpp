@@ -44,7 +44,7 @@ static const std::string FG_FIELD_IDS_TAG = "Field IDs";
 
 
 /*****************************************************************************/
-FieldGroup::FieldGroup(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+FieldGroup::FieldGroup(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -58,7 +58,7 @@ dcgmReturn_t FieldGroup::RunGroupListAll(dcgmHandle_t dcgmHandle, bool json)
 
     memset(&allGroupInfo, 0, sizeof(allGroupInfo));
     allGroupInfo.version = dcgmAllFieldGroup_version;
-    result               = m_dcgmOps->dcgmFieldGroupGetAll(dcgmHandle, &allGroupInfo);
+    result               = m_dcgmOps.dcgmFieldGroupGetAll(dcgmHandle, &allGroupInfo);
 
     if (DCGM_ST_OK != result)
     {
@@ -108,7 +108,7 @@ dcgmReturn_t FieldGroup::RunGroupCreate(dcgmHandle_t dcgmHandle)
         return result;
     }
 
-    result = m_dcgmOps->dcgmFieldGroupCreate(
+    result = m_dcgmOps.dcgmFieldGroupCreate(
         dcgmHandle, fieldIds.size(), fieldIds.data(), m_fieldGroupName.c_str(), &newFieldGroupId);
     if (DCGM_ST_OK != result)
     {
@@ -129,7 +129,7 @@ dcgmReturn_t FieldGroup::RunGroupDestroy(dcgmHandle_t dcgmHandle)
     dcgmReturn_t result           = DCGM_ST_OK;
     dcgmFieldGrp_t dcgmFieldGrpId = (dcgmFieldGrp_t)(intptr_t)m_fieldGroupId;
 
-    result = m_dcgmOps->dcgmFieldGroupDestroy(dcgmHandle, dcgmFieldGrpId);
+    result = m_dcgmOps.dcgmFieldGroupDestroy(dcgmHandle, dcgmFieldGrpId);
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -158,7 +158,7 @@ dcgmReturn_t FieldGroup::RunGroupInfo(dcgmHandle_t dcgmHandle, bool json)
     fieldGroupInfo.version      = dcgmFieldGroupInfo_version;
     fieldGroupInfo.fieldGroupId = (dcgmFieldGrp_t)(intptr_t)m_fieldGroupId;
 
-    result = m_dcgmOps->dcgmFieldGroupGetInfo(dcgmHandle, &fieldGroupInfo);
+    result = m_dcgmOps.dcgmFieldGroupGetInfo(dcgmHandle, &fieldGroupInfo);
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Field Group is not found" : errorString(result);
@@ -269,7 +269,7 @@ void FieldGroup::SetFieldIdsString(std::string fieldIdsString)
  *****************************************************************************/
 
 /*****************************************************************************/
-FieldGroupCreate::FieldGroupCreate(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+FieldGroupCreate::FieldGroupCreate(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , fieldGroupObj(obj)
 {
@@ -293,7 +293,7 @@ dcgmReturn_t FieldGroupCreate::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-FieldGroupDestroy::FieldGroupDestroy(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+FieldGroupDestroy::FieldGroupDestroy(std::string hostname, FieldGroup &obj, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , fieldGroupObj(obj)
 {
@@ -316,7 +316,7 @@ dcgmReturn_t FieldGroupDestroy::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-FieldGroupListAll::FieldGroupListAll(std::string hostname, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+FieldGroupListAll::FieldGroupListAll(std::string hostname, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , fieldGroupObj(dcgmOps)
 {
@@ -338,7 +338,7 @@ dcgmReturn_t FieldGroupListAll::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-FieldGroupInfo::FieldGroupInfo(std::string hostname, FieldGroup &obj, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+FieldGroupInfo::FieldGroupInfo(std::string hostname, FieldGroup &obj, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , fieldGroupObj(obj)
 {

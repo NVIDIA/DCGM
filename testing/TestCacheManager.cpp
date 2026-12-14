@@ -295,7 +295,7 @@ void GetUniquePidLists(TestDcgmCacheManager &cacheManager, std::vector<dcgmGroup
     unsigned int otherGraphicsPids[DCGM_MAX_PID_INFO_NUM];
     for (auto const &entity : entities)
     {
-        for (auto field : { DCGM_FI_DEV_GRAPHICS_PIDS, DCGM_FI_DEV_COMPUTE_PIDS })
+        for (auto field : { DCGM_FI_DEV_GRAPHICS_PIDS, DCGM_FI_DEV_GPU_COMPUTE_PIDS })
         {
             unsigned int numPids = DCGM_MAX_PID_INFO_NUM;
             cacheManager.GetUniquePidLists(
@@ -1256,7 +1256,7 @@ int TestCacheManager::TestWatchesVisited()
 
     int retSt = 0;
     std::vector<unsigned short> validFieldIds;
-    std::bitset<DCGM_FI_MAX_FIELDS>
+    std::bitset<DCGM_FI_SYSTEM_FIELD_MAX_IDS>
         fieldIdIsGlobal; /* 1/0 of if each entry in validFieldIds is global (1) or not (0) */
 
     DcgmWatcher watcher(DcgmWatcherTypeClient, DCGM_CONNECTION_ID_NONE);
@@ -1660,7 +1660,7 @@ int TestCacheManager::TestInjection()
     memset(&sample, 0, sizeof(sample));
 
     /* test for each field */
-    for (fieldIndex = 1; fieldIndex < DCGM_FI_MAX_FIELDS; fieldIndex++)
+    for (fieldIndex = 1; fieldIndex < DCGM_FI_SYSTEM_FIELD_MAX_IDS; fieldIndex++)
     {
         fieldMeta = DcgmFieldGetById(fieldIndex);
         if (!fieldMeta)
@@ -1759,7 +1759,7 @@ int TestCacheManager::TestSummary()
     memset(&sample, 0, sizeof(sample));
 
     /* test for each field */
-    for (fieldIndex = 1; fieldIndex < DCGM_FI_MAX_FIELDS; fieldIndex++)
+    for (fieldIndex = 1; fieldIndex < DCGM_FI_SYSTEM_FIELD_MAX_IDS; fieldIndex++)
     {
         fieldMeta = DcgmFieldGetById(fieldIndex);
         if (!fieldMeta)
@@ -2713,11 +2713,11 @@ int TestCacheManager::TestGetLatestSampleNoDataFvBuffer()
 
 std::vector<unsigned short> TestCacheManager::GetRandomGpuFieldIds(int numFieldIds) const
 {
-    int pickSize = std::min(numFieldIds, static_cast<int>(DCGM_FI_FIRST_NVSWITCH_FIELD_ID - 1));
+    int pickSize = std::min(numFieldIds, static_cast<int>(DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID - 1));
     std::vector<unsigned short> fieldIds;
-    fieldIds.reserve(DCGM_FI_FIRST_NVSWITCH_FIELD_ID);
+    fieldIds.reserve(DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID);
 
-    for (int i = 1; i < DCGM_FI_FIRST_NVSWITCH_FIELD_ID; i++)
+    for (int i = 1; i < DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID; i++)
     {
         fieldIds.push_back(i);
     }
@@ -2913,7 +2913,6 @@ int TestCacheManager::TestPublicMethodRaceAndDeadlock()
         // ResetNvmlInjectFuncCallCount (skip testing API)
         // RemoveNvmlInjectedGpu (skip testing API)
         // RestoreNvmlInjectedGpu (skip testing API)
-        // CreateNvmlInjectionDevice (skip testing API)
         // InjectNvmlFieldValue (skip testing API)
         std::bind(&CreateAllNvlinksP2PStatus, std::ref(*cacheManager)),
         std::bind(&GetDriverVersion, std::ref(*cacheManager)),
@@ -3312,4 +3311,4 @@ int TestCacheManager::Run()
 
 /*****************************************************************************/
 
-static_assert(sizeof(std::bitset<DCGM_FI_MAX_FIELDS>) < 10000, "Bitset is too large for stack allocation");
+static_assert(sizeof(std::bitset<DCGM_FI_SYSTEM_FIELD_MAX_IDS>) < 10000, "Bitset is too large for stack allocation");

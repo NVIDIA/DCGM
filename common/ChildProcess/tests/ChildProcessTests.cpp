@@ -126,3 +126,28 @@ SCENARIO_METHOD(ChildProcessTestFixture, "ChildProcess: GetStdErrBuffer does not
         }
     }
 }
+
+SCENARIO("ChildProcess: PID remains available after a successful process exits")
+{
+    GIVEN("an immediately exiting process")
+    {
+        IoContext ioContext;
+        ChildProcess process;
+        process.Create(ioContext, "/bin/true");
+
+        WHEN("the process is launched and allowed to exit")
+        {
+            process.Run();
+            process.Wait();
+            auto const pid = process.GetPid();
+
+            THEN("its launch identity and exit state remain observable")
+            {
+                REQUIRE(pid.has_value());
+                CHECK(*pid > 0);
+                CHECK_FALSE(process.IsAlive());
+                CHECK(process.GetExitCode() == 0);
+            }
+        }
+    }
+}

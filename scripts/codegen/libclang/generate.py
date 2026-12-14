@@ -62,6 +62,7 @@ python3 scripts/codegen/libclang/generate.py \
             sys.path.insert(0, code_generator_dir_str)
         try:
             import generate_any_value
+            import generate_any_ref
             import generate_any_ptr
             import generate_any_unique_ptr
             import generate_concept
@@ -70,12 +71,14 @@ python3 scripts/codegen/libclang/generate.py \
                 f"Could not import generator modules. Check your code generator path. Error: {e}") from e
         generator_fn_map = {
             "any_value": generate_any_value.run_generator,
+            "any_ref": generate_any_ref.run_generator,
             "any_ptr": generate_any_ptr.run_generator,
             "any_unique_ptr": generate_any_unique_ptr.run_generator,
             "concept": generate_concept.run_generator,
         }
         policy_type_map = {
             "any_value": generate_any_value.AnyValuePolicies,
+            "any_ref": generate_any_ref.AnyRefPolicies,
             "any_ptr": generate_any_ptr.AnyPtrPolicies,
             "any_unique_ptr": generate_any_unique_ptr.AnyUniquePtrPolicies,
             "concept": generate_concept.ConceptPolicies,

@@ -18,6 +18,7 @@
 
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "CustomStatHolder.h"
@@ -33,7 +34,7 @@
 #include "dcgm_agent.h"
 #include "dcgm_structs.h"
 #include "timelib.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <json/json.h>
 
 #define VALUE "value"
@@ -49,6 +50,9 @@ typedef struct
 {
     unsigned short fieldId;
     const char *thresholdName;
+    std::string_view errorThresholdName; //!< Error-threshold entry naming this field's threshold, or empty.
+                                         //!< Refers to a namespace-scope constant, so it is never owned and
+                                         //!< outlives every use.
 } errorType_t;
 
 extern errorType_t standardErrorFields[];
@@ -67,13 +71,24 @@ public:
     virtual dcgmReturn_t GetFieldSummary(dcgmFieldSummaryRequest_t &request);
 
     virtual std::string GetGpuUtilizationNote(unsigned int gpuId, timelib64_t startTime);
+
+    /**
+     * Check whether a GPU is currently above its maximum operating temperature.
+     *
+     * @param[in]  gpuId GPU entity ID to query.
+     * @param[out] error Temperature violation error populated when the GPU is above its maximum operating
+     *                   temperature.
+     * @return @c true when the current temperature is above the maximum operating temperature; @c false when it is
+     *         not, or when either temperature cannot be read.
+     */
+    [[nodiscard]] bool IsGpuTemperatureAboveMaxOperatingTemperature(unsigned int gpuId, DcgmError &error);
 };
 
 class DcgmRecorder : public DcgmRecorderBase
 {
 public:
     DcgmRecorder(DcgmRecorder &&other) noexcept;
-    DcgmRecorder(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon);
+    DcgmRecorder(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon);
     ~DcgmRecorder();
 
     /*
@@ -195,7 +210,8 @@ public:
                          long long maxTemp,
                          std::vector<DcgmError> &fatalErrorList,
                          std::vector<DcgmError> &ignoredErrorList,
-                         timelib64_t startTime);
+                         timelib64_t startTime,
+                         bool reportAsThresholdViolation);
 
     /*
      * Iterates through the stored values to check if there is ever a jump that is greater than or equal to
@@ -391,14 +407,14 @@ public:
 
 private:
     //! NVVS common state
-    NvvsCommon *m_nvvsCommon;
+    NvvsCommon &m_nvvsCommon;
     std::vector<unsigned short> m_fieldIds;
     std::vector<unsigned int> m_gpuIds;
     dcgmFieldGrp_t m_fieldGroupId;
     std::map<std::string, std::map<std::string, std::string>> m_groupSingleData;
 
     DcgmHandle m_dcgmHandle;
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
     DcgmGroup m_dcgmGroup;
     DcgmSystem m_dcgmSystem;
 
@@ -471,7 +487,8 @@ private:
                          unsigned int gpuId,
                          std::vector<DcgmError> &fatalErrorList,
                          std::vector<DcgmError> &ignoredErrorList,
-                         timelib64_t startTime);
+                         timelib64_t startTime,
+                         bool reportAsThresholdViolation);
 
     /**
      * Check and report on non-fatal conditions.

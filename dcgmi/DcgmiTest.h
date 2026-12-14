@@ -25,7 +25,7 @@
 class DcgmiTest : public Command
 {
 public:
-    explicit DcgmiTest(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+    explicit DcgmiTest(DcgmNs::DcgmOpsAnyRef dcgmOps)
         : Command(dcgmOps)
     {}
 
@@ -74,7 +74,7 @@ public:
                     unsigned int gpuId,
                     std::string fieldId,
                     bool isGroup,
-                    DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                    DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -97,7 +97,7 @@ public:
                 std::string fieldId,
                 unsigned int pTime,
                 std::string injectValue,
-                DcgmNs::DcgmOpsAnyPtr dcgmOps);
+                DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -113,7 +113,7 @@ private:
 class ModulesPauseResume : public Command
 {
 public:
-    ModulesPauseResume(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    ModulesPauseResume(std::string hostname, bool pause, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

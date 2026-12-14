@@ -261,6 +261,8 @@ def test_nvsdm_live_composite_field_telemetry(handle):
 
     fieldIds = [dcgm_fields.DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX,
                 dcgm_fields.DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX,
+                dcgm_fields.DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL,
+                dcgm_fields.DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL,
                 ]
 
     updateFrequencyUsec = 200000  # 200ms
@@ -274,11 +276,18 @@ def test_nvsdm_live_composite_field_telemetry(handle):
         entities=switchEntities)
     dr.SetHandle(handle)
 
+    # The first composite sample can take longer than sleepTime on large fabrics
+    initialDeadline = time.monotonic() + 10
     for i in range(5):
-        time.sleep(sleepTime)
-
-        switchLatest = dr.GetLatestEntityValuesAsFieldIdDict()[
-            dcgm_fields.DCGM_FE_SWITCH]
+        while True:
+            time.sleep(sleepTime)
+            latest = dr.GetLatestEntityValuesAsFieldIdDict().get(
+                dcgm_fields.DCGM_FE_SWITCH, {})
+            switchLatest = {switchId: latest.get(
+                switchId, {}) for switchId in switchIds}
+            if i > 0 or time.monotonic() >= initialDeadline or all(
+                    len(fields) == len(fieldIds) for fields in switchLatest.values()):
+                break
 
         for switchId in switchIds:
             if len(switchLatest[switchId]) != len(fieldIds):
@@ -304,6 +313,10 @@ def test_nvsdm_live_composite_field_telemetry(handle):
                             extraFieldIds)
 
                 assert len(switchLatest[switchId]) == len(fieldIds), errmsg
+
+            for fieldId in fieldIds:
+                assert fieldId in switchLatest[switchId], \
+                    "Switch %d is missing field %d" % (switchId, fieldId)
 
 
 def helper_is_active_link(linkId, linkStates):

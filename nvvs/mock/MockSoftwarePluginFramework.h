@@ -17,7 +17,7 @@
 
 #include <DcgmHandle.h>
 #include <DcgmNvvsResponseWrapper.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmSystem.h>
 #include <dcgm_structs.h>
 
@@ -37,10 +37,10 @@ class MockSoftwarePluginFramework
 public:
     explicit MockSoftwarePluginFramework(std::vector<Gpu *> const &gpuList,
                                          EntitySet &entitySet,
-                                         DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                                         NvvsCommon *,
-                                         DcgmHandle *dcgmHandle,
-                                         DcgmSystemBase *dcgmSystem);
+                                         DcgmNs::DcgmOpsAnyRef dcgmOps,
+                                         NvvsCommon &,
+                                         DcgmHandle &dcgmHandle,
+                                         DcgmSystemBase &dcgmSystem);
 
     void SetInjectedErrors(std::vector<dcgmDiagError_v1> const &errors);
 
@@ -62,10 +62,10 @@ private:
 
 inline MockSoftwarePluginFramework::MockSoftwarePluginFramework(std::vector<Gpu *> const &gpuList,
                                                                 EntitySet &entitySet,
-                                                                DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                                                                NvvsCommon *,
-                                                                DcgmHandle *dcgmHandle,
-                                                                DcgmSystemBase *dcgmSystem)
+                                                                DcgmNs::DcgmOpsAnyRef dcgmOps,
+                                                                NvvsCommon &,
+                                                                DcgmHandle &dcgmHandle,
+                                                                DcgmSystemBase &dcgmSystem)
 {
     (void)gpuList;
     (void)entitySet;

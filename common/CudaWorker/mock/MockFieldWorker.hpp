@@ -33,7 +33,7 @@ class MockFieldWorker : public FieldWorkerBase
 {
 public:
     MockFieldWorker(CudaWorkerDevice_t cudaDevice,
-                    CudaOpsAnyPtr cudaOps,
+                    CudaOpsAnyRef cudaOps,
                     unsigned int fieldId,
                     MockFieldWorkerDutyCycleSync *dutyCycleSync)
         : FieldWorkerBase(cudaDevice, cudaOps, fieldId)

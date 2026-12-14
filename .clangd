@@ -1,0 +1,5 @@
+CompileFlags:
+  # TODO: Realign with presets file once that is updated
+  CompilationDatabase: _out/build/Linux-amd64-x86_64-RelWithDebInfo
+  # TODO: remove when clang support merges
+  Remove: [-fcanon-prefix-map]

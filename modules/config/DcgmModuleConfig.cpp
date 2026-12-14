@@ -21,11 +21,13 @@
 #include <dcgm_api_export.h>
 #include <fmt/format.h>
 
+#include <cstdlib>
+
 /*****************************************************************************/
 DcgmModuleConfig::DcgmModuleConfig(dcgmCoreCallbacks_t &dcc)
     : DcgmModuleWithCoreProxy(dcc)
 {
-    mpConfigManager = std::make_unique<DcgmConfigManager>(dcc);
+    mpConfigManager = std::make_unique<DcgmConfigManager>(dcc, std::getenv("NVML_INJECTION_MODE") != nullptr);
 }
 
 /*****************************************************************************/
@@ -33,7 +35,7 @@ DcgmModuleConfig::~DcgmModuleConfig()
 {}
 
 /*****************************************************************************/
-dcgmReturn_t DcgmModuleConfig::ProcessSetConfig(dcgm_config_msg_set_v1 *msg)
+dcgmReturn_t DcgmModuleConfig::ProcessSetConfig(dcgm_config_msg_set_t *msg)
 {
     unsigned int groupId;
     dcgmReturn_t dcgmReturn;
@@ -64,7 +66,7 @@ dcgmReturn_t DcgmModuleConfig::ProcessSetConfig(dcgm_config_msg_set_v1 *msg)
 }
 
 /*****************************************************************************/
-dcgmReturn_t DcgmModuleConfig::ProcessGetConfig(dcgm_config_msg_get_v1 *msg)
+dcgmReturn_t DcgmModuleConfig::ProcessGetConfig(dcgm_config_msg_get_t *msg)
 {
     unsigned int groupId;
     dcgmReturn_t dcgmReturn;
@@ -172,6 +174,40 @@ dcgmReturn_t DcgmModuleConfig::ProcessSetWorkloadPowerProfile(dcgm_config_msg_se
     return dcgmReturn;
 }
 
+/*****************************************************************************/
+dcgmReturn_t DcgmModuleConfig::ProcessResetConfig(dcgm_config_msg_reset_v1 *msg)
+{
+    unsigned int groupId;
+    dcgmReturn_t dcgmReturn;
+
+    dcgmReturn = CheckVersion(&msg->header, dcgm_config_msg_reset_version);
+    if (DCGM_ST_OK != dcgmReturn)
+    {
+        return dcgmReturn; /* Logging handled by helper method */
+    }
+
+    groupId = (uintptr_t)msg->groupId;
+
+    /* Verify group id is valid */
+    dcgmReturn = m_coreProxy.VerifyAndUpdateGroupId(&groupId);
+    if (DCGM_ST_OK != dcgmReturn)
+    {
+        log_error("Error: Bad group id parameter: {}", groupId);
+        return dcgmReturn;
+    }
+
+    DcgmConfigManagerStatusList statusList(DCGM_MAX_NUM_DEVICES, &msg->numStatuses, msg->statuses);
+
+    dcgmReturn = mpConfigManager->ResetConfig(groupId, &statusList);
+    if (DCGM_ST_OK != dcgmReturn)
+    {
+        log_error("ResetConfig returned {}", dcgmReturn);
+    }
+
+    return dcgmReturn;
+}
+
+/*****************************************************************************/
 dcgmReturn_t DcgmModuleConfig::ProcessCoreMessage(dcgm_module_command_header_t *moduleCommand)
 {
     dcgmReturn_t retSt = DCGM_ST_OK;
@@ -227,11 +263,11 @@ dcgmReturn_t DcgmModuleConfig::ProcessMessage(dcgm_module_command_header_t *modu
         switch (moduleCommand->subCommand)
         {
             case DCGM_CONFIG_SR_GET:
-                retSt = ProcessGetConfig((dcgm_config_msg_get_v1 *)moduleCommand);
+                retSt = ProcessGetConfig(reinterpret_cast<dcgm_config_msg_get_t *>(moduleCommand));
                 break;
 
             case DCGM_CONFIG_SR_SET:
-                retSt = ProcessSetConfig((dcgm_config_msg_set_v1 *)moduleCommand);
+                retSt = ProcessSetConfig(reinterpret_cast<dcgm_config_msg_set_t *>(moduleCommand));
                 break;
 
             case DCGM_CONFIG_SR_ENFORCE_GROUP:
@@ -244,6 +280,10 @@ dcgmReturn_t DcgmModuleConfig::ProcessMessage(dcgm_module_command_header_t *modu
 
             case DCGM_CONFIG_SR_SET_WORKLOAD_POWER_PROFILE:
                 retSt = ProcessSetWorkloadPowerProfile((dcgm_config_msg_set_workload_power_profile_v1 *)moduleCommand);
+                break;
+
+            case DCGM_CONFIG_SR_RESET:
+                retSt = ProcessResetConfig((dcgm_config_msg_reset_v1 *)moduleCommand);
                 break;
 
             default:

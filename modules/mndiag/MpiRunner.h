@@ -18,11 +18,14 @@
 #define MPI_RUNNER_H
 
 #include <DcgmUtilities.h>
+#include <atomic>
+#include <condition_variable>
 #include <expected>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -73,12 +76,17 @@ public:
     virtual std::expected<void, dcgmReturn_t> ConstructMpiCommand(void const *params) = 0;
 
     /**
-     * @brief Launch the MPI process with the stored command
+     * Launch the MPI process with the stored command.
      *
      * Uses the command previously constructed via ConstructMpiCommand.
      * Uses the output callback set via SetOutputCallback or the default callback.
      *
-     * @return dcgmReturn_t DCGM_ST_OK on success, error code otherwise
+     * Launch success commits after output redirection while holding the process-state mutex.
+     *
+     * @return `DCGM_ST_OK` when no cancellation was requested before launch success commits.
+     * @return `DCGM_ST_CHILD_SIGNAL_RECEIVED` when cancellation was requested before launch success commits and any
+     * spawned child was signaled successfully.
+     * @return A launch, output-redirection, or child-process stop error otherwise.
      */
     virtual dcgmReturn_t LaunchMpiProcess();
 
@@ -120,6 +128,18 @@ public:
     virtual dcgmReturn_t StopMpiProcess();
 
     /**
+     * Request that the MPI process stop while retaining its child-process handle.
+     *
+     * The owning thread must still wait for the process and destroy the runner.
+     *
+     * @return `DCGM_ST_OK` when no process is active or the stop signal was sent.
+     * @return A child-process error when the stop signal could not be sent.
+     * @note Thread-safe with respect to process launch and destruction. Concurrent requests share an in-flight core
+     * stop operation, and destruction waits for that operation to finish before invalidating the child handle.
+     */
+    [[nodiscard]] virtual dcgmReturn_t RequestStopMpiProcess();
+
+    /**
      * @brief Wait for the MPI process to complete
      *
      * This method blocks until the MPI process has completed execution.
@@ -159,6 +179,17 @@ public:
     virtual dcgmReturn_t PopulateResponse(void *responseStruct, nodeInfoMap_t const &nodeInfo);
 
 protected:
+    /**
+     * Return whether cancellation has been requested for this runner.
+     *
+     * @return `true` after the first cancellation request; otherwise `false`.
+     */
+    bool IsStopRequested() const
+    {
+        std::lock_guard lock(m_processMutex);
+        return m_stopRequested;
+    }
+
     /**
      * @brief Get the path to the mpirun binary
      *
@@ -240,6 +271,19 @@ protected:
 
     std::jthread m_stdoutRedirectThread;
     std::jthread m_stderrRedirectThread;
+    /**
+     * Synchronizes cancellation, child-process handle and PID publication, snapshots, stop requests, and destruction.
+     *
+     * `Wait()` snapshots both values before releasing this mutex for child-process operations; the run-owning thread
+     * alone may destroy the handle after waiting. A stop request retains the handle while its core call is in flight;
+     * destruction waits for that request before invalidating the handle. Launch success commits under this mutex after
+     * output redirection completes.
+     */
+    mutable std::mutex m_processMutex;
+    std::condition_variable m_processStopCv; //!< Signals completion of an in-flight core stop request.
+    bool m_stopRequestInFlight { false };    //!< Whether a core stop request currently borrows the process handle.
+    dcgmReturn_t m_stopRequestResult { DCGM_ST_OK }; //!< Result of the most recently completed core stop request.
+    bool m_stopRequested { false }; //!< Sticky for this single-use runner; protected by `m_processMutex`.
 };
 
 #endif // MPI_RUNNER_H

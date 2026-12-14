@@ -1,11 +1,11 @@
 {
     "tests_to_run_independent": [
 	"test_kmsg_fatal_xid_parsing",
+	"test_kmsg_fatal_xid_parsing_v2",
 	"test_dcgm_diag_context_create"
     ],
     "modules_to_run_independent": [
-	"test_workload_power_profiles",
-	"test_bind_unbind_gpus",
-	"test_health"
+    ],
+    "tests_to_run_exclusively": [
     ]
 }

@@ -4,6 +4,9 @@
 ./usr/lib/aarch64-linux-gnu/libdcgm.so.<MAJORVERSION>
 ./usr/lib/aarch64-linux-gnu/libdcgm.so.<SOFTWAREVERSION>
 ./usr/share/
+./usr/share/datacenter-gpu-manager-<MAJORVERSION>/
+./usr/share/datacenter-gpu-manager-<MAJORVERSION>/error_thresholds.schema.yaml
+./usr/share/datacenter-gpu-manager-<MAJORVERSION>/error_thresholds.yaml
 ./usr/share/doc/
 ./usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>/
 ./usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>/LICENSE

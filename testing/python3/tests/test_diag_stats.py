@@ -102,12 +102,14 @@ def helper_test_stats_file_basics(
     dd = DcgmDiag.DcgmDiag(
         gpuIds=gpuIds, testNamesStr=testName, paramsStr=paramStr)  # was 20
 
-    dd.SetStatsPath('/tmp/')
+    statsPrefix = test_utils.worker_unique_path('test_diag_stats')
+    dd.SetStatsFilename(statsPrefix)
 
     dd.SetWatchFrequency(watchFrequency)
 
     # Make sure a stats file was created
-    statsfile = '/tmp/stats_%s.json' % (testName)
+    statsfile = os.path.join(logger.log_dir, 'nvvs',
+                             '%s_%s.json' % (statsPrefix, testName))
 
     if statsAsString:
         dd.SetConfigFileContents(
@@ -198,10 +200,10 @@ def helper_test_stats_file_basics(
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_only_with_live_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()
@@ -232,10 +234,10 @@ def test_dcgm_action_stats_file_present_standalone(handle, gpuIds):
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_only_with_live_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()
@@ -256,10 +258,10 @@ def test_dcgm_action_string_stats_file_present_standalone(handle, gpuIds):
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_only_with_live_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()
@@ -288,10 +290,10 @@ def test_dcgm_action_stats_basics_targeted_power_standalone(handle, gpuIds):
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_only_with_live_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()
@@ -322,10 +324,10 @@ def test_dcgm_action_stats_basics_targeted_stress_standalone(handle, gpuIds):
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_only_with_live_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()
@@ -356,10 +358,10 @@ def test_dcgm_action_stats_basics_pcie_standalone(handle, gpuIds):
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_only_with_live_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()
@@ -368,12 +370,16 @@ def test_dcgm_action_stats_basics_nvbandwidth_standalone_with_service_account(
         gpuIds):
     # Set the watch frequency for nvbandwidth to 0.5 seconds as it runs too
     # fast on some systems
+    # Only run the host<->device testcases (0,1); this test only needs the
+    # stats file to be created and populated, and runs on a single GPU, so
+    # the other testcases (device-to-device, all-to-all) add runtime without
+    # adding coverage here.
     helper_test_stats_file_basics(
         handle,
         gpuIds,
         False,
         'nvbandwidth',
-        "nvbandwidth.is_allowed=true;nvbandwidth.testcases=0,1,2,3,4,5,6,7,8,9",
+        "nvbandwidth.is_allowed=true;nvbandwidth.testcases=0,1",
         watchFrequency=500000)
 
 
@@ -384,54 +390,40 @@ def test_dcgm_action_stats_basics_nvbandwidth_standalone_with_service_account(
 def test_dcgm_action_stats_basics_nvbandwidth_standalone(handle, gpuIds):
     # Set the watch frequency for nvbandwidth to 0.5 seconds as it runs too
     # fast on some systems
+    # Only run the host<->device testcases (0,1); this test only needs the
+    # stats file to be created and populated, and runs on a single GPU, so
+    # the other testcases (device-to-device, all-to-all) add runtime without
+    # adding coverage here.
     helper_test_stats_file_basics(
         handle,
         gpuIds,
         False,
         'nvbandwidth',
-        "nvbandwidth.is_allowed=true;nvbandwidth.testcases=0,1,2,3,4,5,6,7,8,9",
+        "nvbandwidth.is_allowed=true;nvbandwidth.testcases=0,1",
         watchFrequency=500000)
 
 
 def helper_test_bad_statspath(handle, gpuIds):
+    for version in (dcgm_structs.dcgmRunDiag_version10, dcgm_structs.dcgmRunDiag_version11):
+        dd = DcgmDiag.DcgmDiag(gpuIds=gpuIds, testNamesStr=TEST_DIAGNOSTIC,
+                               paramsStr='diagnostic.test_duration=20', version=version)
+        for path in ('/fake/superfake/notreal/', '/tmp', '.', 'stats'):
+            dd.runDiagInfo.statsPath = path
+            with test_utils.assert_raises(dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_BADPARAM)):
+                test_utils.diag_execute_wrapper(dd, handle)
     dd = DcgmDiag.DcgmDiag(gpuIds=gpuIds, testNamesStr=TEST_DIAGNOSTIC,
-                           paramsStr='diagnostic.test_duration=20')
-    dd.SetStatsPath('/fake/superfake/notreal/')
-    failed = False
-    try:
-        response = test_utils.diag_execute_wrapper(dd, handle)
-    except dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_NVVS_ERROR) as e:
-        failed = True
-        assert str(e).find('cannot access statspath') != - \
-            1, "Should have received a statspath error but got %s" % str(e)
-
-    assert failed, "We must fail when attempting to access a fake dir"
-
-    filename = '/tmp/not_a_file'
-    if not os.path.isfile(filename):
-        # create the file
-        with open(filename, 'w') as f:
-            f.write('lorem ipsum')
-
-        failed = False
-        dd.SetStatsPath(filename)
-        try:
-            response = test_utils.diag_execute_wrapper(dd, handle)
-        except dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_NVVS_ERROR) as e:
-            failed = True
-            assert str(e).find('is not a directory') != - \
-                1, "Should have received a statspath error but got %s" % str(e)
-        assert failed, "We must fail when attempting to set statspath to a file"
-
-        # Remove the file to clean up after ourselves
-        os.remove(filename)
+                           paramsStr="diagnostic.test_duration=20", version=dcgm_structs.dcgmRunDiag_version12)
+    for path in ('/tmp/stats', '../stats', 'sub/stats', '-', '.hidden'):
+        dd.runDiagInfo.statsPrefix = path
+        with test_utils.assert_raises(dcgm_structs.dcgmExceptionClass(dcgm_structs.DCGM_ST_BADPARAM)):
+            test_utils.diag_execute_wrapper(dd, handle)
 
 
 @test_utils.run_only_as_root()
-@test_utils.with_service_account('dcgm-tests-service-account')
+@test_utils.with_service_account(test_utils.service_account_name())
 @test_utils.run_with_standalone_host_engine(20,
                                             heArgs=['--service-account',
-                                                    'dcgm-tests-service-account'])
+                                                    test_utils.service_account_name()])
 @test_utils.run_only_with_live_gpus()
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_if_mig_is_disabled()

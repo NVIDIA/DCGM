@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import re
 import string
 import time
 import datetime
@@ -26,6 +27,28 @@ import utils
 import test_utils
 
 default_timeout = 10.0  # 10s
+
+
+# nv-hostengine's socket path for -d/--domain-socket given without one.
+DEFAULT_DOMAIN_SOCKET = '/tmp/nv-hostengine'
+
+
+def _get_arg_value(args, flags, default=None):
+    '''
+    Returns the value given to any of flags in the command line args, default
+    if a flag is given without a value, or None if none of the flags are given.
+    Handles "-p", "5555", "-p 5555" and "--port=5555" forms.
+    '''
+    for i, arg in enumerate(args):
+        for flag in flags:
+            if arg == flag:
+                if i + 1 < len(args) and not str(args[i + 1]).startswith('-'):
+                    return str(args[i + 1])
+                return default
+            elif arg.startswith(flag + ' ') or arg.startswith(flag + '='):
+                return arg[len(flag) + 1:].strip()
+
+    return None
 
 
 class NvHostEngineApp(app_runner.AppRunner):
@@ -51,6 +74,15 @@ class NvHostEngineApp(app_runner.AppRunner):
     ]
     supported_profile_tools = ['callgrind', 'massif']
 
+    # In a parallel test worker, the running hostengines that have published
+    # their address in DCGMI_HOSTENGINE_ADDRESS, oldest first, and the value
+    # the variable had before the first of them. The variable holds the
+    # address of the newest, so that it stays right however the hostengines
+    # are started and stopped.
+    _published = []
+    _unpublishedDefaultHost = ''
+    _unpublishedDefaultHostWasSet = False
+
     def __init__(self, args=None, profile_dir=None, heEnv=None, pid_dir=None):
         '''
         args: special args to execute nv-hostengine with
@@ -60,17 +92,46 @@ class NvHostEngineApp(app_runner.AppRunner):
         '''
         path = NvHostEngineApp.paths[utils.platform_identifier]
         self.hostengine_executable = path
+
+        # Find where clients reach this hostengine if not at the default
+        # address. A parallel test worker's hostengine is given a port of its
+        # own unless the caller already chose an address. The port is added to
+        # args, which the caller may reuse to restart the hostengine on the
+        # same port.
+        if args is None:
+            args = []
+
+        self.socketPath = _get_arg_value(
+            args, ['-d', '--domain-socket'], DEFAULT_DOMAIN_SOCKET)
+        self.port = None
+        self._bindsSpecificAddress = _get_arg_value(
+            args, ['-b', '--bind-interface']) is not None
+        portValue = _get_arg_value(args, ['-p', '--port'])
+
+        if portValue is not None:
+            try:
+                self.port = int(portValue)
+            except ValueError:
+                pass
+        elif self.socketPath is None:
+            self.port = test_utils.allocate_hostengine_port()
+            if self.port is not None:
+                args.extend(['--port', str(self.port)])
+
         self.nv_hostengine = None
         self._pid = None
         self._retvalue = None
 
+        # Parallel test workers can share a pid directory, so give each its own
+        # pid file.
+        pidBasename = test_utils.get_worker_hostengine_pid_basename() or 'nv-hostengine.pid'
+
         if pid_dir is not None:
-            self._pidFilename = os.path.join(pid_dir, 'nv-hostengine.pid')
+            self._pidFilename = os.path.join(pid_dir, pidBasename)
         elif test_utils.noLogging:
-            self._pidFilename = os.path.join(os.getcwd(), 'nv-hostengine.pid')
+            self._pidFilename = os.path.join(os.getcwd(), pidBasename)
         else:
-            self._pidFilename = os.path.join(
-                logger.log_dir, 'nv-hostengine.pid')
+            self._pidFilename = os.path.join(logger.log_dir, pidBasename)
 
         if option_parser.options.profile:
             self._check_valgrind_installed()
@@ -98,7 +159,19 @@ class NvHostEngineApp(app_runner.AppRunner):
         else:
             args.extend(pidArgs)
 
+        # Give a parallel test worker's hostengines a home directory of their
+        # own. Copied, as heEnv belongs to the caller.
+        workerHomeDir = os.environ.get('DCGM_TEST_WORKER_HOME_DIR')
+        if (workerHomeDir is not None and 'DCGM_HOME_DIR' not in os.environ
+                and (heEnv is None or 'DCGM_HOME_DIR' not in heEnv)
+                and _get_arg_value(args, ['--home-dir']) is None):
+            heEnv = dict(heEnv or {})
+            heEnv['DCGM_HOME_DIR'] = workerHomeDir
+
         super(NvHostEngineApp, self).__init__(path, args, cwd=None, env=heEnv)
+
+        # Enables test-only hostengine functionality (e.g. clearing XID history)
+        self.env.setdefault("DCGM_ENABLE_TEST_FUNCTIONALITY", "1")
 
         if not test_utils.noLogging and not option_parser.options.profile:
             self.nvml_trace_fname = os.path.join(
@@ -250,6 +323,67 @@ class NvHostEngineApp(app_runner.AppRunner):
         logger.info(
             f"Started hostengine app after {now - start:.2f} out of {waitTime} seconds.")
 
+        import parallel_run
+        parallel_run.record_hostengine(self._pid)
+
+        self._publish_default_host()
+
+    def _get_client_address(self):
+        '''
+        Returns the address dcgmi and other clients should use to connect to
+        this hostengine, or None if it is not something we can express.
+        '''
+        if self.socketPath is not None:
+            return 'unix://' + self.socketPath
+
+        if self.port is not None and not self._bindsSpecificAddress:
+            return '127.0.0.1:%d' % self.port
+
+        return None
+
+    def _publish_default_host(self):
+        '''
+        In a parallel test worker, point dcgmi processes started without --host
+        at this hostengine, as it is not listening at the default address.
+        '''
+        if not test_utils.is_parallel_worker() or self in NvHostEngineApp._published:
+            return
+
+        address = self._get_client_address()
+        if address is None:
+            return
+
+        if not NvHostEngineApp._published:
+            NvHostEngineApp._unpublishedDefaultHostWasSet = \
+                test_utils.DCGMI_DEFAULT_HOST_ENV in os.environ
+            NvHostEngineApp._unpublishedDefaultHost = os.environ.get(
+                test_utils.DCGMI_DEFAULT_HOST_ENV, '')
+
+        NvHostEngineApp._published.append(self)
+        os.environ[test_utils.DCGMI_DEFAULT_HOST_ENV] = address
+
+    def _restore_default_host(self):
+        if self not in NvHostEngineApp._published:
+            return
+
+        NvHostEngineApp._published.remove(self)
+        if NvHostEngineApp._published:
+            os.environ[test_utils.DCGMI_DEFAULT_HOST_ENV] = \
+                NvHostEngineApp._published[-1]._get_client_address()
+            return
+
+        if NvHostEngineApp._unpublishedDefaultHostWasSet:
+            os.environ[test_utils.DCGMI_DEFAULT_HOST_ENV] = \
+                NvHostEngineApp._unpublishedDefaultHost
+        else:
+            os.environ.pop(test_utils.DCGMI_DEFAULT_HOST_ENV, None)
+
+    def remove(self):
+        # Also called when the hostengine is replaced on restart without being
+        # terminated.
+        self._restore_default_host()
+        super(NvHostEngineApp, self).remove()
+
     def _kill_hostengine(self, pid):
         if pid is None:
             return
@@ -262,13 +396,19 @@ class NvHostEngineApp(app_runner.AppRunner):
         # we have to specify --P=1 (init process) or else we will also get the PID of
         # the pgrep shell command.  Use -P instead of --parent because some
         # versions of pgrep only have -P
+        # Match on our pid file too, so we never pick up another test worker's
+        # hostengine.
         try:
+            # pgrep takes a POSIX extended regular expression.
+            def escape(text):
+                return re.sub(r'([][\\.^$|?*+(){}])', r'\\\1', text)
+
+            pattern = '%s.*%s' % (
+                escape(os.path.basename(self.hostengine_executable)),
+                escape(self._pidFilename))
             pid = subprocess.check_output(
-                'pgrep -P 1 -f "%s"' %
-                os.path.basename(
-                    self.hostengine_executable),
-                stderr=subprocess.PIPE,
-                shell=True).strip()
+                ['pgrep', '-P', '1', '-f', pattern],
+                stderr=subprocess.PIPE).strip()
 
             # verify only one hostengine exists
             pids = pid.split()
@@ -335,6 +475,7 @@ class NvHostEngineApp(app_runner.AppRunner):
             self._remove_useless_profiling_files(option_parser.options.profile)
 
         self._kill_hostengine(self._pid)
+        self._restore_default_host()
 
         self._retvalue = 0
         return self._retvalue

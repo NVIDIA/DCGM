@@ -52,8 +52,8 @@ DCGM_FI_PROF_DRAM_UTIL_RATIO = 1005
 DCGM_FI_PROF_FP64_UTIL_RATIO = 1006
 DCGM_FI_PROF_FP32_UTIL_RATIO = 1007
 DCGM_FI_PROF_FP16_UTIL_RATIO = 1008
-DCGM_FI_PROF_PCIE_TX_BYTES = 1009
-DCGM_FI_PROF_PCIE_RX_BYTES = 1010
+DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND = 1009
+DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND = 1010
 
 
 class RunValidateDcgm:
@@ -76,8 +76,8 @@ class RunValidateDcgm:
             DCGM_FI_PROF_SM_UTIL_RATIO,
             DCGM_FI_PROF_SM_OCCUPANCY_RATIO,
             DCGM_FI_PROF_DRAM_UTIL_RATIO,
-            DCGM_FI_PROF_PCIE_TX_BYTES,
-            DCGM_FI_PROF_PCIE_RX_BYTES]
+            DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND,
+            DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND]
 
         self.metrics_range = {DCGM_FI_PROF_TENSOR_UTIL_RATIO: 0.75,
                               DCGM_FI_PROF_FP64_UTIL_RATIO: 0.92,
@@ -92,8 +92,8 @@ class RunValidateDcgm:
                               DCGM_FI_PROF_FP64_UTIL_RATIO: 'FP64A',
                               DCGM_FI_PROF_FP32_UTIL_RATIO: 'FP32A',
                               DCGM_FI_PROF_FP16_UTIL_RATIO: 'FP16A',
-                              DCGM_FI_PROF_PCIE_TX_BYTES: 'PCITX',
-                              DCGM_FI_PROF_PCIE_RX_BYTES: 'PCIRX'}
+                              DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND: 'PCITX',
+                              DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND: 'PCIRX'}
 
     def getLatestDcgm(self):
         print("Getting the URL for latest dcgm package\n")
@@ -284,7 +284,7 @@ class RunValidateDcgm:
     #
     ##########################################################################
     def getMarginRange(self, metrics):
-        if metrics == DCGM_FI_PROF_PCIE_RX_BYTES or metrics == DCGM_FI_PROF_PCIE_TX_BYTES:
+        if metrics == DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND or metrics == DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
             return 17.0, -10.0, 17.0
         elif metrics == DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO or metrics == DCGM_FI_PROF_SM_UTIL_RATIO \
                 or metrics == DCGM_FI_PROF_SM_OCCUPANCY_RATIO or metrics == DCGM_FI_PROF_DRAM_UTIL_RATIO:
@@ -368,7 +368,7 @@ class RunValidateDcgm:
 
     def getClosestIndex(self, dcgm_list, prof_list, metrics, dcgm_init_val):
         i = 0
-        if metrics == DCGM_FI_PROF_PCIE_TX_BYTES or metrics == DCGM_FI_PROF_PCIE_RX_BYTES:
+        if metrics == DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND or metrics == DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
             i = self.findClosestIndexForBand(dcgm_list, prof_list, metrics)
         elif metrics == DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO or metrics == DCGM_FI_PROF_SM_UTIL_RATIO or metrics == DCGM_FI_PROF_SM_OCCUPANCY_RATIO:
             i = self. getClosestIndexForUtil(dcgm_list, dcgm_init_val)

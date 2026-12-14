@@ -23,7 +23,7 @@
 #include "dcgm_structs.h"
 #include "dcgm_structs_internal.h"
 #include "dcgm_test_apis.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmUtilities.h>
 
 class DcgmSystemBase
@@ -53,7 +53,7 @@ public:
 class DcgmSystem final : public DcgmSystemBase
 {
 public:
-    DcgmSystem(DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle);
+    DcgmSystem(DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle);
     ~DcgmSystem();
 
     /*
@@ -160,7 +160,7 @@ public:
 
 private:
     dcgmHandle_t m_handle;           // DCGM connection handle.
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
     unsigned int m_cudaMajorVersion;
     unsigned int m_cudaMinorVersion;
 };

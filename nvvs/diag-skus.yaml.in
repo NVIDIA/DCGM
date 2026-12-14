@@ -3957,6 +3957,8 @@ skus:
       is_allowed: true
     nvbandwidth:
       is_allowed: true
+    mndiag:
+      is_allowed: true
 
   - name: H20 HBM3e
     id: '232c'
@@ -4291,6 +4293,8 @@ skus:
       is_allowed: true
     memtest:
       num_chunks: 8
+    mndiag:
+      is_allowed: true
   - name: GB300 NVL Galaxy
     id: '31C220E5'
     targeted_power:
@@ -4610,6 +4614,107 @@ skus:
       is_allowed: true
     memtest:
       num_chunks: 8
+  - name: VR NVL72 ES
+    # Subsystem is 221a
+    id: '307e'
+    targeted_power:
+      is_allowed: true
+      starting_matrix_dim: 1024
+      target_power: 1799.00
+      use_dgemv: true
+      use_dgemm: false
+      ops_per_requeue: 2
+      cuda_streams_per_gpu: 24
+      enable_fp16_gemm: true
+      fp64_gemm_ratio: 0.6
+      fp16_gemm_ratio: 0.4
+    targeted_stress:
+      is_allowed: true
+      use_dgemm: false
+      #  Copied from sm stress target
+      target_stress: 28575
+    sm_stress:
+      is_allowed: true
+      # dcgmproftester -t 1007 measures ~38100 Multiply by .75 to get 28575
+      target_stress: 28575
+      use_dgemm: false
+    pcie:
+      is_allowed: true
+      h2d_d2h_single_pinned:
+        min_pci_generation: 5.0
+        min_pci_width: 2.0
+      h2d_d2h_single_unpinned:
+        min_pci_generation: 5.0
+        min_pci_width: 2.0
+    memory:
+      is_allowed: true
+    diagnostic:
+      is_allowed: true
+      matrix_dim: 8192.0
+      always_use_tensor: true
+    memory_bandwidth:
+      is_allowed: true
+      # dcgmproftester -t 1005 shows 5003GB or 5003333. Multiply by .75 to get 3752499
+      minimum_bandwidth: 3752499
+    pulse_test:
+      is_allowed: true
+    nvbandwidth:
+      is_allowed: true
+    memtest:
+      num_chunks: 8
+  - name: vr-nvl72-ts2b
+    # Subsystem is 221A
+    id: '307f'
+    targeted_power:
+      is_allowed: true
+      starting_matrix_dim: 1024
+      target_power: 1749
+      use_dgemv: true
+      use_dgemm: false
+      ops_per_requeue: 2
+      cuda_streams_per_gpu: 24
+      enable_fp16_gemm: true
+      fp64_gemm_ratio: 0.6
+      fp16_gemm_ratio: 0.4
+    targeted_stress:
+      is_allowed: true
+      use_dgemm: false
+      always_use_tensor: true
+      #  Copied from sm stress target
+      target_stress: 48750
+    sm_stress:
+      is_allowed: true
+      # dcgmproftester -t 1007 measures ~65000.0 Multiply by .75 to get 48750
+      target_stress: 48750
+      use_dgemm: false
+    pcie:
+      is_allowed: true
+      h2d_d2h_single_pinned:
+        min_pci_generation: 3.0
+        min_pci_width: 2.0
+      h2d_d2h_single_unpinned:
+        min_pci_generation: 3.0
+        min_pci_width: 2.0
+    memory:
+      is_allowed: true
+      # l1cache_size_kb_per_sm: 164.0 ## This can vary and is an example
+    diagnostic:
+      is_allowed: true
+      matrix_dim: 8192.0
+      always_use_tensor: true
+    memory_bandwidth:
+      is_allowed: true
+      # dcgmproftester -t 1005 shows 4790GB or 4790000. Multiply by .75 to get ~3592500
+      minimum_bandwidth: 3592500
+    pulse_test:
+      is_allowed: true
+    nvbandwidth:
+      is_allowed: true
+    memtest:
+      num_chunks: 8
+    mndiag:
+      is_allowed: true
+      ubergemm_bin: ubergemm2
   - name: rtx5000
     # Subsystem is 227A
     id: '2bb3'
@@ -4656,6 +4761,146 @@ skus:
       minimum_bandwidth: 832500
     pulse_test:
       is_allowed: true
+    nvbandwidth:
+      is_allowed: true
+    memtest:
+      num_chunks: 8
+  - name: VR NVL
+    # Subsystem is 221a
+    id: '3041'
+    targeted_power:
+      is_allowed: true
+      starting_matrix_dim: 1024
+      target_power: 2299.00
+      use_dgemv: true
+      use_dgemm: false
+      ops_per_requeue: 2
+      cuda_streams_per_gpu: 24
+      enable_fp16_gemm: true
+      fp64_gemm_ratio: 0.1
+      fp16_gemm_ratio: 0.9
+    targeted_stress:
+      is_allowed: true
+      use_dgemm: false
+      #  Copied from sm stress target
+      target_stress: 51124
+    sm_stress:
+      is_allowed: true
+      # dcgmproftester -t 1007 measures 68166 Multiply by .75 to get 51124
+      target_stress: 51124
+      use_dgemm: false
+    pcie:
+      is_allowed: true
+      h2d_d2h_single_pinned:
+        min_pci_generation: 3.0
+        min_pci_width: 2.0
+      h2d_d2h_single_unpinned:
+        min_pci_generation: 3.0
+        min_pci_width: 2.0
+    memory:
+      is_allowed: true
+    diagnostic:
+      is_allowed: true
+      matrix_dim: 8192.0
+      always_use_tensor: true
+    memory_bandwidth:
+      is_allowed: true
+      # dcgmproftester -t 1005 shows 6680GB or 6680000. Multiply by .75 to get 5010000
+      minimum_bandwidth: 5010000
+    pulse_test:
+      is_allowed: true
+    nvbandwidth:
+      is_allowed: true
+    memtest:
+      num_chunks: 8
+    mndiag:
+      is_allowed: true
+      ubergemm_bin: ubergemm2
+  - name: GB300 252
+    # Subsystem is 2274
+    id: '31c3'
+    targeted_power:
+      is_allowed: true
+      starting_matrix_dim: 1024
+      target_power: 1399.00
+      use_dgemv: true
+      use_dgemm: false
+      ops_per_requeue: 2
+      cuda_streams_per_gpu: 24
+      enable_fp16_gemm: true
+      fp64_gemm_ratio: 0.6
+      fp16_gemm_ratio: 0.4
+    targeted_stress:
+      is_allowed: true
+      use_dgemm: false
+      #  Copied from sm stress target
+      target_stress: 48750
+    sm_stress:
+      is_allowed: true
+       # dcgmproftester -t 1007 measures ~65000. Multiply by .75 to get 48750
+      target_stress: 48750
+      use_dgemm: false
+    pcie:
+      is_allowed: true
+      h2d_d2h_single_pinned:
+        min_pci_generation: 3.0
+        min_pci_width: 16.0
+      h2d_d2h_single_unpinned:
+        min_pci_generation: 3.0
+        min_pci_width: 16.0
+    memory:
+      is_allowed: true
+    # l1cache_size_kb_per_sm: 164.0 ## This can vary and is an example
+    diagnostic:
+      is_allowed: true
+      matrix_dim: 8192.0
+      always_use_tensor: true
+    memory_bandwidth:
+      is_allowed: true
+      # dcgmproftester -t 1005 shows 5692500. Multiply by .75 to get 4269375
+      minimum_bandwidth: 4269375
+    pulse_test:
+      is_allowed: true
+    nvbandwidth:
+      is_allowed: true
+    memtest:
+      num_chunks: 8
+  - name: GP203-980
+    id: 2c3b
+    targeted_power:
+      is_allowed: true
+      starting_matrix_dim: 1024
+      target_power: 115.0
+      use_dgemm: false
+    targeted_stress:
+      is_allowed: true
+      use_dgemm: false
+      #  Copied from sm stress target
+      target_stress: 2793
+    sm_stress:
+      is_allowed: true
+      # dcgmproftester -t 1007 measures ~3724. Multiply by .75 to get 2793
+      target_stress: 2793
+      use_dgemm: false
+    pcie:
+      is_allowed: true
+      h2d_d2h_single_pinned:
+        min_pci_generation: 3.0
+        min_pci_width: 16.0
+      h2d_d2h_single_unpinned:
+        min_pci_generation: 3.0
+        min_pci_width: 16.0
+    memory:
+      is_allowed: true
+    # l1cache_size_kb_per_sm: 164.0 ## This can vary and is an example
+    diagnostic:
+      is_allowed: true
+    memory_bandwidth:
+      is_allowed: true
+      # dcgmproftester -t 1005 shows 19300. Multiply by .75 to get 14475
+      minimum_bandwidth: 14475
+    pulse_test:
+      is_allowed: false
     nvbandwidth:
       is_allowed: true
     memtest:

@@ -19,7 +19,6 @@
 #include <DcgmStringHelpers.h>
 
 #include <algorithm>
-#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <iterator>
@@ -197,10 +196,24 @@ dcgmReturn_t MockDcgmOps::dcgmDisconnect(dcgmHandle_t pDcgmHandle)
     m_hostEngineState.disconnectCallCount++;
     m_hostEngineState.lastDisconnectedHandle = pDcgmHandle;
 
-    std::lock_guard<std::mutex> lock(m_connectionMutex);
-    m_connectionState.disconnectCallCount++;
-    m_connectionState.lastDisconnectedHandle = pDcgmHandle;
-    return m_connectionState.disconnectReturn.value_or(m_hostEngineState.disconnectReturn);
+    dcgmReturn_t disconnectReturn;
+    {
+        std::lock_guard<std::mutex> lock(m_connectionMutex);
+        m_connectionState.disconnectCallCount++;
+        m_connectionState.lastDisconnectedHandle = pDcgmHandle;
+        disconnectReturn = m_connectionState.disconnectReturn.value_or(m_hostEngineState.disconnectReturn);
+        if (disconnectReturn == DCGM_ST_OK)
+        {
+            m_connectionState.connectionsByHandle.erase(pDcgmHandle);
+        }
+    }
+
+    if (m_hostEngineState.disconnectCallback)
+    {
+        m_hostEngineState.disconnectCallback(pDcgmHandle);
+    }
+
+    return disconnectReturn;
 }
 
 dcgmReturn_t MockDcgmOps::dcgmMultinodeRequest(dcgmHandle_t pDcgmHandle, dcgmMultinodeRequest_t *request)
@@ -1500,12 +1513,31 @@ dcgmReturn_t MockDcgmOps::dcgmGetMultipleValuesForField(dcgmHandle_t pDcgmHandle
     }
     if (m_multipleValuesForFieldState.values.has_value())
     {
-        auto const limit = std::min(*count, static_cast<int>(m_multipleValuesForFieldState.values->size()));
-        for (int i = 0; i < limit; ++i)
+        int written = 0;
+        auto emit   = [&](auto first, auto last) {
+            for (; first != last && written < *count; ++first)
+            {
+                // startTs/endTs of 0 mean an open bound, matching dcgmGetMultipleValuesForField.
+                if ((startTs != 0 && first->ts < startTs) || (endTs != 0 && first->ts > endTs))
+                {
+                    continue;
+                }
+                values[written] = *first;
+                ++written;
+            }
+        };
+        auto stored = *m_multipleValuesForFieldState.values;
+        std::stable_sort(
+            stored.begin(), stored.end(), [](auto const &lhs, auto const &rhs) { return lhs.ts < rhs.ts; });
+        if (order == DCGM_ORDER_DESCENDING)
         {
-            values[i] = (*m_multipleValuesForFieldState.values)[i];
+            emit(stored.rbegin(), stored.rend());
         }
-        *count = limit;
+        else
+        {
+            emit(stored.begin(), stored.end());
+        }
+        *count = written;
         return DCGM_ST_OK;
     }
 
@@ -2002,9 +2034,25 @@ dcgmReturn_t MockDcgmOps::dcgmPolicyGetAll(dcgmHandle_t pDcgmHandle, dcgmPolicyI
 
 dcgmReturn_t MockDcgmOps::dcgmPolicyImport(dcgmHandle_t pDcgmHandle, const char *path)
 {
+    return dcgmPolicyImport_v2(pDcgmHandle, path, nullptr, nullptr);
+}
+
+dcgmReturn_t MockDcgmOps::dcgmPolicyImport_v2(dcgmHandle_t pDcgmHandle,
+                                              char const *path,
+                                              unsigned int *parsedCount,
+                                              unsigned int *skippedCount)
+{
     m_fieldPolicyState.importCallCount++;
     m_fieldPolicyState.lastHandle     = pDcgmHandle;
     m_fieldPolicyState.lastImportPath = path == nullptr ? "" : path;
+    if (parsedCount != nullptr)
+    {
+        *parsedCount = m_fieldPolicyState.importParsedCount;
+    }
+    if (skippedCount != nullptr)
+    {
+        *skippedCount = m_fieldPolicyState.importSkippedCount;
+    }
     return path == nullptr ? DCGM_ST_BADPARAM : m_fieldPolicyState.importReturn;
 }
 
@@ -2314,10 +2362,25 @@ dcgmReturn_t MockDcgmOps::dcgmModuleIdToName(dcgmModuleId_t, char const **)
     return DCGM_ST_NOT_SUPPORTED;
 }
 
-dcgmReturn_t MockDcgmOps::dcgmActionValidate_v2(dcgmHandle_t pDcgmHandle, dcgmRunDiag_v10 *, dcgmDiagResponse_v12 *)
+dcgmReturn_t MockDcgmOps::dcgmActionValidate_v2(dcgmHandle_t pDcgmHandle, dcgmRunDiag_v10 *drd, dcgmDiagResponse_v12 *)
 {
     m_actionValidateState.actionValidateCallCount++;
-    m_actionValidateState.lastHandle = pDcgmHandle;
+    m_actionValidateState.lastHandle     = pDcgmHandle;
+    m_actionValidateState.lastRunVersion = drd == nullptr ? 0 : drd->version;
+    m_actionValidateState.lastDebugLevel = drd == nullptr ? 0 : drd->debugLevel;
+    m_actionValidateState.lastLogFile.clear();
+    if (drd != nullptr)
+    {
+        m_actionValidateState.lastLogFile.assign(drd->debugLogFile,
+                                                 strnlen(drd->debugLogFile, sizeof(drd->debugLogFile)));
+    }
+    m_actionValidateState.lastStatsPrefix.clear();
+    if (drd != nullptr && drd->version == dcgmRunDiag_version12)
+    {
+        auto const *current = reinterpret_cast<dcgmRunDiag_v12 const *>(drd);
+        m_actionValidateState.lastStatsPrefix.assign(current->statsPrefix,
+                                                     strnlen(current->statsPrefix, sizeof(current->statsPrefix)));
+    }
 
     return m_actionValidateState.actionValidateReturn;
 }
@@ -2340,6 +2403,11 @@ dcgmReturn_t MockDcgmOps::dcgmRunMnDiagnostic(dcgmHandle_t pDcgmHandle,
         return DCGM_ST_BADPARAM;
     }
 
+    if (m_mnDiagState.runHandler)
+    {
+        return m_mnDiagState.runHandler(pDcgmHandle, drmnd, response);
+    }
+
     if (m_mnDiagState.runReturn != DCGM_ST_OK)
     {
         return m_mnDiagState.runReturn;
@@ -2353,6 +2421,10 @@ dcgmReturn_t MockDcgmOps::dcgmStopMnDiagnostic(dcgmHandle_t pDcgmHandle)
 {
     m_mnDiagState.stopCallCount++;
     m_mnDiagState.lastStopHandle = pDcgmHandle;
+    if (m_mnDiagState.stopHandler)
+    {
+        return m_mnDiagState.stopHandler(pDcgmHandle);
+    }
     return m_mnDiagState.stopReturn;
 }
 

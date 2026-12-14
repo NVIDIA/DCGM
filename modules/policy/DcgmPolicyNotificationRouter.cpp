@@ -21,32 +21,91 @@
 
 #include <DcgmLogging.h>
 #include <DcgmProtocol.h>
+#include <DcgmUtilities.h>
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
 
 #include <json/json.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <fmt/format.h>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
-/*****************************************************************************/
-DcgmPolicyNotificationRouter::DcgmPolicyNotificationRouter(dcgmCoreCallbacks_t coreCallbacks,
-                                                           std::unique_ptr<std::ostream> logStream,
-                                                           std::chrono::microseconds callbackRateLimit)
-    : m_coreProxy(coreCallbacks)
-    , m_logStream(std::move(logStream))
-    , m_callbackRateLimitUs(callbackRateLimit)
+namespace
 {
-    if (m_logStream)
+
+constexpr std::string_view VIOLATION_FILE_PATH_ENV        = "DCGM_POLICY_VIOLATION_FILE_PATH";
+constexpr std::string_view VIOLATION_FILE_MAX_BYTES_ENV   = "DCGM_POLICY_VIOLATION_FILE_MAX_BYTES";
+constexpr std::string_view VIOLATION_FILE_MAX_BACKUPS_ENV = "DCGM_POLICY_VIOLATION_FILE_MAX_BACKUPS";
+
+constexpr std::string_view DEFAULT_VIOLATION_FILE_PATH    = "/var/log/nvidia-dcgm/policy-violations.jsonl";
+constexpr std::size_t DEFAULT_VIOLATION_FILE_MAX_BYTES    = 10UL * 1024 * 1024;
+constexpr unsigned int DEFAULT_VIOLATION_FILE_MAX_BACKUPS = 5;
+constexpr mode_t VIOLATION_FILE_PERMISSIONS               = 0600;
+
+std::optional<unsigned long long> ReadUnsignedEnv(std::string_view name)
+{
+    char const *value = getenv(name.data());
+    if (value == nullptr || value[0] == '\0')
     {
-        Json::StreamWriterBuilder writerBuilder;
-        writerBuilder["indentation"] = "";
-        m_streamWriter.reset(writerBuilder.newStreamWriter());
+        return std::nullopt;
     }
+
+    // strtoull accepts a leading '-' and wraps to ULLONG_MAX; reject signed / empty junk up front.
+    if (value[0] == '-' || value[0] == '+')
+    {
+        log_warning("Ignoring non-unsigned environment variable {}: {}", name, value);
+        return std::nullopt;
+    }
+
+    char *end            = nullptr;
+    errno                = 0;
+    unsigned long long n = std::strtoull(value, &end, 10);
+    if (end == value || *end != '\0' || errno == ERANGE)
+    {
+        log_warning("Ignoring malformed environment variable {}: {}", name, value);
+        return std::nullopt;
+    }
+
+    return n;
+}
+
+/**
+ * Pick environment, then YAML, then the built-in default for one FILE-channel setting.
+ */
+template <typename T>
+T ResolveSetting(std::optional<T> const &fromEnv, std::optional<T> const &fromYaml, T const &fallback)
+{
+    if (fromEnv.has_value())
+    {
+        return *fromEnv;
+    }
+    if (fromYaml.has_value())
+    {
+        return *fromYaml;
+    }
+    return fallback;
+}
+
+std::filesystem::path BackupPath(std::filesystem::path const &activePath, unsigned int index)
+{
+    return std::filesystem::path(fmt::format("{}.{}", activePath.native(), index));
+}
+
+} // namespace
+
+/*****************************************************************************/
+DcgmPolicyNotificationRouter::DcgmPolicyNotificationRouter(dcgmCoreCallbacks_t coreCallbacks)
+    : m_coreProxy(coreCallbacks)
+{
     m_recentViolations.buffer.set_capacity(1000);
     log_debug("DcgmPolicyNotificationRouter initialized with circular buffer capacity 1000");
 }
@@ -77,10 +136,10 @@ dcgmReturn_t DcgmPolicyNotificationRouter::RouteViolation(dcgm_policy_violation_
     // FILE channel
     if (hasFile)
     {
-        if (m_logStream == nullptr)
+        if (!HasFileChannel())
         {
             log_warning(
-                "DCGM_POLICY_CHANNEL_FILE requested for fieldId {} but no log stream configured — violation dropped",
+                "DCGM_POLICY_CHANNEL_FILE requested for fieldId {} but FILE channel is not enabled — violation dropped",
                 violation.fieldId);
         }
         else
@@ -104,14 +163,21 @@ dcgmReturn_t DcgmPolicyNotificationRouter::RouteViolation(dcgm_policy_violation_
             }();
             entry["status"]        = "VIOLATION";
 
-            m_streamWriter->write(entry, m_logStream.get());
-            *m_logStream << '\n';
-            m_logStream->flush();
+            Json::StreamWriterBuilder writerBuilder;
+            writerBuilder["indentation"] = "";
+            std::string const line       = Json::writeString(writerBuilder, entry);
 
-            log_debug("Logged violation to file: fieldId {} entity {}:{}",
-                      violation.fieldId,
-                      violation.entity.entityGroupId,
-                      violation.entity.entityId);
+            if (auto const ret = AppendViolationLine(line); ret != DCGM_ST_OK)
+            {
+                log_error("Failed to append violation to file for fieldId {}: {}", violation.fieldId, ret);
+            }
+            else
+            {
+                log_debug("Logged violation to file: fieldId {} entity {}:{}",
+                          violation.fieldId,
+                          violation.entity.entityGroupId,
+                          violation.entity.entityId);
+            }
         }
     }
 
@@ -144,25 +210,6 @@ dcgmReturn_t DcgmPolicyNotificationRouter::RouteViolation(dcgm_policy_violation_
                     continue;
                 }
 
-                // Rate limit is per (subscriber, fieldId) — matches legacy DcgmPolicyManager::SetViolation
-                // semantics so an unrelated field's violation does not suppress this one.
-                if (auto const lastIt = callbackInfo.lastSentTimestampPerField.find(violation.fieldId);
-                    lastIt != callbackInfo.lastSentTimestampPerField.end())
-                {
-                    if (violation.timestamp <= lastIt->second)
-                    {
-                        ++iter;
-                        continue;
-                    }
-
-                    timelib64_t const delta = violation.timestamp - lastIt->second;
-                    if (delta < m_callbackRateLimitUs.count())
-                    {
-                        ++iter;
-                        continue;
-                    }
-                }
-
                 if (callbackInfo.payloadKind == DcgmPolicyCallbackPayload::Legacy && !legacyNotifyBuilt)
                 {
                     legacyNotifyBuilt = BuildPolicyNotifyMessage(violation, notify);
@@ -173,8 +220,6 @@ dcgmReturn_t DcgmPolicyNotificationRouter::RouteViolation(dcgm_policy_violation_
                     ++iter;
                     continue;
                 }
-
-                callbackInfo.lastSentTimestampPerField[violation.fieldId] = violation.timestamp;
 
                 auto const msgType     = callbackInfo.payloadKind == DcgmPolicyCallbackPayload::Legacy
                                              ? DCGM_MSG_POLICY_NOTIFY
@@ -370,4 +415,261 @@ std::vector<dcgm_policy_violation_t> DcgmPolicyNotificationRouter::GetRecentViol
     out.reserve(std::min(maxCount, m_recentViolations.buffer.capacity()));
     (void)GetRecentViolations(std::back_inserter(out), maxCount);
     return out;
+}
+
+/*****************************************************************************/
+/* FILE channel                                                              */
+/*****************************************************************************/
+
+DcgmPolicyViolationFileConfig DcgmPolicyResolveViolationFileConfig(std::optional<std::filesystem::path> const &yamlPath,
+                                                                   std::optional<std::size_t> const &yamlMaxBytes,
+                                                                   std::optional<unsigned int> const &yamlMaxBackups)
+{
+    DcgmPolicyViolationFileConfig config;
+
+    std::optional<std::filesystem::path> envPath;
+    if (char const *raw = getenv(VIOLATION_FILE_PATH_ENV.data()); raw != nullptr && raw[0] != '\0')
+    {
+        envPath = std::filesystem::path(raw);
+    }
+
+    config.path = ResolveSetting(envPath, yamlPath, std::filesystem::path(DEFAULT_VIOLATION_FILE_PATH));
+
+    std::optional<std::size_t> envMaxBytes;
+    if (auto const parsed = ReadUnsignedEnv(VIOLATION_FILE_MAX_BYTES_ENV); parsed.has_value())
+    {
+        envMaxBytes = static_cast<std::size_t>(*parsed);
+    }
+    config.maxBytes = ResolveSetting(envMaxBytes, yamlMaxBytes, DEFAULT_VIOLATION_FILE_MAX_BYTES);
+
+    std::optional<unsigned int> envMaxBackups;
+    if (auto const parsed = ReadUnsignedEnv(VIOLATION_FILE_MAX_BACKUPS_ENV); parsed.has_value())
+    {
+        envMaxBackups = static_cast<unsigned int>(
+            std::min<unsigned long long>(*parsed, DcgmPolicyUtils::VIOLATION_FILE_MAX_BACKUPS_LIMIT));
+    }
+    config.maxBackups = ResolveSetting(envMaxBackups, yamlMaxBackups, DEFAULT_VIOLATION_FILE_MAX_BACKUPS);
+
+    // Any env/YAML override means the operator configured the FILE channel; do not soft-skip on a
+    // missing default parent directory just because the path itself was left at the built-in default.
+    config.pathIsExplicit = envPath.has_value() || yamlPath.has_value() || envMaxBytes.has_value()
+                            || yamlMaxBytes.has_value() || envMaxBackups.has_value() || yamlMaxBackups.has_value();
+
+    return config;
+}
+
+/*****************************************************************************/
+DcgmPolicyNotificationRouter::~DcgmPolicyNotificationRouter()
+{
+    CloseViolationFile();
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmPolicyNotificationRouter::EnableFileChannel(std::filesystem::path path,
+                                                             std::size_t maxBytes,
+                                                             unsigned int maxBackups)
+{
+    // Disable before enabling
+    DisableFileChannel();
+
+    m_filePath       = std::move(path);
+    m_fileMaxBytes   = maxBytes == 0 ? DEFAULT_VIOLATION_FILE_MAX_BYTES : maxBytes;
+    m_fileMaxBackups = std::min(maxBackups, DcgmPolicyUtils::VIOLATION_FILE_MAX_BACKUPS_LIMIT);
+
+    // Clamp maxBackups to the supported limit
+    if (maxBackups > DcgmPolicyUtils::VIOLATION_FILE_MAX_BACKUPS_LIMIT)
+    {
+        log_warning("Violation file maxBackups {} exceeds the supported limit; clamping to {}",
+                    maxBackups,
+                    DcgmPolicyUtils::VIOLATION_FILE_MAX_BACKUPS_LIMIT);
+    }
+
+    if (auto const ret = OpenViolationFile(); ret != DCGM_ST_OK)
+    {
+        DisableFileChannel();
+        return ret;
+    }
+
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
+void DcgmPolicyNotificationRouter::DisableFileChannel()
+{
+    CloseViolationFile();
+    m_filePath.clear();
+    m_fileMaxBytes    = 0;
+    m_fileMaxBackups  = 0;
+    m_fileCurrentSize = 0;
+}
+
+/*****************************************************************************/
+bool DcgmPolicyNotificationRouter::HasFileChannel() const
+{
+    return m_fileFd >= 0;
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmPolicyNotificationRouter::OpenViolationFile()
+{
+    int const fd = open(m_filePath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, VIOLATION_FILE_PERMISSIONS);
+    if (fd < 0)
+    {
+        log_error("Failed to open violation file {} (errno: {})", m_filePath.native(), errno);
+        return DCGM_ST_FILE_IO_ERROR;
+    }
+
+    // Seed size from the existing file so a restart/reopen does not reset the rotation budget.
+    // Also reject FIFOs / devices / sockets that O_NOFOLLOW alone does not exclude.
+    struct stat st {};
+    if (fstat(fd, &st) != 0)
+    {
+        log_error("Failed to stat violation file {} (errno: {})", m_filePath.native(), errno);
+        close(fd);
+        return DCGM_ST_FILE_IO_ERROR;
+    }
+    if (!S_ISREG(st.st_mode))
+    {
+        log_error("Violation file {} is not a regular file", m_filePath.native());
+        close(fd);
+        return DCGM_ST_FILE_IO_ERROR;
+    }
+
+    m_fileFd          = fd;
+    m_fileCurrentSize = static_cast<std::size_t>(st.st_size);
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
+void DcgmPolicyNotificationRouter::CloseViolationFile()
+{
+    if (m_fileFd >= 0)
+    {
+        close(m_fileFd);
+        m_fileFd = -1;
+    }
+}
+
+/*****************************************************************************/
+bool DcgmPolicyNotificationRouter::WriteViolationBytes(char const *data, std::size_t count)
+{
+    if (m_fileFd < 0)
+    {
+        return false;
+    }
+
+    if (int const err = DcgmNs::Utils::WriteAll(m_fileFd, data, count); err != 0)
+    {
+        log_error("Failed to write violation file {} (errno: {})", m_filePath.native(), err);
+        // Leave the FILE channel closed so later violations hit the disabled-channel drop path
+        // instead of retrying WriteAll and logging on every violation until the fault clears.
+        CloseViolationFile();
+        return false;
+    }
+
+    m_fileCurrentSize += count;
+    return true;
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmPolicyNotificationRouter::AppendViolationLine(std::string_view line)
+{
+    if (m_fileFd < 0)
+    {
+        return DCGM_ST_FILE_IO_ERROR;
+    }
+
+    // One WriteAll for the record + newline avoids a second syscall per violation.
+    std::string record;
+    record.reserve(line.size() + 1);
+    record.assign(line);
+    record.push_back('\n');
+
+    if (!WriteViolationBytes(record.data(), record.size()))
+    {
+        return DCGM_ST_FILE_IO_ERROR;
+    }
+
+    if (m_fileCurrentSize >= m_fileMaxBytes)
+    {
+        return RotateViolationFile();
+    }
+
+    return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
+dcgmReturn_t DcgmPolicyNotificationRouter::RotateViolationFile()
+{
+    std::error_code ec;
+
+    CloseViolationFile();
+
+    if (m_fileMaxBackups == 0)
+    {
+        std::filesystem::remove(m_filePath, ec);
+        if (ec)
+        {
+            // Leave the FILE channel closed. Reopening the still-present over-limit file would
+            // reset nothing useful and cause every later append to retry rotation forever.
+            log_error("Failed to remove violation file {}: {}", m_filePath.native(), ec.message());
+            return DCGM_ST_FILE_IO_ERROR;
+        }
+    }
+    else
+    {
+        std::filesystem::remove(BackupPath(m_filePath, m_fileMaxBackups), ec);
+
+        for (unsigned int index = m_fileMaxBackups - 1; index >= 1; --index)
+        {
+            auto const from = BackupPath(m_filePath, index);
+            auto const to   = BackupPath(m_filePath, index + 1);
+
+            bool const fromExists = std::filesystem::exists(from, ec);
+            if (ec)
+            {
+                // Treat OS errors separately from "absent". Continuing would let a later
+                // predecessor rename overwrite an unshifted backup.
+                log_error("Failed to check backup {}: {}", from.native(), ec.message());
+                return DCGM_ST_FILE_IO_ERROR;
+            }
+            if (!fromExists)
+            {
+                continue;
+            }
+
+            std::filesystem::rename(from, to, ec);
+            if (ec)
+            {
+                // Stop the shift chain. Continuing would rename index-1 onto this slot and
+                // destroy the backup that failed to move.
+                log_error("Failed to rotate {} to {}: {}", from.native(), to.native(), ec.message());
+                return DCGM_ST_FILE_IO_ERROR;
+            }
+        }
+
+        auto const firstBackup = BackupPath(m_filePath, 1);
+        std::filesystem::rename(m_filePath, firstBackup, ec);
+        if (ec)
+        {
+            // Leave the FILE channel closed. Reopening the original over-limit file would make
+            // every subsequent AppendViolationLine re-enter rotation and log this error forever.
+            log_error("Failed to rotate violation file {} to {}: {}",
+                      m_filePath.native(),
+                      firstBackup.native(),
+                      ec.message());
+            return DCGM_ST_FILE_IO_ERROR;
+        }
+    }
+
+    m_fileCurrentSize = 0;
+
+    if (auto const ret = OpenViolationFile(); ret != DCGM_ST_OK)
+    {
+        log_error("Failed to reopen violation file after rotation: {}", m_filePath.native());
+        return ret;
+    }
+
+    log_debug("Rotated policy violation file {}", m_filePath.native());
+    return DCGM_ST_OK;
 }

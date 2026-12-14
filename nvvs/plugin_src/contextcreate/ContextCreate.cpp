@@ -20,14 +20,14 @@
 #include "PluginStrings.h"
 #include "dcgm_agent.h"
 #include "dcgm_structs.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 ContextCreate::ContextCreate(TestParameters *testParameters,
                              ContextCreatePlugin *plugin,
                              dcgmHandle_t handle,
-                             DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                             CudaOpsAnyPtr cudaOps,
-                             CudaCommonAnyPtr cudaCommon)
+                             DcgmNs::DcgmOpsAnyRef dcgmOps,
+                             CudaOpsAnyRef cudaOps,
+                             CudaCommonAnyRef cudaCommon)
     : m_plugin(plugin)
     , m_testParameters(testParameters)
     , m_device()
@@ -141,10 +141,10 @@ int ContextCreate::CanCreateContext()
     return CanCreateContext(
         m_device,
         [this](CUcontext *ctx, unsigned int flags, CUdevice device) {
-            return m_cudaOps->cuCtxCreate_v2(ctx, flags, device);
+            return m_cudaOps.cuCtxCreate_v2(ctx, flags, device);
         },
-        [this](CUcontext ctx) { return m_cudaOps->cuCtxDestroy_v2(ctx); },
-        [this](CUresult cuSt, const char **errStr) { return m_cudaOps->cuGetErrorString(cuSt, errStr); });
+        [this](CUcontext ctx) { return m_cudaOps.cuCtxDestroy_v2(ctx); },
+        [this](CUresult cuSt, const char **errStr) { return m_cudaOps.cuGetErrorString(cuSt, errStr); });
 }
 
 int ContextCreate::Run(const dcgmDiagPluginEntityList_v1 &entityList)

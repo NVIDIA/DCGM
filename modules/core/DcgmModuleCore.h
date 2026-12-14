@@ -44,7 +44,25 @@ public:
     dcgmReturn_t ProcessCreateGroup(dcgm_core_msg_create_group_t &msg);
     dcgmReturn_t ProcessAddRemoveEntity(dcgm_core_msg_add_remove_entity_t &msg);
     dcgmReturn_t ProcessGroupDestroy(dcgm_core_msg_group_destroy_t &msg);
-    dcgmReturn_t ProcessGetEntityGroupEntities(dcgm_core_msg_get_entity_group_entities_t &msg);
+    /**
+     * Handles DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES version 2.
+     *
+     * @param[in,out] msg Request; receives up to DCGM_GROUP_MAX_ENTITIES_V2 entity IDs.
+     *
+     * @return DCGM_ST_OK when handled, with msg.entities.cmdRet set to DCGM_ST_INSUFFICIENT_SIZE if the group
+     *         exceeds the v2 capacity, or DCGM_ST_VER_MISMATCH for another header version.
+     */
+    dcgmReturn_t ProcessGetEntityGroupEntities(dcgm_core_msg_get_entity_group_entities_v2 &msg);
+
+    /**
+     * Handles DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES version 3.
+     *
+     * @param[in,out] msg Request; receives up to DCGM_ENTITY_GROUP_ENTITIES_MAX entity IDs.
+     *
+     * @return DCGM_ST_OK when handled, with msg.entities.cmdRet set to DCGM_ST_GENERIC_ERROR if the group
+     *         exceeds DCGM_ENTITY_GROUP_ENTITIES_MAX, or DCGM_ST_VER_MISMATCH for another header version.
+     */
+    dcgmReturn_t ProcessGetEntityGroupEntities(dcgm_core_msg_get_entity_group_entities_v3 &msg);
     dcgmReturn_t ProcessGroupGetAllIds(dcgm_core_msg_group_get_all_ids_t &msg);
     dcgmReturn_t ProcessGroupGetInfo(dcgm_core_msg_group_get_info_t &msg);
     dcgmReturn_t ProcessJobStartStats(dcgm_core_msg_job_cmd_t &msg);
@@ -87,6 +105,13 @@ public:
     dcgmReturn_t ProcessGetNvLinkP2PStatus(dcgm_core_msg_get_nvlink_p2p_status_t &msg);
     dcgmReturn_t ProcessGetDeviceWorkloadPowerProfilesInfo(dcgm_core_msg_get_workload_power_profiles_status_v1 &msg);
     dcgmReturn_t ProcessFieldgroupOp(dcgm_core_msg_fieldgroup_op_t &msg);
+    /** Handle a legacy PID statistics request.
+     *
+     * @param[in,out] msg Request parameters and returned legacy PID data.
+     * @return DCGM_ST_VER_MISMATCH if the message version is invalid, otherwise DCGM_ST_OK.
+     *         PID lookup, nested-version, and conversion results are reported in msg.info.cmdRet.
+     */
+    dcgmReturn_t ProcessPidGetInfo(dcgm_core_msg_pid_get_info_v1 &msg);
     dcgmReturn_t ProcessPidGetInfo(dcgm_core_msg_pid_get_info_t &msg);
     dcgmReturn_t ProcessGetFieldSummary(dcgm_core_msg_get_field_summary_t &msg);
     dcgmReturn_t ProcessCreateFakeEntities(dcgm_core_msg_create_fake_entities_t &msg);
@@ -98,6 +123,14 @@ public:
     dcgmReturn_t ProcessFieldGroupGetAll(dcgm_core_msg_fieldgroup_get_all_t &msg);
     dcgmReturn_t ProcessGetGpuChipArchitecture(dcgm_core_msg_get_gpu_chip_architecture_t &msg);
     dcgmReturn_t ProcessGetGpuInstanceHierarchy(dcgm_core_msg_get_gpu_instance_hierarchy_t &msg);
+    /** Handles the private full-GPU MIG profile-name request.
+     *
+     * @param[in,out] msg Request envelope and lookup parameters; receives profiles and the lookup result in cmdRet.
+     * @return DCGM_ST_VER_MISMATCH for an invalid envelope version, or DCGM_ST_OK for a handled request.
+     *         A nested profile version mismatch is reported as DCGM_ST_VER_MISMATCH in msg.cmdRet;
+     *         otherwise msg.cmdRet contains the GetFullGpuMigProfileNames result.
+     */
+    dcgmReturn_t ProcessGetFullGpuMigProfileNames(dcgm_core_msg_get_full_gpu_mig_profile_names_v1 &msg);
     dcgmReturn_t ProcessProfGetMetricGroups(dcgm_core_msg_get_metric_groups_t &msg);
     dcgmReturn_t ProcessNvmlInjectFieldValue(dcgm_core_msg_nvml_inject_field_value_t &msg);
     dcgmReturn_t ProcessPauseResume(dcgm_core_msg_pause_resume_v1 &msg);
@@ -110,7 +143,6 @@ public:
     dcgmReturn_t ProcessRemoveNvmlInjectedGpu(dcgm_core_msg_remove_restore_nvml_injected_gpu_t &msg);
     dcgmReturn_t ProcessRestoreNvmlInjectedGpu(dcgm_core_msg_remove_restore_nvml_injected_gpu_t &msg);
 #endif
-    dcgmReturn_t ProcessNvmlCreateFakeEntity(dcgm_core_msg_nvml_create_injection_gpu_t &msg);
     dcgmReturn_t ProcessNvswitchGetBackend(dcgm_core_msg_nvswitch_get_backend_v1 &msg);
     dcgmReturn_t ProcessHostengineEnvVarInfo(dcgm_core_msg_hostengine_env_var_t &msg);
 
@@ -136,6 +168,12 @@ private:
      */
     template <typename MsgT>
     dcgmReturn_t ProcessEntitiesGetLatestValuesImpl(MsgT &msg, unsigned int versionMagic);
+
+    /**
+     * Shared implementation for the v2 and v3 DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES messages.
+     */
+    template <typename MsgT>
+    dcgmReturn_t ProcessGetEntityGroupEntitiesImpl(MsgT &msg, unsigned int versionMagic, dcgmReturn_t overflowStatus);
 
     std::optional<DcgmCacheManagerAnyPtr> m_cacheManager;
     DcgmGroupManager *m_groupManager;

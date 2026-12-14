@@ -34,11 +34,12 @@
 #include "TestFramework.h"
 #include "TestParameters.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmErrorThresholds.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <HangDetect.h>
 #include <HangDetectMonitor.h>
+#include <array>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,7 @@ class NvidiaValidationSuite
 {
 public:
     // ctor/dtor
-    NvidiaValidationSuite(NvvsCommon *nvvsCommon, DcgmHandle dcgmHandle, DcgmSystem dcgmSystem);
+    NvidiaValidationSuite(NvvsCommon &nvvsCommon, DcgmHandle dcgmHandle, DcgmSystem dcgmSystem);
     ~NvidiaValidationSuite();
 
     /*
@@ -100,14 +101,24 @@ public:
         std::vector<Gpu *> const &gpuVect,
         std::function<std::string(Gpu *)> uuidGetter = [](Gpu *g) { return g->getDeviceGpuUuid(); });
 
-    /**
-     * Decide whether level-based diagnostic runs should include RIST.
-     *
-     * @param[in] configuredPath Value of \c DCGM_RIST_BIN_PATH, when present.
-     *
-     * @return true when a non-empty RIST binary path was configured.
-     */
-    static bool ShouldIncludeRistInLevelRun(std::optional<std::string> const &configuredPath);
+    /** Threshold names the nvvs tests need; LoadErrorThresholds fails when one is missing. */
+    static constexpr std::array c_requiredThresholds { DcgmNs::ErrorThresholds::c_volatileDbe,
+                                                       DcgmNs::ErrorThresholds::c_pendingPageRetirements,
+                                                       DcgmNs::ErrorThresholds::c_maxRetiredPages,
+                                                       DcgmNs::ErrorThresholds::c_rowRemapFailure,
+                                                       DcgmNs::ErrorThresholds::c_maxRowRemapUncorrectable,
+                                                       DcgmNs::ErrorThresholds::c_faultyMemory,
+                                                       DcgmNs::ErrorThresholds::c_inforomValid,
+                                                       DcgmNs::ErrorThresholds::c_thermalViolation,
+                                                       DcgmNs::ErrorThresholds::c_nvSwitchFatalError,
+                                                       DcgmNs::ErrorThresholds::c_nvSwitchNonFatalError,
+                                                       DcgmNs::ErrorThresholds::c_sramThresholdExceeded,
+                                                       DcgmNs::ErrorThresholds::c_pendingRowRemap,
+                                                       DcgmNs::ErrorThresholds::c_uncorrectableRowRemap,
+                                                       DcgmNs::ErrorThresholds::c_eccMode,
+                                                       DcgmNs::ErrorThresholds::c_nvLinkRecoveryError,
+                                                       DcgmNs::ErrorThresholds::c_nvLinkRxSymbolError };
+
 
     // not private so they can be called in tests
 protected:
@@ -136,9 +147,19 @@ protected:
      */
     void SetCudaVisibleDevicesForTesting(std::vector<unsigned int> const &gpuIndices);
 
+    /**
+     * Load the DCGM error-threshold YAML file and check its checksum against the passed one.
+     *
+     * If no checksum is passed, the comparison is skipped, assuming nvvs was started standalone.
+     *
+     * @throws std::runtime_error when the file cannot be loaded, or when its
+     *         checksum differs from the passed one.
+     */
+    void LoadErrorThresholds();
+
     // vars
     bool logInit;
-    NvvsCommon *m_nvvsCommon;  //!< NVVS common state
+    NvvsCommon &m_nvvsCommon;  //!< NVVS common state
     DcgmNs::DcgmOps m_dcgmOps; //!< DCGM API interface.
     DcgmHandle m_dcgmHandle;   //!< DCGM connection handle.
     DcgmSystem m_dcgmSystem;   //!< DCGM system interface.
@@ -159,6 +180,7 @@ protected:
     std::string debugFile;
     std::string debugLogLevel;
     std::string hwDiagLogFile;
+    std::string m_errorThresholdsChecksum;
 
     bool listTests;
     bool listGpus;

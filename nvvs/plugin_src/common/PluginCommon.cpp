@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -116,7 +116,7 @@ bool IsSmallFrameBufferModeSet(void)
 }
 
 /*****************************************************************************/
-std::expected<std::pair<unsigned int, unsigned int>, dcgmReturn_t> GetCudaDriverVersions(DcgmRecorder &dcgmRecorder,
+std::expected<std::pair<unsigned int, unsigned int>, dcgmReturn_t> GetCudaDriverVersions(DcgmRecorderBase &dcgmRecorder,
                                                                                          unsigned int gpuId)
 {
     const unsigned int flags = DCGM_FV_FLAG_LIVE_DATA; // Set the flag to get data without watching first
@@ -134,7 +134,7 @@ std::expected<std::pair<unsigned int, unsigned int>, dcgmReturn_t> GetCudaDriver
 }
 
 /*****************************************************************************/
-dcgmReturn_t SetCudaDriverVersions(DcgmRecorder &dcgmRecorder,
+dcgmReturn_t SetCudaDriverVersions(DcgmRecorderBase &dcgmRecorder,
                                    unsigned int gpuId,
                                    unsigned int defaultMajorVersion,
                                    unsigned int defaultMinorVersion,
@@ -161,7 +161,7 @@ dcgmReturn_t SetCudaDriverVersions(DcgmRecorder &dcgmRecorder,
 }
 
 /*****************************************************************************/
-dcgmReturn_t SetCudaDriverMajorVersion(DcgmRecorder &dcgmRecorder,
+dcgmReturn_t SetCudaDriverMajorVersion(DcgmRecorderBase &dcgmRecorder,
                                        unsigned int gpuId,
                                        unsigned int defaultMajorVersion,
                                        unsigned int &cudaDriverMajorVersion)

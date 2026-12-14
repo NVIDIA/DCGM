@@ -17,6 +17,8 @@ import dcgm_fields
 import warnings
 
 
+# NO HARDWARE
+
 def test_deprecated_aliases_resolve_to_canonical_field_ids():
     """Verify each deprecated field name resolves to the same ID as its canonical name."""
     if dcgm_fields.DCGM_DEPRECATED == 0:
@@ -27,12 +29,16 @@ def test_deprecated_aliases_resolve_to_canonical_field_ids():
             f"{old} should equal {new}"
 
 
+# NO HARDWARE
+
 def test_deprecated_alias_targets_exist():
     """Every canonical name in _DEPRECATED_ALIASES exists as a real attribute."""
     for old, new in dcgm_fields._DEPRECATED_ALIASES.items():
         assert hasattr(dcgm_fields, new), \
             f"deprecated alias {old} points to missing canonical {new}"
 
+
+# NO HARDWARE
 
 def test_unknown_attribute_raises():
     """Accessing a non-existent attribute raises AttributeError."""
@@ -42,6 +48,8 @@ def test_unknown_attribute_raises():
         return
     assert False, "expected AttributeError"
 
+
+# NO HARDWARE
 
 def test_deprecated_access_emits_warning():
     """Accessing a deprecated alias emits a DeprecationWarning pointing at the new name."""
@@ -62,6 +70,8 @@ def test_deprecated_access_emits_warning():
     assert new in str(deprecations[0].message), f"warning should mention {new}"
 
 
+# NO HARDWARE
+
 def test_deprecated_nvlink_field_ids_keep_historical_values():
     """Deprecated NVLink profiling fields resolve to their historical numeric IDs."""
     if dcgm_fields.DCGM_DEPRECATED == 0:
@@ -73,6 +83,8 @@ def test_deprecated_nvlink_field_ids_keep_historical_values():
             assert getattr(dcgm_fields, name) == field_id, \
                 f"{name} should retain historical ID {field_id}"
 
+
+# NO HARDWARE
 
 def test_deprecated_nvlink_field_access_emits_warning():
     """Fixed-value deprecated fields warn and identify the canonical LINK replacement."""
@@ -96,6 +108,8 @@ def test_deprecated_nvlink_field_access_emits_warning():
     assert replacement in message
     assert "DCGM 5.0" in message
 
+
+# NO HARDWARE
 
 def test_deprecated_nvlink_fields_can_be_disabled():
     """DCGM_DEPRECATED=0 hides fixed-value deprecated fields."""

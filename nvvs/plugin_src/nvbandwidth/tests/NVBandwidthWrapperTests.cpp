@@ -173,57 +173,63 @@ SCENARIO_METHOD(NVBandwidthWrapperTestFixture, "NVBandwidthWrapper: guards run a
         auto entityList = MakeEntityList();
         auto param      = MakeBoolParameter(NVBANDWIDTH_STR_IS_ALLOWED, "False");
 
-        RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, entityList.get(), userData);
+        CHECK(RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, entityList.get(), userData)
+              == DCGM_ST_OK);
 
         dcgmDiagEntityResults_v2 baseline {};
-        RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &baseline, userData);
+        CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &baseline, userData) == DCGM_ST_OK);
         REQUIRE(baseline.numResults == c_expectedResultCount);
         CHECK(baseline.results[0].result == DCGM_DIAG_RESULT_SKIP);
 
         WHEN("RunTest is called without a test name")
         {
-            RunTest(nullptr, c_unusedTimeout, c_numParameters, &param, entityList.get(), userData);
+            CHECK(RunTest(nullptr, c_unusedTimeout, c_numParameters, &param, entityList.get(), userData)
+                  == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 dcgmDiagEntityResults_v2 results {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData) == DCGM_ST_OK);
                 CheckResultsUnchanged(baseline, results);
             }
         }
 
         WHEN("RunTest is called without test parameters")
         {
-            RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, nullptr, entityList.get(), userData);
+            CHECK(
+                RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, nullptr, entityList.get(), userData)
+                == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 dcgmDiagEntityResults_v2 results {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData) == DCGM_ST_OK);
                 CheckResultsUnchanged(baseline, results);
             }
         }
 
         WHEN("RunTest is called without entity info")
         {
-            RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, nullptr, userData);
+            CHECK(RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, nullptr, userData)
+                  == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 dcgmDiagEntityResults_v2 results {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData) == DCGM_ST_OK);
                 CheckResultsUnchanged(baseline, results);
             }
         }
 
         WHEN("RunTest is called without user data")
         {
-            RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, entityList.get(), nullptr);
+            CHECK(RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, entityList.get(), nullptr)
+                  == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 dcgmDiagEntityResults_v2 results {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData) == DCGM_ST_OK);
                 CheckResultsUnchanged(baseline, results);
             }
         }
@@ -233,7 +239,7 @@ SCENARIO_METHOD(NVBandwidthWrapperTestFixture, "NVBandwidthWrapper: guards run a
             dcgmDiagEntityResults_v2 results {};
             results.numErrors = c_sentinelNumErrors;
 
-            RetrieveResults(nullptr, &results, userData);
+            CHECK(RetrieveResults(nullptr, &results, userData) == DCGM_ST_BADPARAM);
 
             THEN("the existing result buffer is left unchanged")
             {
@@ -241,7 +247,7 @@ SCENARIO_METHOD(NVBandwidthWrapperTestFixture, "NVBandwidthWrapper: guards run a
                 CHECK(results.numResults == 0);
                 CHECK(results.numInfo == 0);
                 dcgmDiagEntityResults_v2 pluginResults {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &pluginResults, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &pluginResults, userData) == DCGM_ST_OK);
                 CheckResultsUnchanged(baseline, pluginResults);
             }
         }
@@ -251,7 +257,7 @@ SCENARIO_METHOD(NVBandwidthWrapperTestFixture, "NVBandwidthWrapper: guards run a
             dcgmDiagEntityResults_v2 results {};
             results.numErrors = c_sentinelNumErrors;
 
-            RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, nullptr);
+            CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, nullptr) == DCGM_ST_BADPARAM);
 
             THEN("the existing result buffer is left unchanged")
             {
@@ -259,19 +265,19 @@ SCENARIO_METHOD(NVBandwidthWrapperTestFixture, "NVBandwidthWrapper: guards run a
                 CHECK(results.numResults == 0);
                 CHECK(results.numInfo == 0);
                 dcgmDiagEntityResults_v2 pluginResults {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &pluginResults, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &pluginResults, userData) == DCGM_ST_OK);
                 CheckResultsUnchanged(baseline, pluginResults);
             }
         }
 
         WHEN("RetrieveResults is called without an entity results buffer")
         {
-            RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, nullptr, userData);
+            CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, nullptr, userData) == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 dcgmDiagEntityResults_v2 results {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData) == DCGM_ST_OK);
                 CheckResultsUnchanged(baseline, results);
             }
         }
@@ -285,7 +291,7 @@ SCENARIO_METHOD(NVBandwidthWrapperTestFixture, "NVBandwidthWrapper: guards run a
             customStats->moreStats = sentinelMoreStats;
             customStats->numStats  = sentinelNumStats;
 
-            RetrieveCustomStats(NVBANDWIDTH_PLUGIN_NAME, customStats.get(), userData);
+            CHECK(RetrieveCustomStats(NVBANDWIDTH_PLUGIN_NAME, customStats.get(), userData) == DCGM_ST_OK);
 
             THEN("the custom stats buffer is left unchanged")
             {
@@ -319,14 +325,15 @@ SCENARIO_METHOD(NVBandwidthWrapperTestFixture,
         {
             auto entityList = MakeEntityList();
             auto param      = MakeBoolParameter(NVBANDWIDTH_STR_IS_ALLOWED, "False");
-            RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, entityList.get(), userData);
+            CHECK(RunTest(NVBANDWIDTH_PLUGIN_NAME, c_unusedTimeout, c_numParameters, &param, entityList.get(), userData)
+                  == DCGM_ST_OK);
 
             THEN("results are retrievable and remain on the deterministic skip path")
             {
                 constexpr unsigned int expectedEntityId = 0;
 
                 dcgmDiagEntityResults_v2 results {};
-                RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData);
+                CHECK(RetrieveResults(NVBANDWIDTH_PLUGIN_NAME, &results, userData) == DCGM_ST_OK);
                 REQUIRE(results.numResults == c_expectedResultCount);
                 CHECK(results.results[0].entity.entityGroupId == DCGM_FE_GPU);
                 CHECK(results.results[0].entity.entityId == expectedEntityId);

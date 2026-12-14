@@ -1,0 +1,446 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+$schema: https://json-schema.org/draft/2020-12/schema
+title: DCGM error threshold file
+description: |
+  Schema for the DCGM error threshold file, error_thresholds.yaml. Each entry under
+  common_thresholds is keyed by its threshold name and holds one comparison, which
+  carries the value and the fields it compares, plus metadata. Only value is meant to
+  be changed; the comparison, fields and metadata are managed by DCGM.
+type: object
+additionalProperties: false
+required: [spec, version, common_thresholds]
+properties:
+  spec:
+    description: Format of the file. DCGM only reads files that declare this value.
+    const: dcgm-error-thresholds-v1
+  version:
+    description: DCGM release the file was shipped with.
+    type: string
+    pattern: "^\\d+\\.\\d+\\.\\d+$"
+  common_thresholds:
+    description: |
+      Thresholds keyed by name. Every threshold DCGM checks is required, with its
+      comparison and fields as listed here. Other names are accepted if they use one
+      of the threshold shapes, but DCGM does not act on them.
+    type: object
+    required:
+      - volatile_dbe
+      - pending_page_retirements
+      - max_retired_pages
+      - max_dbe_retired_pages_soft_limit
+      - max_dbe_retired_pages_per_week
+      - row_remap_failure
+      - max_row_remap_uncorrectable
+      - faulty_memory
+      - inforom_valid
+      - thermal_violation
+      - power_violation
+      - max_nvlink4_error
+      - max_nvlink_crc_error_rate
+      - max_nvlink5_error
+      - nvswitch_fatal_error
+      - nvswitch_non_fatal_error
+      - nvlink_blackwell_error
+      - nvlink_pre_blackwell_error
+      - sram_threshold_exceeded
+      - pending_row_remap
+      - uncorrectable_row_remap
+      - ecc_mode
+      - nvlink_recovery_error
+      - nvlink_rx_symbol_error
+    properties:
+      volatile_dbe:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_ECC_DBE_VOL_TOTAL
+      pending_page_retirements:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_PAGE_RETIRED_PENDING
+      max_retired_pages:
+        allOf:
+          - $ref: "#/$defs/sumGteThreshold"
+          - properties:
+              SUM_GTE:
+                properties:
+                  field_ids:
+                    minItems: 2
+                    maxItems: 2
+                    items:
+                      enum:
+                        - DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL
+                        - DCGM_FI_DEV_PAGE_RETIRED_SBE_TOTAL
+      max_dbe_retired_pages_soft_limit:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL
+      max_dbe_retired_pages_per_week:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL
+      row_remap_failure:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_ROW_REMAP_FAILED
+      max_row_remap_uncorrectable:
+        allOf:
+          - $ref: "#/$defs/gteThreshold"
+          - properties:
+              GTE:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL
+      faulty_memory:
+        allOf:
+          - $ref: "#/$defs/notEqThreshold"
+          - properties:
+              NOT_EQ:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_MEMORY_UNREPAIRABLE
+      inforom_valid:
+        allOf:
+          - $ref: "#/$defs/eqThreshold"
+          - properties:
+              EQ:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_INFOROM_VALID
+      thermal_violation:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_THERMAL_VIOLATION
+      power_violation:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_POWER_VIOLATION
+      max_nvlink4_error:
+        allOf:
+          - $ref: "#/$defs/anyGteThreshold"
+          - properties:
+              ANY_GTE:
+                properties:
+                  field_ids:
+                    minItems: 4
+                    maxItems: 4
+                    items:
+                      enum:
+                        - DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL
+      max_nvlink_crc_error_rate:
+        allOf:
+          - $ref: "#/$defs/anyGteThreshold"
+          - properties:
+              ANY_GTE:
+                properties:
+                  field_ids:
+                    minItems: 2
+                    maxItems: 2
+                    items:
+                      enum:
+                        - DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL
+      max_nvlink5_error:
+        allOf:
+          - $ref: "#/$defs/anyGteThreshold"
+          - properties:
+              ANY_GTE:
+                properties:
+                  field_ids:
+                    minItems: 10
+                    maxItems: 10
+                    items:
+                      enum:
+                        - DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RX_PACKET_MALFORMED_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RX_PACKET_DROPPED_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RX_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RX_REMOTE_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RX_GENERAL_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_INTEGRITY_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RECOVERY_EVENT_TOTAL
+                        - DCGM_FI_DEV_NVLINK_EFFECTIVE_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_ECC_ERROR_TOTAL
+      nvswitch_fatal_error:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_SXID_FATAL_ERROR
+      nvswitch_non_fatal_error:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_SXID_NON_FATAL_ERROR
+      nvlink_blackwell_error:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL
+      nvlink_pre_blackwell_error:
+        allOf:
+          - $ref: "#/$defs/anyGtThreshold"
+          - properties:
+              ANY_GT:
+                properties:
+                  field_ids:
+                    minItems: 3
+                    maxItems: 3
+                    items:
+                      enum:
+                        - DCGM_FI_DEV_NVLINK_CRC_ERROR_TOTAL
+                        - DCGM_FI_DEV_NVLINK_RECOVERY_TOTAL
+                        - DCGM_FI_DEV_NVLINK_REPLAY_TOTAL
+      sram_threshold_exceeded:
+        allOf:
+          - $ref: "#/$defs/notEqThreshold"
+          - properties:
+              NOT_EQ:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_SRAM_EXCEEDED
+      pending_row_remap:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_ROW_REMAP_PENDING
+      uncorrectable_row_remap:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL
+      ecc_mode:
+        allOf:
+          - $ref: "#/$defs/eqThreshold"
+          - properties:
+              EQ:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_ECC_MODE
+      nvlink_recovery_error:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL
+      nvlink_rx_symbol_error:
+        allOf:
+          - $ref: "#/$defs/gtThreshold"
+          - properties:
+              GT:
+                properties:
+                  field_id:
+                    const: DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL
+    additionalProperties:
+      $ref: "#/$defs/threshold"
+$defs:
+  threshold:
+    oneOf:
+      - $ref: "#/$defs/gtThreshold"
+      - $ref: "#/$defs/gteThreshold"
+      - $ref: "#/$defs/eqThreshold"
+      - $ref: "#/$defs/notEqThreshold"
+      - $ref: "#/$defs/sumGteThreshold"
+      - $ref: "#/$defs/anyGtThreshold"
+      - $ref: "#/$defs/anyGteThreshold"
+  gtThreshold:
+    description: Violation when the field is greater than value.
+    type: object
+    additionalProperties: false
+    required: [GT, metadata]
+    properties:
+      GT:
+        $ref: "#/$defs/singleFieldCondition"
+      metadata:
+        $ref: "#/$defs/metadata"
+  gteThreshold:
+    description: Violation when the field is greater than or equal to value.
+    type: object
+    additionalProperties: false
+    required: [GTE, metadata]
+    properties:
+      GTE:
+        $ref: "#/$defs/singleFieldCondition"
+      metadata:
+        $ref: "#/$defs/metadata"
+  eqThreshold:
+    description: Violation when the field equals value.
+    type: object
+    additionalProperties: false
+    required: [EQ, metadata]
+    properties:
+      EQ:
+        $ref: "#/$defs/singleFieldCondition"
+      metadata:
+        $ref: "#/$defs/metadata"
+  notEqThreshold:
+    description: Violation when the field differs from value.
+    type: object
+    additionalProperties: false
+    required: [NOT_EQ, metadata]
+    properties:
+      NOT_EQ:
+        $ref: "#/$defs/singleFieldCondition"
+      metadata:
+        $ref: "#/$defs/metadata"
+  sumGteThreshold:
+    description: Violation when the sum of the fields is greater than or equal to value.
+    type: object
+    additionalProperties: false
+    required: [SUM_GTE, metadata]
+    properties:
+      SUM_GTE:
+        $ref: "#/$defs/multiFieldCondition"
+      metadata:
+        $ref: "#/$defs/metadata"
+  anyGtThreshold:
+    description: Violation when any of the fields is greater than value.
+    type: object
+    additionalProperties: false
+    required: [ANY_GT, metadata]
+    properties:
+      ANY_GT:
+        $ref: "#/$defs/multiFieldCondition"
+      metadata:
+        $ref: "#/$defs/metadata"
+  anyGteThreshold:
+    description: Violation when any of the fields is greater than or equal to value.
+    type: object
+    additionalProperties: false
+    required: [ANY_GTE, metadata]
+    properties:
+      ANY_GTE:
+        $ref: "#/$defs/multiFieldCondition"
+      metadata:
+        $ref: "#/$defs/metadata"
+  singleFieldCondition:
+    type: object
+    additionalProperties: false
+    required: [value, field_id]
+    properties:
+      value:
+        $ref: "#/$defs/value"
+      field_id:
+        $ref: "#/$defs/fieldId"
+  multiFieldCondition:
+    type: object
+    additionalProperties: false
+    required: [value, field_ids]
+    properties:
+      value:
+        $ref: "#/$defs/value"
+      field_ids:
+        type: array
+        minItems: 2
+        uniqueItems: true
+        items:
+          $ref: "#/$defs/fieldId"
+  value:
+    description: The number a reading is compared against.
+    type: number
+    minimum: -1.7976931348623157e+308
+    maximum: 1.7976931348623157e+308
+  fieldId:
+    description: A DCGM_FI_* field identifier DCGM can check against a threshold.
+    enum:
+      - DCGM_FI_DEV_ECC_DBE_VOL_TOTAL
+      - DCGM_FI_DEV_PAGE_RETIRED_PENDING
+      - DCGM_FI_DEV_PAGE_RETIRED_DBE_TOTAL
+      - DCGM_FI_DEV_PAGE_RETIRED_SBE_TOTAL
+      - DCGM_FI_DEV_ROW_REMAP_FAILED
+      - DCGM_FI_DEV_ROW_REMAP_UNCORRECTABLE_TOTAL
+      - DCGM_FI_DEV_MEMORY_UNREPAIRABLE
+      - DCGM_FI_DEV_INFOROM_VALID
+      - DCGM_FI_DEV_THERMAL_VIOLATION
+      - DCGM_FI_DEV_POWER_VIOLATION
+      - DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_REPLAY_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL
+      - DCGM_FI_DEV_SXID_FATAL_ERROR
+      - DCGM_FI_DEV_SXID_NON_FATAL_ERROR
+      - DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_RX_PACKET_MALFORMED_TOTAL
+      - DCGM_FI_DEV_NVLINK_RX_PACKET_DROPPED_TOTAL
+      - DCGM_FI_DEV_NVLINK_RX_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_RX_REMOTE_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_RX_GENERAL_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_INTEGRITY_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_RECOVERY_EVENT_TOTAL
+      - DCGM_FI_DEV_NVLINK_EFFECTIVE_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_ECC_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL
+      - DCGM_FI_DEV_NVLINK_CRC_ERROR_TOTAL
+      - DCGM_FI_DEV_NVLINK_RECOVERY_TOTAL
+      - DCGM_FI_DEV_NVLINK_REPLAY_TOTAL
+      - DCGM_FI_DEV_ROW_REMAP_PENDING
+      - DCGM_FI_DEV_SRAM_EXCEEDED
+      - DCGM_FI_DEV_ECC_MODE
+  metadata:
+    type: object
+    additionalProperties: false
+    required: [system, severity]
+    properties:
+      system:
+        enum: [memory, nvlink, nvswitch, thermal, power, other]
+      severity:
+        enum: [monitor, isolate, triage, config, reset, none]

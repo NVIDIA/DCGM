@@ -20,11 +20,14 @@ import dcgm_agent
 import dcgm_agent_internal
 import logger
 import test_utils
+from test_globals import DCGM_ALT_PORT_B
 import dcgm_fields
 import dcgm_fields_internal
 import dcgm_nvml
 import dcgmvalue
 import nvidia_smi_utils
+import socket
+import struct
 import time
 import ctypes
 import apps
@@ -40,15 +43,39 @@ from ctypes import *
 from dcgm_field_injection_helpers import inject_nvml_value, inject_value
 import dcgm_field_injection_helpers
 
+_DCGM_PROTO_MAGIC = 0xadbcbcad
+_DCGM_PROTO_MAX_MESSAGE_SIZE = 4 * 1024 * 1024
+_DCGM_MSG_MODULE_COMMAND = 0x0300
+_DCGM_CORE_SR_ENTITIES_GET_LATEST_VALUES_V3 = 63
+_DCGM_CORE_MSG_ENTITIES_GET_LATEST_VALUES_VERSION3 = 0x3400134
+_DCGM_VERSION_SIZE_MASK = 0x00ffffff
+_DCGM_MESSAGE_HEADER = struct.Struct("<IIiii")
+_DCGM_MODULE_COMMAND_HEADER = struct.Struct("<IIIIII")
+_DCGM_GROUP_ENTITY_PAIR = struct.Struct("<II")
+_DCGM_BUFFERED_FV_MIN_ENTRY_SIZE = 32
+_RAW_MODULE_COMMAND_TEST_PORT = DCGM_ALT_PORT_B
+_SAMPLES_BUFFER_SIZE_V2 = 4186112
+_LATEST_VALUES_V3_HEADER_LENGTH = (
+    _DCGM_CORE_MSG_ENTITIES_GET_LATEST_VALUES_VERSION3 & _DCGM_VERSION_SIZE_MASK
+) - _SAMPLES_BUFFER_SIZE_V2
+_LATEST_VALUES_V3_CMD_RET_OFFSET = _LATEST_VALUES_V3_HEADER_LENGTH - 8
+_LATEST_VALUES_V3_BUFFER_SIZE_OFFSET = _LATEST_VALUES_V3_HEADER_LENGTH - 4
+_LATEST_VALUES_V3_DISPATCH_BUFFER_CAPACITY = _DCGM_PROTO_MAX_MESSAGE_SIZE - \
+    _LATEST_VALUES_V3_HEADER_LENGTH
+
 g_profilingFieldIds = []
 
+g_profilingFieldIds.extend(range(
+    dcgm_fields.DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO,
+    dcgm_fields.DCGM_FI_PROF_PEERMEM_CACHE_MISS_RATIO + 1))
+
 for fieldId in range(
-        dcgm_fields_internal.DCGM_FI_PROF_FIRST_ID,
-        dcgm_fields_internal.DCGM_FI_PROF_LAST_ID + 1):
+        dcgm_fields_internal.DCGM_FI_PROF_FIELD_FIRST_ID,
+        dcgm_fields_internal.DCGM_FI_PROF_FIELD_LAST_ID + 1):
     g_profilingFieldIds.append(fieldId)
 for fieldId in range(
-        dcgm_fields_internal.DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_FIRST,
-        dcgm_fields_internal.DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_LAST + 1):
+        dcgm_fields_internal.DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_FIRST_ID,
+        dcgm_fields_internal.DCGM_FI_PROF_NVLINK_THROUGHPUT_PER_LINK_LAST_ID + 1):
     g_profilingFieldIds.append(fieldId)
 for fieldId in range(
         dcgm_fields.DCGM_FI_DEV_CPU_UTIL_RATIO,
@@ -59,18 +86,13 @@ for fieldId in range(
         dcgm_fields.DCGM_FI_DEV_NVLINK_EFFECTIVE_ERROR_TOTAL + 1):
     g_profilingFieldIds.append(fieldId)
 for fieldId in range(
-        dcgm_fields.DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID,
-        dcgm_fields.DCGM_FI_DEV_CONNECTX_TEMP_CELSIUS + 1):
+        dcgm_fields.DCGM_FI_SYSTEM_CONNECTX_FIRST_ID,
+        dcgm_fields.DCGM_FI_DEV_CONNECTX_PCI_BUS_ID + 1):
     g_profilingFieldIds.append(fieldId)
 for fieldId in range(
         dcgm_fields.DCGM_FI_DEV_C2C_LINK_ERROR_TOTAL,
         dcgm_fields.DCGM_FI_DEV_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN_NS + 1):
     g_profilingFieldIds.append(fieldId)
-
-
-def get_usec_since_1970():
-    sec = time.time()
-    return int(sec * 1000000.0)
 
 
 # NO HARDWARE
@@ -96,7 +118,7 @@ def test_dcgm_field_values_since_agent(handle, gpuIds):
     fvGood.fieldId = dcgm_fields.DCGM_FI_DEV_BOARD_POWER_WATTS
     fvGood.status = 0
     fvGood.fieldType = ord(dcgm_fields.DCGM_FT_DOUBLE)
-    fvGood.ts = get_usec_since_1970()
+    fvGood.ts = test_utils.get_usec_since_1970()
     fvGood.value.dbl = 100.0
 
     fieldGroupObj = pydcgm.DcgmFieldGroup(
@@ -377,6 +399,115 @@ def helper_dcgm_entities_get_latest_values(handle, gpuIds):
 @test_utils.run_only_with_live_gpus()
 def test_dcgm_entities_get_latest_values_embedded(handle, gpuIds):
     helper_dcgm_entities_get_latest_values(handle, gpuIds)
+
+
+def _recv_exact(sock, numBytes):
+    data = bytearray()
+    while len(data) < numBytes:
+        chunk = sock.recv(numBytes - len(data))
+        assert chunk, "Hostengine closed the raw module-command socket before sending a complete response"
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _send_raw_module_command(port, moduleCommand):
+    requestId = 1
+    header = _DCGM_MESSAGE_HEADER.pack(
+        _DCGM_PROTO_MAGIC,
+        requestId,
+        len(moduleCommand),
+        _DCGM_MSG_MODULE_COMMAND,
+        dcgm_structs.DCGM_ST_OK)
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.settimeout(30.0)
+        sock.sendall(header + moduleCommand)
+
+        responseHeader = _recv_exact(sock, _DCGM_MESSAGE_HEADER.size)
+        msgId, responseRequestId, responseLength, msgType, status = _DCGM_MESSAGE_HEADER.unpack(
+            responseHeader)
+
+        assert msgId == _DCGM_PROTO_MAGIC, "Unexpected response magic x%X" % msgId
+        assert responseRequestId == requestId, "%d != %d" % (
+            responseRequestId, requestId)
+        assert msgType == _DCGM_MSG_MODULE_COMMAND, "Unexpected response type x%X" % msgType
+        assert responseLength <= _DCGM_PROTO_MAX_MESSAGE_SIZE, "%d > %d" % (
+            responseLength, _DCGM_PROTO_MAX_MESSAGE_SIZE)
+
+        return status, _recv_exact(sock, responseLength)
+
+
+def _make_latest_values_v3_prefix_request(gpuId):
+    fieldIds = [dcgm_fields.DCGM_FI_DEV_GPU_TEMP_CELSIUS] * \
+        dcgm_structs.DCGM_MAX_FIELD_IDS_PER_FIELD_GROUP
+    numEntities = _SAMPLES_BUFFER_SIZE_V2 // (
+        len(fieldIds) * _DCGM_BUFFERED_FV_MIN_ENTRY_SIZE)
+
+    assert numEntities == 1022, "%d != 1022" % numEntities
+    assert numEntities * \
+        len(fieldIds) * _DCGM_BUFFERED_FV_MIN_ENTRY_SIZE == _SAMPLES_BUFFER_SIZE_V2
+    assert _SAMPLES_BUFFER_SIZE_V2 > _LATEST_VALUES_V3_DISPATCH_BUFFER_CAPACITY
+
+    entities = _DCGM_GROUP_ENTITY_PAIR.pack(
+        dcgm_fields.DCGM_FE_GPU, gpuId) * numEntities
+    entities += b'\0' * (_DCGM_GROUP_ENTITY_PAIR.size *
+                         (dcgm_structs.DCGM_GROUP_MAX_ENTITIES_V2 - numEntities))
+    fieldIdList = struct.pack("<%dH" % len(fieldIds), *fieldIds)
+
+    evPrefix = b''.join((
+        struct.pack("<I", 0),
+        entities,
+        struct.pack("<I", numEntities),
+        struct.pack("<I", 0),
+        fieldIdList,
+        struct.pack("<I", len(fieldIds)),
+        struct.pack("<I", 0),
+        struct.pack("<I", 0),
+        struct.pack("<I", 0),
+    ))
+
+    moduleCommandLength = _DCGM_MODULE_COMMAND_HEADER.size + len(evPrefix)
+    moduleHeader = _DCGM_MODULE_COMMAND_HEADER.pack(
+        moduleCommandLength,
+        dcgm_structs.DcgmModuleIdCore,
+        _DCGM_CORE_SR_ENTITIES_GET_LATEST_VALUES_V3,
+        0,
+        0,
+        _DCGM_CORE_MSG_ENTITIES_GET_LATEST_VALUES_VERSION3)
+
+    moduleCommand = moduleHeader + evPrefix
+    assert len(moduleCommand) == _LATEST_VALUES_V3_HEADER_LENGTH, "%d != %d" % (
+        len(moduleCommand), _LATEST_VALUES_V3_HEADER_LENGTH)
+    return moduleCommand
+
+
+# NO HARDWARE
+
+@test_utils.run_with_injection_nvml_using_specific_sku('A100.yaml')
+@test_utils.run_with_standalone_host_engine(
+    20, heArgs=['--port', str(DCGM_ALT_PORT_B)], port=DCGM_ALT_PORT_B)
+@test_utils.run_with_injection_gpus(1)
+def test_dcgm_entities_get_latest_values_v3_reports_insufficient_size_at_dispatch_limit(handle, gpuIds):
+    dcgm_agent_internal.dcgmWatchFieldValue(
+        handle, gpuIds[0], dcgm_fields.DCGM_FI_DEV_GPU_TEMP_CELSIUS, 1000000, 3600.0, 1)
+    dcgm_agent.dcgmUpdateAllFields(handle, 1)
+
+    moduleCommand = _make_latest_values_v3_prefix_request(gpuIds[0])
+    status, response = _send_raw_module_command(
+        _RAW_MODULE_COMMAND_TEST_PORT, moduleCommand)
+
+    assert status == dcgm_structs.DCGM_ST_OK, "%d != %d" % (
+        status, dcgm_structs.DCGM_ST_OK)
+    assert len(response) >= _LATEST_VALUES_V3_HEADER_LENGTH, "%d < %d" % (
+        len(response), _LATEST_VALUES_V3_HEADER_LENGTH)
+
+    cmdRet = struct.unpack_from(
+        "<i", response, _LATEST_VALUES_V3_CMD_RET_OFFSET)[0]
+    bufferSize = struct.unpack_from(
+        "<I", response, _LATEST_VALUES_V3_BUFFER_SIZE_OFFSET)[0]
+
+    assert cmdRet == dcgm_structs.DCGM_ST_INSUFFICIENT_SIZE, "%d != %d; bufferSize=%d" % (
+        cmdRet, dcgm_structs.DCGM_ST_INSUFFICIENT_SIZE, bufferSize)
 
 # Skip this test when running in injection-only mode
 
@@ -924,6 +1055,8 @@ def test_dcgm_values_job_stats_get(handle, gpuIds):
     # print str(jobInfo.gpus[0])
 
 
+# NO HARDWARE
+
 @test_utils.run_with_embedded_host_engine()
 def test_dcgm_field_by_id(handle):
 
@@ -938,9 +1071,11 @@ def test_dcgm_field_by_id(handle):
     assert fieldInfo.tag == "brand", "Field tag %s" % fieldInfo.tag
 
     bogusFieldInfo = systemObj.fields.GetFieldById(
-        dcgm_fields.DCGM_FI_MAX_FIELDS)
-    assert bogusFieldInfo is None, "Expected null fieldInfo for dcgm_fields.DCGM_FI_MAX_FIELDS"
+        dcgm_fields.DCGM_FI_SYSTEM_FIELD_MAX_IDS)
+    assert bogusFieldInfo is None, "Expected null fieldInfo for dcgm_fields.DCGM_FI_SYSTEM_FIELD_MAX_IDS"
 
+
+# NO HARDWARE
 
 @test_utils.run_with_embedded_host_engine()
 def test_dcgm_field_by_tag(handle):
@@ -970,7 +1105,7 @@ def test_dcgm_fields_all_fieldids_valid(handle, gpuIds):
     # mode is enabled and processes are running. Field IDs in this list fall into this category and have
     # already been confirmed to generate data within the cache manager
     exceptionFieldIds = [
-        dcgm_fields_internal.DCGM_FI_DEV_COMPUTE_PIDS,
+        dcgm_fields_internal.DCGM_FI_DEV_GPU_COMPUTE_PIDS,
         dcgm_fields.DCGM_FI_DEV_PROCESS_ACCOUNTING_STATS,
         dcgm_fields_internal.DCGM_FI_DEV_GRAPHICS_PIDS,
         dcgm_fields.DCGM_FI_DEV_XID_ERROR,
@@ -992,6 +1127,8 @@ def test_dcgm_fields_all_fieldids_valid(handle, gpuIds):
         dcgm_fields.DCGM_FI_DEV_NVLINK_ERROR,
         dcgm_fields_internal.DCGM_FI_DEV_GPU_UTIL_SAMPLES,
         dcgm_fields_internal.DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES,
+        dcgm_fields_internal.DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO,
+        dcgm_fields_internal.DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO,
         dcgm_fields.DCGM_FI_DEV_DIAG_MEMORY_RESULT,
         dcgm_fields.DCGM_FI_DEV_DIAG_DIAGNOSTIC_RESULT,
         dcgm_fields.DCGM_FI_DEV_DIAG_PCIE_RESULT,
@@ -1007,6 +1144,7 @@ def test_dcgm_fields_all_fieldids_valid(handle, gpuIds):
         dcgm_fields.DCGM_FI_DEV_DIAG_STATUS,
         dcgm_fields.DCGM_FI_DEV_DIAG_NCCL_TESTS_RESULT,
         dcgm_fields.DCGM_FI_DEV_DIAG_CPU_SDC_RESULT,
+        dcgm_fields.DCGM_FI_DEV_DIAG_NIC_EUD_RESULT,
         # NvLink PRM fields require DCGM_FE_LINK entity type instead of GPU
         # entity type
         dcgm_fields.DCGM_FI_DEV_NVLINK_PPRM_OPER_RECOVERY,
@@ -1031,8 +1169,19 @@ def test_dcgm_fields_all_fieldids_valid(handle, gpuIds):
         dcgm_fields.DCGM_FI_DEV_NVLINK_LINK_STATUS,
         dcgm_fields.DCGM_FI_DEV_NVLINK_PPCNT_IBPC_TX_WAIT_TOTAL,
         dcgm_fields.DCGM_FI_DEV_GPU_RECOVERY_ACTION,
+        dcgm_fields.DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND,
+        dcgm_fields.DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND,
         dcgm_fields.DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION,
-        # Per-link NVLink metrics fields require DCGM_FE_LINK entity type instead of GPU entity type
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS,
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS,
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS,
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS,
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL,
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL,
+        dcgm_fields.DCGM_FI_DEV_CPU_CLOCK_HERTZ,
+        # Per-link metrics fields require DCGM_FE_LINK entity type instead of GPU entity type
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL,
+        dcgm_fields.DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL,
         dcgm_fields.DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_PER_LINK_TOTAL,
         dcgm_fields.DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_PER_LINK_TOTAL,
         dcgm_fields.DCGM_FI_DEV_NVLINK_REPLAY_ERROR_PER_LINK_TOTAL,
@@ -1040,6 +1189,9 @@ def test_dcgm_fields_all_fieldids_valid(handle, gpuIds):
         dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK,
         dcgm_fields.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK,
         dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND,
     ]
     exceptionFieldIds.extend(g_profilingFieldIds)
 
@@ -1068,16 +1220,23 @@ def test_dcgm_fields_all_fieldids_valid(handle, gpuIds):
         dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_PERCENT_TMP_FLOOR,
         dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_UP_RATE,
         dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_RATE,
-        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_VAL]
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_VAL,
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_RAMP_DOWN_HYST_SECONDS,
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_SECONDS,
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_MAX_TMP_FLOOR_RATIO,
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_MIN_TMP_FLOOR_RATIO,
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_LIFETIME_REMAINING_RATIO,
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_TMP_FLOOR_RATIO,
+        dcgm_fields.DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_TMP_FLOOR_RATIO]
 
     ignoreFieldIds = set(
-        ('DCGM_FI_MAX_FIELDS',
+        ('DCGM_FI_SYSTEM_FIELD_MAX_IDS',
          'DCGM_FI_UNKNOWN',
          'DCGM_FI_SYSTEM_FIELD_UNKNOWN',
-         'DCGM_FI_FIRST_NVSWITCH_FIELD_ID',
-         'DCGM_FI_LAST_NVSWITCH_FIELD_ID',
-         'DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID',
-         'DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID'))
+         'DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID',
+         'DCGM_FI_SYSTEM_NVSWITCH_LAST_ID',
+         'DCGM_FI_SYSTEM_CONNECTX_FIRST_ID',
+         'DCGM_FI_SYSTEM_CONNECTX_LAST_ID'))
 
     gpuId = gpuIds[0]
     fieldIdVars = {}
@@ -1141,16 +1300,16 @@ def test_dcgm_fields_all_fieldids_valid(handle, gpuIds):
             continue  # Don't check fields that are excluded from testing
         # Skip NvSwitch fields since they are pushed from fabric manager rather
         # than polled
-        if fieldId >= dcgm_fields.DCGM_FI_FIRST_NVSWITCH_FIELD_ID and fieldId <= dcgm_fields.DCGM_FI_LAST_NVSWITCH_FIELD_ID:
+        if fieldId >= dcgm_fields.DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID and fieldId <= dcgm_fields.DCGM_FI_SYSTEM_NVSWITCH_LAST_ID:
             continue
 
         # Skip values populated by SysMon
-        if fieldId >= dcgm_fields_internal.DCGM_FI_SYSMON_FIRST_ID and fieldId <= dcgm_fields_internal.DCGM_FI_SYSMON_LAST_ID:
+        if fieldId >= dcgm_fields_internal.DCGM_FI_SYSTEM_CPU_FIRST_ID and fieldId <= dcgm_fields_internal.DCGM_FI_SYSTEM_CPU_LAST_ID:
             continue
 
         # Skip CX and CX port fields since they are pushed from nvsdm manager
-        if (fieldId >= dcgm_fields.DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID and fieldId <=
-                dcgm_fields.DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID):
+        if (fieldId >= dcgm_fields.DCGM_FI_SYSTEM_CONNECTX_FIRST_ID and fieldId <=
+                dcgm_fields.DCGM_FI_SYSTEM_CONNECTX_LAST_ID):
             continue
 
         if fieldValue.status == dcgm_structs.DCGM_ST_NOT_SUPPORTED:
@@ -1339,7 +1498,9 @@ def test_dcgm_nvlink_throughput(handle, gpuIds):
 
     fieldIds = [dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_L0,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_L1,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_L2,
@@ -1376,6 +1537,24 @@ def test_dcgm_nvlink_throughput(handle, gpuIds):
                 dcgm_fields.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L15,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L16,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L17,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L1_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L2_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L3_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L4_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L5_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L6_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L7_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L8_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L9_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L10_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L11_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L12_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L13_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L14_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L15_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L16_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_TX_L17_BYTES_PER_SECOND,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L1,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L2,
@@ -1394,6 +1573,24 @@ def test_dcgm_nvlink_throughput(handle, gpuIds):
                 dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L15,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L16,
                 dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L17,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L1_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L2_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L3_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L4_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L5_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L6_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L7_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L8_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L9_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L10_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L11_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L12_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L13_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L14_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L15_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L16_BYTES_PER_SECOND,
+                dcgm_fields.DCGM_FI_DEV_NVLINK_RX_L17_BYTES_PER_SECOND,
                 ]
 
     fieldGroupObj = pydcgm.DcgmFieldGroup(handleObj, "my_group", fieldIds)
@@ -1476,11 +1673,33 @@ def helper_fields_monitoring(
     assert len(fieldWatcher.values[entityGroup]
                [entityId]) == len(fieldIds), msg
 
-    # Check that the values are the appropriate dummy values
-    for fieldId in fieldIds:
-        for value in fieldWatcher.values[entityGroup][entityId][fieldId]:
-            assert (value.isBlank == isBlank), "Unexpected error reading field %d on entity %d" % (
-                fieldId, entityId)
+    entityValues = fieldWatcher.values[entityGroup][entityId]
+    if not isBlank:
+        timeoutSec = 2.0
+        pollIntervalSec = 0.1
+        deadline = time.monotonic() + timeoutSec
+
+        def get_blank_field_ids():
+            return [
+                fieldId for fieldId in fieldIds
+                if not any(not value.isBlank for value in entityValues[fieldId])
+            ]
+
+        blankFieldIds = get_blank_field_ids()
+        while blankFieldIds and time.monotonic() < deadline:
+            time.sleep(pollIntervalSec)
+            fieldWatcher.GetAllSinceLastCall()
+            blankFieldIds = get_blank_field_ids()
+
+        assert not blankFieldIds, (
+            "Fields %s remained blank on entity %d after %.1f seconds"
+            % (blankFieldIds, entityId, timeoutSec))
+    else:
+        # Check that all values are the appropriate dummy values.
+        for fieldId in fieldIds:
+            for value in entityValues[fieldId]:
+                assert value.isBlank, "Unexpected value reading field %d on entity %d" % (
+                    fieldId, entityId)
 
 
 # NO HARDWARE
@@ -1494,10 +1713,12 @@ def test_nvswitch_monitoring_standalone(handle, switchIds):
         handle,
         switchIds,
         dcgm_fields.DCGM_FE_SWITCH,
-        dcgm_fields.DCGM_FI_FIRST_NVSWITCH_FIELD_ID,
-        dcgm_fields.DCGM_FI_LAST_NVSWITCH_FIELD_ID,
+        dcgm_fields.DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID,
+        dcgm_fields.DCGM_FI_SYSTEM_NVSWITCH_LAST_ID,
         True)
 
+
+# NO HARDWARE
 
 @test_utils.run_with_nvsdm_mock_config("one_cx.yaml")
 @test_utils.run_with_standalone_host_engine(30)
@@ -1507,8 +1728,8 @@ def test_cx_monitoring_mocked(handle, cxIds):
         handle,
         cxIds,
         dcgm_fields.DCGM_FE_CONNECTX,
-        dcgm_fields.DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID,
-        dcgm_fields.DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID,
+        dcgm_fields.DCGM_FI_SYSTEM_CONNECTX_FIRST_ID,
+        dcgm_fields.DCGM_FI_SYSTEM_CONNECTX_LAST_ID,
         False)
 
 
@@ -1519,8 +1740,8 @@ def test_cx_monitoring_live(handle, cxIds):
         handle,
         cxIds,
         dcgm_fields.DCGM_FE_CONNECTX,
-        dcgm_fields.DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID,
-        dcgm_fields.DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID,
+        dcgm_fields.DCGM_FI_SYSTEM_CONNECTX_FIRST_ID,
+        dcgm_fields.DCGM_FI_SYSTEM_CONNECTX_LAST_ID,
         False)
 
 
@@ -2724,6 +2945,9 @@ def test_nvlink_field_values_per_link_throughput_fields(handle, gpuIds):
         dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK,
         dcgm_fields.DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK,
         dcgm_fields.DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND,
+        dcgm_fields.DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND,
     ]
 
     for fieldId in fieldIds:
@@ -2743,8 +2967,8 @@ def test_nvlink_gpm_per_link_prof_fields(handle, gpuIds):
     linkIndex = 18
     linkEntity = _make_link_entity(gpuId, linkIndex)
     fieldIds = [
-        dcgm_fields.DCGM_FI_PROF_NVLINK_TX_BYTES,
-        dcgm_fields.DCGM_FI_PROF_NVLINK_RX_BYTES,
+        dcgm_fields.DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND,
+        dcgm_fields.DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND,
     ]
 
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
@@ -2755,8 +2979,17 @@ def test_nvlink_gpm_per_link_prof_fields(handle, gpuIds):
     fieldGroup = pydcgm.DcgmFieldGroup(
         dcgmHandle, "test_nvlink_gpm_per_link_prof_fields", fieldIds)
 
+    # Make sure we fail when trying to watch too frequently
+    watchFailed = False
     try:
         group.samples.WatchFields(fieldGroup, 1000, 3600.0, 0)
+    except dcgm_structs.DCGMError_WatchFrequency:
+        watchFailed = True
+
+    assert watchFailed, "Should have failed to watch GPM fields at 1 ms interval"
+
+    try:
+        group.samples.WatchFields(fieldGroup, 100000, 3600.0, 0)
 
         for _ in range(20):
             dcgmSystem.UpdateAllFields(1)
@@ -3015,15 +3248,25 @@ def test_fabric_info_v3_support(handle, gpuIds):
     gpuIdA = gpuIds[0]
     gpuIdB = gpuIds[1]
     fieldId = dcgm_fields.DCGM_FI_DEV_FABRIC_HEALTH_SUMMARY
+    manualUpdateIntervalUsec = 3_600_000_000
     dcgmHandle = pydcgm.DcgmHandle(handle=handle)
     dcgmSystem = dcgmHandle.GetSystem()
 
-    def check_field_value(targetGpuId, expected_value, description):
+    def watch_fields(gpuIdsToWatch):
+        for gpuId in gpuIdsToWatch:
+            dcgm_agent_internal.dcgmWatchFieldValue(
+                dcgmHandle.handle, gpuId, fieldId, manualUpdateIntervalUsec, 1.0, 1)
+
+    def update_and_check_field_values(expectedValues):
         dcgmSystem.UpdateAllFields(1)
-        values = dcgm_agent_internal.dcgmGetLatestValuesForFields(
-            dcgmHandle.handle, targetGpuId, [fieldId])
-        assert values[0].value.i64 == expected_value, \
-            f"{description}: Expected {expected_value}, got {values[0].value.i64}"
+        for gpuId, _, _ in expectedValues:
+            dcgm_agent_internal.dcgmUnwatchFieldValue(
+                dcgmHandle.handle, gpuId, fieldId, False)
+        for gpuId, expectedValue, description in expectedValues:
+            values = dcgm_agent_internal.dcgmGetLatestValuesForFields(
+                dcgmHandle.handle, gpuId, [fieldId])
+            assert values[0].value.i64 == expectedValue, \
+                f"{description}: Expected {expectedValue}, got {values[0].value.i64}"
 
     # Scenario 1: V3 supported on gpuIdA, read Health Summary
     injectedRetsArray = nvml_injection.c_injectNvmlRet_t * 1
@@ -3037,19 +3280,14 @@ def test_fabric_info_v3_support(handle, gpuIds):
     fabricInfo.status = dcgm_nvml.NVML_SUCCESS
     fabricInfo.healthSummary = dcgm_nvml.NVML_GPU_FABRIC_HEALTH_SUMMARY_HEALTHY
 
-    ret = dcgm_agent_internal.dcgmInjectNvmlDeviceForFollowingCalls(
-        handle, gpuIdA, "GpuFabricInfoV", None, 0, injectedRets, 1)
+    ret = dcgm_agent_internal.dcgmInjectNvmlDevice(
+        handle, gpuIdA, "GpuFabricInfoV", None, 0, injectedRets[0])
     assert ret == dcgm_structs.DCGM_ST_OK
 
-    # Re-watch with short interval, triggering a fresh update
-    dcgm_agent_internal.dcgmWatchFieldValue(
-        dcgmHandle.handle, gpuIdA, fieldId, 10000, 1.0, 1)
+    watch_fields([gpuIdA])
 
-    check_field_value(gpuIdA,
-                      dcgm_nvml.NVML_GPU_FABRIC_HEALTH_SUMMARY_HEALTHY, "V3")
-
-    dcgm_agent_internal.dcgmUnwatchFieldValue(
-        dcgmHandle.handle, gpuIdA, fieldId, True)
+    update_and_check_field_values([
+        (gpuIdA, dcgm_nvml.NVML_GPU_FABRIC_HEALTH_SUMMARY_HEALTHY, "V3")])
 
     # Scenario 2: NVML_ERROR_NOT_SUPPORTED returned for gpuIdA must not latch
     # the process-wide v3 capability to false. A v3-success query for a
@@ -3076,20 +3314,14 @@ def test_fabric_info_v3_support(handle, gpuIds):
         handle, gpuIdB, "GpuFabricInfoV", None, 0, injectedRet)
     assert ret == dcgm_structs.DCGM_ST_OK
 
-    dcgm_agent_internal.dcgmWatchFieldValue(
-        dcgmHandle.handle, gpuIdA, fieldId, 10000, 1.0, 1)
-    dcgm_agent_internal.dcgmWatchFieldValue(
-        dcgmHandle.handle, gpuIdB, fieldId, 10000, 1.0, 1)
+    watch_fields([gpuIdA, gpuIdB])
 
-    check_field_value(gpuIdA, dcgmvalue.DCGM_INT64_NOT_SUPPORTED,
-                      "gpuIdA per-device NOT_SUPPORTED")
-    check_field_value(gpuIdB, dcgm_nvml.NVML_GPU_FABRIC_HEALTH_SUMMARY_HEALTHY,
-                      "gpuIdB V3 after gpuIdA NOT_SUPPORTED")
-
-    dcgm_agent_internal.dcgmUnwatchFieldValue(
-        dcgmHandle.handle, gpuIdA, fieldId, True)
-    dcgm_agent_internal.dcgmUnwatchFieldValue(
-        dcgmHandle.handle, gpuIdB, fieldId, True)
+    update_and_check_field_values([
+        (gpuIdA, dcgmvalue.DCGM_INT64_NOT_SUPPORTED,
+         "gpuIdA per-device NOT_SUPPORTED"),
+        (gpuIdB, dcgm_nvml.NVML_GPU_FABRIC_HEALTH_SUMMARY_HEALTHY,
+         "gpuIdB V3 after gpuIdA NOT_SUPPORTED"),
+    ])
 
     # Scenario 3: V3 not supported, fallback to V2
     injectedRetsArray = nvml_injection.c_injectNvmlRet_t * 2
@@ -3108,12 +3340,7 @@ def test_fabric_info_v3_support(handle, gpuIds):
         handle, gpuIdA, "GpuFabricInfoV", None, 0, injectedRets, 2)
     assert ret == dcgm_structs.DCGM_ST_OK
 
-    # Re-watch with short interval, triggering a fresh update
-    dcgm_agent_internal.dcgmWatchFieldValue(
-        dcgmHandle.handle, gpuIdA, fieldId, 10000, 1.0, 1)
+    watch_fields([gpuIdA])
 
-    check_field_value(
-        gpuIdA, dcgmvalue.DCGM_INT64_NOT_SUPPORTED, "V2 Fallback")
-
-    dcgm_agent_internal.dcgmUnwatchFieldValue(
-        dcgmHandle.handle, gpuIdA, fieldId, True)
+    update_and_check_field_values([
+        (gpuIdA, dcgmvalue.DCGM_INT64_NOT_SUPPORTED, "V2 Fallback")])

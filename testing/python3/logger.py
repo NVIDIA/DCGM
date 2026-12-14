@@ -15,6 +15,7 @@ import sys
 import os
 import shutil
 import datetime
+import time
 import threading
 import trace
 import zipfile
@@ -37,6 +38,9 @@ _log_file_counter = None
 summary_filename = "terminal_main.py_stdout.txt"
 _summary_file = None
 log_archive_filename = "all_results.zip"
+# Cleared for parallel test workers, whose logs are archived with their
+# parent's, which would otherwise write the same archive.
+archive_logs = True
 dcgm_trace_log_filename = None
 nvml_trace_log_filename = None
 nvvs_trace_log_filename = None
@@ -249,7 +253,7 @@ def setup_environment():
             except IOError:
                 warning("No build version information")
 
-    if os.path.exists(log_archive_filename):
+    if archive_logs and os.path.exists(log_archive_filename):
         info("Removing old %s" % log_archive_filename)
         try:
             os.remove(log_archive_filename)
@@ -309,7 +313,7 @@ def close():
     if _coloring_enabled:
         colorama.deinit()
 
-    if log_dir is not None and os.path.isdir(log_dir):
+    if archive_logs and log_dir is not None and os.path.isdir(log_dir):
         try:
             zip = zipfile.ZipFile(log_archive_filename,
                                   'w', compression=zipfile.ZIP_DEFLATED)
@@ -345,6 +349,20 @@ def run_with_coverage(fn):
 
 
 _defered_lines = []
+
+# A parallel test worker (see parallel_run.py) stamps each line it logs to
+# stdout, so the parent can interleave the output of all workers by time. The
+# stamp is the time, in seconds, between two STDOUT_STAMP_MARK characters.
+STDOUT_STAMP_MARK = "\x1e"
+_stamp_stdout = "DCGM_TEST_WORKER" in os.environ
+
+
+def print_stdout_line(line):
+    if _stamp_stdout:
+        line = "%s%.6f%s%s" % (STDOUT_STAMP_MARK, time.time(),
+                               STDOUT_STAMP_MARK, line)
+    print(line)
+
 
 log_lock = threading.RLock()
 _log_id = 0
@@ -391,7 +409,7 @@ def log(level, msg, caller_depth=0, defer=False):
             # will be printing this message to stdout so we need to flush all
             # deferred lines first
             for (log_id, defered_level, line) in _defered_lines:
-                print(apply_coloring(defered_level, line))
+                print_stdout_line(apply_coloring(defered_level, line))
                 if _summary_file is not None:
                     _summary_file.write(line)
                     _summary_file.write("\n")
@@ -407,7 +425,7 @@ def log(level, msg, caller_depth=0, defer=False):
                 if defer:
                     _defered_lines.append((_log_id, level, line))
                 else:
-                    print(apply_coloring(level, line))
+                    print_stdout_line(apply_coloring(level, line))
                     if _summary_file is not None:
                         _summary_file.write(line)
                         _summary_file.write("\n")

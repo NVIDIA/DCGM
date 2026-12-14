@@ -24,14 +24,14 @@
 #include "Command.h"
 #include "DcgmiOutput.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <vector>
 
 class Group
 {
 public:
-    explicit Group(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Group(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Group() = default;
 
     /*****************************************************************************
@@ -77,7 +77,7 @@ public:
     std::string getGroupInfo();
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
     dcgmGpuGrp_t groupId = 0;
     std::string groupName;
     std::string groupInfo;
@@ -94,7 +94,7 @@ private:
 class GroupList : public Command
 {
 public:
-    GroupList(std::string hostname, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GroupList(std::string hostname, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -109,7 +109,7 @@ private:
 class GroupCreate : public Command
 {
 public:
-    GroupCreate(std::string hostname, Group &obj, dcgmGroupType_t groupType, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GroupCreate(std::string hostname, Group &obj, dcgmGroupType_t groupType, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -125,7 +125,7 @@ private:
 class GroupDestroy : public Command
 {
 public:
-    GroupDestroy(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GroupDestroy(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -140,7 +140,7 @@ private:
 class GroupInfo : public Command
 {
 public:
-    GroupInfo(std::string hostname, Group &obj, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GroupInfo(std::string hostname, Group &obj, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -155,7 +155,7 @@ private:
 class GroupAddTo : public Command
 {
 public:
-    GroupAddTo(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GroupAddTo(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -170,7 +170,7 @@ private:
 class GroupDeleteFrom : public Command
 {
 public:
-    GroupDeleteFrom(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GroupDeleteFrom(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

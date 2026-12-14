@@ -27,6 +27,7 @@
 
 #include <DcgmBuildInfo.hpp>
 #include <DcgmDiagCommon.h>
+#include <DcgmError.h>
 #include <DcgmGroupEntityPairHelpers.h>
 #include <DcgmOps.h>
 #include <DcgmStringHelpers.h>
@@ -40,7 +41,8 @@
 #include <dcgm_structs_internal.h>
 #include <dcgm_test_apis.h>
 
-#include <charconv>
+#include <fmt/ranges.h>
+
 #include <chrono>
 #include <condition_variable>
 #include <ctype.h>
@@ -48,6 +50,7 @@
 #include <iomanip>
 #include <iostream>
 #include <list>
+#include <optional>
 #include <ranges>
 #include <signal.h>
 #include <span>
@@ -55,6 +58,7 @@
 #include <stdexcept>
 #include <stdlib.h>
 #include <string.h>
+#include <string_view>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -115,6 +119,274 @@ struct DiagTestVersion
     std::optional<std::string> version;
     std::optional<std::string> eudPackageVersion;
 };
+
+std::optional<Json::Value> ParseNicEudAuxJson(dcgmDiagTestAuxData_v1 const &auxData)
+{
+    if (auxData.version != dcgmDiagTestAuxData_version)
+    {
+        return std::nullopt;
+    }
+
+    // Reject both empty and non-null terminated aux data.
+    auto const dataEnd = std::find(std::begin(auxData.data), std::end(auxData.data), '\0');
+    if (dataEnd == std::begin(auxData.data) || dataEnd == std::end(auxData.data))
+    {
+        return std::nullopt;
+    }
+
+    Json::CharReaderBuilder builder;
+    builder["collectComments"]     = false;
+    builder["allowComments"]       = false;
+    builder["allowTrailingCommas"] = false;
+    builder["allowSingleQuotes"]   = false;
+    builder["failIfExtra"]         = true;
+    builder["rejectDupKeys"]       = true;
+    builder["allowSpecialFloats"]  = false;
+    builder["skipBom"]             = false;
+
+    Json::Value json;
+    Json::String errors;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+
+    if (!reader || !reader->parse(std::begin(auxData.data), dataEnd, &json, &errors) || !json.isObject())
+    {
+        log_error("Failed to parse NIC EUD aux data: {}.", errors);
+        return std::nullopt;
+    }
+
+    return json;
+}
+
+/** One validated NIC EUD auxiliary device entry for CLI and JSON display. */
+struct NicEudDisplayDevice
+{
+    std::vector<std::string> pciBusIds; //!< Trimmed PCI BDF aliases from aux `PciBusIds`.
+    std::string deviceType;             //!< Device type reported by NIC EUD.
+    dcgmDiagResult_t result;            //!< Device outcome mapped from aux `result`.
+    struct Error
+    {
+        unsigned int code;   //!< DCGM error code reported by NIC EUD.
+        std::string message; //!< Error message associated with the code.
+    };
+    std::vector<Error> errors;     //!< Errors associated with this logical device.
+    std::vector<std::string> info; //!< Informational messages associated with this logical device.
+};
+
+/** Parsed NIC EUD auxiliary-data controls and logical devices for CLI and JSON display. */
+struct NicEudDisplayInfo
+{
+    bool deviceResultsTruncated;
+    std::vector<NicEudDisplayDevice> devices;
+};
+
+std::string NicEudDeviceTypeForDisplay(std::string_view deviceType)
+{
+    if (DcgmNs::EqualsAsciiCaseInsensitive(deviceType, "nic"))
+    {
+        return "NIC";
+    }
+    if (DcgmNs::EqualsAsciiCaseInsensitive(deviceType, "dpu"))
+    {
+        return "DPU";
+    }
+    return std::string(deviceType);
+}
+
+std::string NicEudDeviceName(NicEudDisplayDevice const &device)
+{
+    bool const isUnknownType = DcgmNs::EqualsAsciiCaseInsensitive(device.deviceType, "unknown");
+    std::string const label  = isUnknownType ? "Unknown device" : NicEudDeviceTypeForDisplay(device.deviceType);
+    if (device.pciBusIds.empty())
+    {
+        return isUnknownType ? label : fmt::format("Unknown {}", label);
+    }
+    return fmt::format("{} [{}]", label, fmt::join(device.pciBusIds, ", "));
+}
+
+void AddNicEudJsonMessages(Json::Value &entry, NicEudDisplayDevice const &device, std::string_view identity = {})
+{
+    auto const formatMessage = [identity](std::string const &message) {
+        return identity.empty() ? message : fmt::format("{}: {}", identity, message);
+    };
+
+    for (auto const &error : device.errors)
+    {
+        DcgmError dcgmError(dcgmGroupEntityPair_t { DCGM_FE_NONE, 0 });
+        dcgmError.SetCode(static_cast<dcgmError_t>(error.code));
+
+        Json::Value warningEntry;
+        warningEntry[NVVS_WARNING]        = formatMessage(error.message);
+        warningEntry[NVVS_ERROR_ID]       = error.code;
+        warningEntry[NVVS_ERROR_CATEGORY] = static_cast<unsigned int>(dcgmError.GetCategory());
+        warningEntry[NVVS_ERROR_SEVERITY] = static_cast<unsigned int>(dcgmError.GetSeverity());
+        entry[NVVS_WARNINGS].append(std::move(warningEntry));
+    }
+
+    for (auto const &info : device.info)
+    {
+        entry[NVVS_INFO].append(formatMessage(info));
+    }
+}
+
+std::optional<dcgmDiagResult_t> ParseNicEudResult(Json::Value const &value)
+{
+    if (!value.isString())
+    {
+        return std::nullopt;
+    }
+
+    std::string const resultText = value.asString();
+    if (resultText == "SKIP")
+    {
+        return DCGM_DIAG_RESULT_SKIP;
+    }
+    if (resultText == "PASS")
+    {
+        return DCGM_DIAG_RESULT_PASS;
+    }
+    if (resultText == "FAIL")
+    {
+        return DCGM_DIAG_RESULT_FAIL;
+    }
+
+    return std::nullopt;
+}
+
+std::optional<std::vector<NicEudDisplayDevice>> ParseNicEudDevices(Json::Value const &json)
+{
+    Json::Value const &devices = json["devices"];
+    if (!devices.isArray())
+    {
+        return std::nullopt;
+    }
+
+    std::vector<NicEudDisplayDevice> parsedDevices;
+    parsedDevices.reserve(devices.size());
+
+    for (Json::Value const &device : devices)
+    {
+        if (!device.isObject() || !device.isMember("PciBusIds") || !device["PciBusIds"].isArray()
+            || !device.isMember("result"))
+        {
+            return std::nullopt;
+        }
+
+        auto result = ParseNicEudResult(device["result"]);
+        if (!result)
+        {
+            return std::nullopt;
+        }
+
+        std::vector<std::string> displayPciBusIds;
+        displayPciBusIds.reserve(device["PciBusIds"].size());
+        for (Json::Value const &pciBusId : device["PciBusIds"])
+        {
+            if (!pciBusId.isString())
+            {
+                return std::nullopt;
+            }
+
+            std::string displayPciBusId = DcgmNs::Trim(pciBusId.asString());
+            if (displayPciBusId.empty())
+            {
+                return std::nullopt;
+            }
+
+            displayPciBusIds.push_back(displayPciBusId);
+        }
+
+        std::vector<NicEudDisplayDevice::Error> parsedErrors;
+        if (device.isMember("errors"))
+        {
+            Json::Value const &errors = device["errors"];
+            if (!errors.isArray())
+            {
+                return std::nullopt;
+            }
+
+            parsedErrors.reserve(errors.size());
+            for (Json::Value const &error : errors)
+            {
+                if (!error.isObject() || !error.isMember("code") || !error["code"].isUInt()
+                    || !error.isMember("message") || !error["message"].isString())
+                {
+                    return std::nullopt;
+                }
+                parsedErrors.push_back({ .code = error["code"].asUInt(), .message = error["message"].asString() });
+            }
+        }
+
+        std::vector<std::string> parsedInfo;
+        if (device.isMember("info"))
+        {
+            Json::Value const &info = device["info"];
+            if (!info.isArray())
+            {
+                return std::nullopt;
+            }
+
+            parsedInfo.reserve(info.size());
+            for (Json::Value const &message : info)
+            {
+                if (!message.isString())
+                {
+                    return std::nullopt;
+                }
+                parsedInfo.push_back(message.asString());
+            }
+        }
+
+        std::string deviceType = "unknown";
+        if (device.isMember("device_type"))
+        {
+            if (!device["device_type"].isString())
+            {
+                return std::nullopt;
+            }
+            deviceType = device["device_type"].asString();
+            if (deviceType.find_first_not_of(' ') == std::string::npos)
+            {
+                deviceType = "unknown";
+            }
+        }
+
+        parsedDevices.push_back({ .pciBusIds  = std::move(displayPciBusIds),
+                                  .deviceType = std::move(deviceType),
+                                  .result     = *result,
+                                  .errors     = std::move(parsedErrors),
+                                  .info       = std::move(parsedInfo) });
+    }
+
+    return parsedDevices;
+}
+
+std::optional<NicEudDisplayInfo> ParseNicEudDisplayInfo(dcgmDiagTestAuxData_v1 const &auxData)
+{
+    auto json = ParseNicEudAuxJson(auxData);
+    if (!json || !json->isMember("result") || !ParseNicEudResult((*json)["result"])
+        || !json->isMember("deviceResultsTruncated") || !(*json)["deviceResultsTruncated"].isBool())
+    {
+        return std::nullopt;
+    }
+
+    std::vector<NicEudDisplayDevice> devices;
+    if (json->isMember("devices"))
+    {
+        auto parsedDevices = ParseNicEudDevices(*json);
+        if (!parsedDevices)
+        {
+            return std::nullopt;
+        }
+        devices = std::move(*parsedDevices);
+    }
+    NicEudDisplayInfo info {
+        .deviceResultsTruncated = (*json)["deviceResultsTruncated"].asBool(),
+        .devices                = std::move(devices),
+    };
+
+    return info;
+}
+
 } //namespace
 
 DiagTestVersion GetDiagTestVersion(std::string_view testName, dcgmDiagResponse_v12 const &diagResponse)
@@ -135,29 +407,22 @@ DiagTestVersion GetDiagTestVersion(std::string_view testName, dcgmDiagResponse_v
         return {};
     }
 
-    if (auxData->version != dcgmDiagTestAuxData_version || auxData->data[0] == '\0')
-    {
-        return {};
-    }
-
-    Json::Value json;
-    Json::Reader reader;
-
-    if (bool parsingSuccessful = reader.parse(auxData->data, json); !parsingSuccessful)
+    auto json = ParseNicEudAuxJson(*auxData);
+    if (!json)
     {
         return {};
     }
 
     DiagTestVersion result {};
 
-    if (json.isMember("version") && json["version"].isString())
+    if (json->isMember("version") && (*json)["version"].isString())
     {
-        result.version = json["version"].asString();
+        result.version = (*json)["version"].asString();
     }
 
-    if (json.isMember("eudPackageVersion") && json["eudPackageVersion"].isString())
+    if (json->isMember("eudPackageVersion") && (*json)["eudPackageVersion"].isString())
     {
-        result.eudPackageVersion = json["eudPackageVersion"].asString();
+        result.eudPackageVersion = (*json)["eudPackageVersion"].asString();
     }
 
     return result;
@@ -168,7 +433,7 @@ DiagTestVersion GetDiagTestVersion(std::string_view testName, dcgmDiagResponse_v
  * RemoteDiagExecutor
  *****************************************************************************
  *****************************************************************************/
-RemoteDiagExecutor::RemoteDiagExecutor(dcgmHandle_t handle, dcgmRunDiag_v10 &drd, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+RemoteDiagExecutor::RemoteDiagExecutor(dcgmHandle_t handle, dcgmRunDiag_v12 &drd, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
     , m_handle(handle)
     , m_response(std::make_unique<dcgmDiagResponse_v12>())
@@ -192,7 +457,7 @@ void RemoteDiagExecutor::run()
 
             while (!st.stop_requested())
             {
-                auto ret = m_dcgmOps->dcgmDiagSendHeartbeat(m_handle);
+                auto ret = m_dcgmOps.dcgmDiagSendHeartbeat(m_handle);
                 if (ret != DCGM_ST_OK)
                 {
                     log_debug("Failed to send heartbeat: {}", ret);
@@ -202,7 +467,7 @@ void RemoteDiagExecutor::run()
             }
         });
     }
-    m_result = m_dcgmOps->dcgmActionValidate_v2(m_handle, &m_drd, m_response.get());
+    m_result = m_dcgmOps.dcgmActionValidate_v2(m_handle, reinterpret_cast<dcgmRunDiag_v10 *>(&m_drd), m_response.get());
 }
 
 dcgmReturn_t RemoteDiagExecutor::GetResult() const
@@ -223,7 +488,7 @@ dcgmDiagResponse_v12 const &RemoteDiagExecutor::GetResponse() const
  *****************************************************************************/
 
 /*****************************************************************************/
-Diag::Diag(unsigned int iterations, const std::string &hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Diag::Diag(unsigned int iterations, const std::string &hostname, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
     , m_jsonOutput(false)
     , m_iterations(iterations)
@@ -236,7 +501,7 @@ Diag::~Diag()
 {}
 
 /*******************************************************************************/
-void Diag::setDcgmRunDiag(dcgmRunDiag_v10 *drd)
+void Diag::setDcgmRunDiag(dcgmRunDiag_v12 *drd)
 {
     memcpy(&this->m_drd, drd, sizeof(this->m_drd));
 }
@@ -247,11 +512,12 @@ void Diag::setJsonOutput(bool jsonOutput)
     this->m_jsonOutput = jsonOutput;
 }
 
-/* Retrieve failure results from all software tests and tests targeting GPUs, tests giving precedence to ISOLATE errors.
- * Current and past implementations do not inspect system errors. */
+/* Retrieve failure results from all software tests and tests targeting GPUs or ConnectX entities, giving precedence to
+ * ISOLATE errors. Current and past implementations do not inspect system errors. */
 dcgmReturn_t Diag::GetFailureResult(dcgmDiagResponse_v12 &response)
 {
-    dcgmReturn_t ret = DCGM_ST_OK;
+    dcgmReturn_t ret     = DCGM_ST_OK;
+    bool hasNicEudResult = false;
 
     unsigned int swTestCatIdx = DCGM_DIAG_RESPONSE_CATEGORIES_MAX;
     for (unsigned int catIdx = 0; catIdx < std::min(static_cast<unsigned int>(response.numCategories),
@@ -269,20 +535,45 @@ dcgmReturn_t Diag::GetFailureResult(dcgmDiagResponse_v12 &response)
                                       std::min(static_cast<unsigned int>(response.numTests),
                                                static_cast<unsigned int>(std::size(response.tests)))))
     {
-        auto const errors = std::span(test.errorIndices,
-                                      std::min(static_cast<unsigned int>(test.numErrors),
-                                               static_cast<unsigned int>(std::size(test.errorIndices))))
-                            | std::views::transform([&](unsigned int const errIdx) -> dcgmDiagError_v1 const & {
-                                  return response.errors[errIdx];
-                              });
+        // NIC-only devices and configuration skips do not produce DCGM entity result rows.
+        if (std::string_view(test.name) == NIC_EUD_PLUGIN_NAME)
+        {
+            if (auto const auxJson = ParseNicEudAuxJson(test.auxData); auxJson)
+            {
+                auto const auxResult = ParseNicEudResult((*auxJson)["result"]);
+                hasNicEudResult |= auxResult && *auxResult == test.result
+                                   && (*auxResult == DCGM_DIAG_RESULT_PASS || *auxResult == DCGM_DIAG_RESULT_SKIP);
+            }
+        }
+
+        auto const responseErrorCount = std::min(static_cast<unsigned int>(response.numErrors),
+                                                 static_cast<unsigned int>(std::size(response.errors)));
+        auto const errorIndices       = std::span(test.errorIndices,
+                                                  std::min(static_cast<unsigned int>(test.numErrors),
+                                                           static_cast<unsigned int>(std::size(test.errorIndices))));
+        if (std::ranges::any_of(
+                errorIndices, [responseErrorCount](unsigned int const errIdx) { return errIdx >= responseErrorCount; }))
+        {
+            log_warning("Diagnostic test '{}' contains out-of-bounds error indices; the response contains {} errors. "
+                        "Ignoring invalid indices.",
+                        test.name,
+                        responseErrorCount);
+        }
+
+        auto errors = errorIndices | std::views::filter([responseErrorCount](unsigned int const errIdx) {
+                          return errIdx < responseErrorCount;
+                      })
+                      | std::views::transform([&](unsigned int const errIdx) -> dcgmDiagError_v1 const & {
+                            return response.errors[errIdx];
+                        });
 
         for (auto const &error : errors)
         {
             if ((swTestCatIdx != DCGM_DIAG_RESPONSE_CATEGORIES_MAX && test.categoryIndex == swTestCatIdx)
-                || error.entity.entityGroupId == DCGM_FE_GPU
+                || error.entity.entityGroupId == DCGM_FE_GPU || error.entity.entityGroupId == DCGM_FE_CONNECTX
                 || (error.entity.entityGroupId == DCGM_FE_NONE && error.code != 0))
             {
-                if (m_dcgmOps->dcgmErrorGetPriorityByCode(error.code) == DCGM_ERROR_ISOLATE)
+                if (m_dcgmOps.dcgmErrorGetPriorityByCode(error.code) == DCGM_ERROR_ISOLATE)
                 {
                     // Stop here as a serious error was reported.
                     return DCGM_ST_NVVS_ISOLATE_ERROR;
@@ -311,7 +602,7 @@ dcgmReturn_t Diag::GetFailureResult(dcgmDiagResponse_v12 &response)
         }
     }
 
-    if (response.numResults == 0)
+    if (response.numResults == 0 && !hasNicEudResult)
     {
         char const *msg = "No results were present in the response.";
         if (ret == DCGM_ST_OK)
@@ -409,19 +700,28 @@ dcgmReturn_t Diag::RunDiagOnce(dcgmHandle_t handle)
     dcgmReturn_t result                                = DCGM_ST_OK;
     std::vector<std::string> gpuStrList;
 
+    std::vector<dcgmGroupEntityPair_t> entityGroups;
+
     if (m_drd.groupId != DCGM_GROUP_NULL)
     {
-        auto pDcgmGroupInfo = std::make_unique<dcgmGroupInfo_t>();
+        auto pDcgmGroupInfo     = std::make_unique<dcgmGroupInfo_t>();
+        pDcgmGroupInfo->version = dcgmGroupInfo_version;
 
-        if (auto ret = m_dcgmOps->dcgmGroupGetInfo(handle, m_drd.groupId, pDcgmGroupInfo.get()); ret != DCGM_ST_OK)
+        if (auto ret = m_dcgmOps.dcgmGroupGetInfo(handle, m_drd.groupId, pDcgmGroupInfo.get()); ret != DCGM_ST_OK)
         {
             log_error("Failed to get the entities in this group [{}].", m_drd.groupId);
         }
+        else
+        {
+            entityGroups.reserve(pDcgmGroupInfo->count);
+            for (unsigned int i = 0; i < pDcgmGroupInfo->count; ++i)
+            {
+                entityGroups.push_back(pDcgmGroupInfo->entityList[i]);
+            }
+        }
     }
-    else
+    else if (m_drd.entityIds[0] != '\0')
     {
-        // entity-id cases
-        std::vector<dcgmGroupEntityPair_t> entityGroups;
         auto err = DcgmNs::EntityListWithMigAndUuidParser(handle, m_drd.entityIds, entityGroups, m_dcgmOps);
         if (!err.empty())
         {
@@ -430,12 +730,38 @@ dcgmReturn_t Diag::RunDiagOnce(dcgmHandle_t handle)
             HelperDisplayFailureMessage(errMsg.str(), result);
             return DCGM_ST_BADPARAM;
         }
+    }
 
-        for (size_t i = 0; i < entityGroups.size(); i++)
+    for (auto const &entity : entityGroups)
+    {
+        if (entity.entityGroupId == DCGM_FE_CONNECTX)
         {
-            if (entityGroups[i].entityGroupId != DCGM_FE_GPU && entityGroups[i].entityGroupId != DCGM_FE_CPU)
+            HelperDisplayFailureMessage("Error: cx: entities are not valid for dcgmi diag.", result);
+            return DCGM_ST_BADPARAM;
+        }
+        if (entity.entityGroupId != DCGM_FE_GPU && entity.entityGroupId != DCGM_FE_CPU)
+        {
+            HelperDisplayFailureMessage("Error: Unsupported entities are indicated.", result);
+            return DCGM_ST_BADPARAM;
+        }
+    }
+
+    bool const hasExplicitEntitySelection
+        = m_drd.groupId != DCGM_GROUP_NULL
+          || (m_drd.entityIds[0] != '\0' && !DcgmNs::IsDefaultDiagEntitySelection(m_drd.entityIds));
+
+    if (hasExplicitEntitySelection)
+    {
+        for (auto const &slot : m_drd.testNames)
+        {
+            if (slot[0] == '\0')
             {
-                HelperDisplayFailureMessage("Error: Unsupported entities are indicated.", result);
+                break;
+            }
+            if (DcgmNs::EqualsAsciiCaseInsensitive(std::string_view(slot), NIC_EUD_PLUGIN_NAME))
+            {
+                HelperDisplayFailureMessage("Error: the 'nic_eud' test does not accept entity selection (-i or -g).",
+                                            result);
                 return DCGM_ST_BADPARAM;
             }
         }
@@ -477,7 +803,7 @@ dcgmReturn_t Diag::RunDiagOnce(dcgmHandle_t handle)
         if (result == DCGM_ST_TIMEOUT)
         {
             // If there was a timeout, we attempt to stop the launched diagnostic before returning.
-            if (dcgmReturn_t ret = m_dcgmOps->dcgmStopDiagnostic(handle); ret != DCGM_ST_OK)
+            if (dcgmReturn_t ret = m_dcgmOps.dcgmStopDiagnostic(handle); ret != DCGM_ST_OK)
             {
                 errMsg += "\nError: Could not stop the launched diagnostic.";
                 log_error("There was an error stopping the launched diagnostic. Return: {}", ret);
@@ -547,7 +873,7 @@ dcgmReturn_t Diag::ExecuteDiagOnServer(dcgmHandle_t handle, dcgmDiagResponse_v12
             {
                 // We cannot use AbortDiag as it will fail to connect to the remote host engine.
                 // Since it is embedded host engine, we can use handle directly to stop the diagnostic
-                if (dcgmReturn_t ret = m_dcgmOps->dcgmStopDiagnostic(handle); ret != DCGM_ST_OK)
+                if (dcgmReturn_t ret = m_dcgmOps.dcgmStopDiagnostic(handle); ret != DCGM_ST_OK)
                 {
                     log_error("There was an error stopping the launched diagnostic. Return: {}", ret);
                 }
@@ -819,6 +1145,20 @@ void Diag::HelperDisplayTestVersions(dcgmDiagResponse_v12 const &response) const
         cmdView.addDisplayParameter(DATA_INFO_TAG, *cpuSdcVersion.version);
         cmdView.display();
     }
+
+    auto nicEudVersion = GetDiagTestVersion(NIC_EUD_PLUGIN_NAME, response);
+    if (nicEudVersion.version.has_value())
+    {
+        cmdView.addDisplayParameter(DATA_NAME_TAG, "NIC EUD Test Version");
+        cmdView.addDisplayParameter(DATA_INFO_TAG, *nicEudVersion.version);
+        cmdView.display();
+    }
+    if (nicEudVersion.eudPackageVersion.has_value())
+    {
+        cmdView.addDisplayParameter(DATA_NAME_TAG, "NIC EUD Package Version");
+        cmdView.addDisplayParameter(DATA_INFO_TAG, *nicEudVersion.eudPackageVersion);
+        cmdView.display();
+    }
 }
 
 /**
@@ -994,6 +1334,12 @@ void Diag::HelperDisplayEntityResults(CommandOutputController &view,
                                       dcgmDiagTestRun_v2 const &test,
                                       bool verbose)
 {
+    std::optional<NicEudDisplayInfo> nicEudDisplayInfo;
+    if (std::string_view(test.name) == NIC_EUD_PLUGIN_NAME)
+    {
+        nicEudDisplayInfo = ParseNicEudDisplayInfo(test.auxData);
+    }
+
     // Iterate the results for this test only ...
     auto results = std::span(test.resultIndices,
                              std::min(static_cast<unsigned int>(test.numResults),
@@ -1064,7 +1410,40 @@ void Diag::HelperDisplayEntityResults(CommandOutputController &view,
         }
     }
 
-    return;
+    if (nicEudDisplayInfo)
+    {
+        for (auto const &device : nicEudDisplayInfo->devices)
+        {
+            std::string const deviceName = NicEudDeviceName(device);
+            view.setDisplayStencil(DIAG_DATA);
+            view.addDisplayParameter(DATA_NAME_TAG, "");
+            view.addDisplayParameter(DATA_INFO_TAG,
+                                     fmt::format("{}: {}", deviceName, HelperDisplayDiagResult(device.result)));
+            view.display();
+
+            for (auto const &error : device.errors)
+            {
+                DisplayVerboseInfo(view, "Warning", fmt::format("{}: {}", deviceName, error.message));
+            }
+
+            if (verbose)
+            {
+                for (auto const &info : device.info)
+                {
+                    DisplayVerboseInfo(view, "Info", fmt::format("{}: {}", deviceName, info));
+                }
+            }
+        }
+    }
+
+    if (nicEudDisplayInfo && nicEudDisplayInfo->deviceResultsTruncated)
+    {
+        view.setDisplayStencil(DIAG_DATA);
+        DisplayVerboseInfo(view,
+                           "Warning",
+                           "NIC EUD auxiliary device results were truncated to fit the diagnostic response; some "
+                           "devices are not listed.");
+    }
 }
 
 /******************************************************************************/
@@ -1227,6 +1606,16 @@ void Diag::HelperJsonAddMetadata(Json::Value &output, dcgmDiagResponse_v12 const
         output[NVVS_METADATA]["CPU SDC Binary Version"] = *cpuSdcVersion.version;
     }
 
+    auto nicEudVersion = GetDiagTestVersion(NIC_EUD_PLUGIN_NAME, response);
+    if (nicEudVersion.version.has_value())
+    {
+        output[NVVS_METADATA]["NIC EUD Test Version"] = *nicEudVersion.version;
+    }
+    if (nicEudVersion.eudPackageVersion.has_value())
+    {
+        output[NVVS_METADATA]["NIC EUD Package Version"] = *nicEudVersion.eudPackageVersion;
+    }
+
     if (response.dcgmVersion[0] != '\0')
     {
         output[NVVS_METADATA][NVVS_VERSION_STR] = response.dcgmVersion;
@@ -1283,6 +1672,16 @@ void Diag::HelperJsonBuildOutput(Json::Value &output, dcgmDiagResponse_v12 const
             Json::Value testEntry;
             testEntry[NVVS_TEST_NAME] = test.name;
 
+            std::optional<NicEudDisplayInfo> nicEudDisplayInfo;
+            if (std::string_view(test.name) == NIC_EUD_PLUGIN_NAME)
+            {
+                nicEudDisplayInfo = ParseNicEudDisplayInfo(test.auxData);
+                if (nicEudDisplayInfo)
+                {
+                    testEntry[NVVS_RESULTS] = Json::arrayValue;
+                }
+            }
+
             for (unsigned int resIdx : std::span(test.resultIndices,
                                                  std::min(static_cast<unsigned int>(test.numResults),
                                                           static_cast<unsigned int>(std::size(test.resultIndices))))
@@ -1300,11 +1699,56 @@ void Diag::HelperJsonBuildOutput(Json::Value &output, dcgmDiagResponse_v12 const
                 }
             }
 
+            if (nicEudDisplayInfo)
+            {
+                for (auto const &device : nicEudDisplayInfo->devices)
+                {
+                    if (device.pciBusIds.empty())
+                    {
+                        continue;
+                    }
+
+                    Json::Value resultEntry;
+                    resultEntry["device_type"]    = device.deviceType;
+                    resultEntry[NVVS_PCI_BUS_IDS] = Json::arrayValue;
+                    for (auto const &pciBusId : device.pciBusIds)
+                    {
+                        resultEntry[NVVS_PCI_BUS_IDS].append(pciBusId);
+                    }
+                    resultEntry[NVVS_STATUS] = HelperDisplayDiagResult(device.result);
+                    AddNicEudJsonMessages(resultEntry, device);
+
+                    testEntry[NVVS_RESULTS].append(std::move(resultEntry));
+                }
+            }
+
             if (!testEntry.empty())
             {
                 HelperJsonAddTest(categoryEntry, jsonTestIdx, testEntry);
             }
             HelperJsonAddTestSummary(categoryEntry, jsonTestIdx, test, response);
+            if (nicEudDisplayInfo && categoryEntry[NVVS_TESTS][jsonTestIdx].isMember(NVVS_TEST_SUMMARY))
+            {
+                Json::Value &testSummary = categoryEntry[NVVS_TESTS][jsonTestIdx][NVVS_TEST_SUMMARY];
+                for (auto const &device : nicEudDisplayInfo->devices)
+                {
+                    if (!device.pciBusIds.empty())
+                    {
+                        continue;
+                    }
+
+                    std::string const deviceName = NicEudDeviceName(device);
+                    testSummary[NVVS_INFO].append(
+                        fmt::format("{}: {}", deviceName, HelperDisplayDiagResult(device.result)));
+                    AddNicEudJsonMessages(testSummary, device, deviceName);
+                }
+
+                if (nicEudDisplayInfo->deviceResultsTruncated)
+                {
+                    testSummary[NVVS_INFO].append(
+                        "NIC EUD device results were truncated to fit the diagnostic response.");
+                }
+            }
             jsonTestIdx++;
         }
 
@@ -1347,9 +1791,9 @@ StartDiag::StartDiag(const std::string &hostname,
                      const std::string &parms,
                      const std::string &configPath,
                      bool jsonOutput,
-                     dcgmRunDiag_v10 &drd,
+                     dcgmRunDiag_v12 &drd,
                      unsigned int iterations,
-                     DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                     DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , m_diagObj(iterations, hostname, dcgmOps)
 
@@ -1357,7 +1801,7 @@ StartDiag::StartDiag(const std::string &hostname,
     std::string configFileContents;
     if (drd.version == 0)
     {
-        drd.version = dcgmRunDiag_version10;
+        drd.version = dcgmRunDiag_version12;
     }
     m_hostName = hostname;
 
@@ -1425,7 +1869,7 @@ dcgmReturn_t StartDiag::StartListenerServer()
     sprintf(listenIp, "127.0.0.1");
     int connTcp = 1;
 
-    ret = m_dcgmOps->dcgmEngineRun(listenPort, listenIp, connTcp);
+    ret = m_dcgmOps.dcgmEngineRun(listenPort, listenIp, connTcp);
 
     if (ret != DCGM_ST_OK)
     {
@@ -1454,7 +1898,7 @@ dcgmReturn_t StartDiag::DoExecuteConnectionFailure(dcgmReturn_t connectionStatus
     params.logFile  = nullptr;
     params.severity = DcgmLoggingSeverityUnspecified;
 
-    connectionStatus = m_dcgmOps->dcgmStartEmbedded_v2(&params);
+    connectionStatus = m_dcgmOps.dcgmStartEmbedded_v2(&params);
 
     if (connectionStatus != DCGM_ST_OK)
     {
@@ -1466,7 +1910,7 @@ dcgmReturn_t StartDiag::DoExecuteConnectionFailure(dcgmReturn_t connectionStatus
         m_diagObj.SetEmbeddedHostEngine(true);
         connectionStatus = m_diagObj.RunStartDiag(params.dcgmHandle);
 
-        m_dcgmOps->dcgmStopEmbedded(params.dcgmHandle);
+        m_dcgmOps.dcgmStopEmbedded(params.dcgmHandle);
     }
     return connectionStatus;
 }
@@ -1479,7 +1923,7 @@ dcgmReturn_t StartDiag::DoExecuteConnectionFailure(dcgmReturn_t connectionStatus
  *****************************************************************************/
 
 /*****************************************************************************/
-AbortDiag::AbortDiag(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+AbortDiag::AbortDiag(std::string hostname, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
 {
     m_hostName = std::move(hostname);
@@ -1488,5 +1932,5 @@ AbortDiag::AbortDiag(std::string hostname, DcgmNs::DcgmOpsAnyPtr dcgmOps)
 /*****************************************************************************/
 dcgmReturn_t AbortDiag::DoExecuteConnected()
 {
-    return m_dcgmOps->dcgmStopDiagnostic(m_dcgmHandle);
+    return m_dcgmOps.dcgmStopDiagnostic(m_dcgmHandle);
 }

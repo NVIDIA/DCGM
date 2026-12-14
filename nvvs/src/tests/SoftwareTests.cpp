@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 #include <catch2/catch_all.hpp>
+#include <cmath>
 
-#include <DcgmGPUHardwareLimits.h>
+#include <DcgmErrorThresholds.hpp>
 #include <DcgmOps.h>
 #include <Defer.hpp>
 #include <MockDcgmOps.h>
@@ -98,6 +99,17 @@ void SetRealGpu(dcgmDiagPluginEntityList_v1 &entityList, unsigned int idx, unsig
     entityList.entities[idx].entity.entityGroupId                            = DCGM_FE_GPU;
     entityList.entities[idx].auxField.gpu.status                             = DcgmEntityStatusOk;
     entityList.entities[idx].auxField.gpu.attributes.identifiers.pciDeviceId = 0xDEAD0000 + gpuId;
+}
+
+void LoadDefaultThresholds(NvvsCommon &nvvsCommon)
+{
+    auto const filePath
+        = std::string(DEFAULT_THRESHOLDS_YAML_DIR) + "/" + std::string(DcgmNs::ErrorThresholds::c_defaultFileName);
+
+    if (nvvsCommon.errorThresholds.Load(filePath) != DCGM_ST_OK)
+    {
+        FAIL("Failed to load the DCGM error-threshold YAML file " << filePath);
+    }
 }
 
 class TestSoftware : public Software
@@ -219,7 +231,9 @@ struct SoftwareTestFixture
         , mockDcgmOps(mockDcgmOpsUnique.get())
         , dcgmHandle(GetDcgmHandle(*mockDcgmOps))
         , dcgmSystemMock(MakeDcgmSystemMockWithEntities())
-    {}
+    {
+        LoadDefaultThresholds(nvvsCommon);
+    }
 };
 
 struct SoftwareGoFixture
@@ -238,10 +252,12 @@ struct SoftwareGoFixture
         , mockDcgmOps(mockDcgmOpsUnique.get())
         , dcgmHandle(GetDcgmHandle(*mockDcgmOps))
         , dcgmSystemMock(MakeDcgmSystemMockWithEntities())
-        , s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get())
+        , s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock)
         , pEntityList(MakeRealGpuEntityList(2))
         , pEntityResults(MakeUniqueZero<dcgmDiagEntityResults_v2>())
-    {}
+    {
+        LoadDefaultThresholds(nvvsCommon);
+    }
 
     static dcgmDiagPluginTestParameter_t MakeParam(char const *name, char const *value)
     {
@@ -257,7 +273,7 @@ struct SoftwareGoFixture
 
 TEST_CASE_METHOD(SoftwareTestFixture, "Software: CountDevEntry")
 {
-    Software s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    Software s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
     bool valid = s.CountDevEntry("nvidia0");
     CHECK(valid == true);
@@ -282,7 +298,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: CountDevEntry")
 
 TEST_CASE_METHOD(SoftwareTestFixture, "Software Subtest Context")
 {
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
     std::string const subtestName { "Subtest" };
 
@@ -359,7 +375,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Negative test for DCGM_FR_NO_ACCESS_TO_FI
     AddEntitiesToMockDcgmSystem(*dcgmSystemMock);
 
     // Setup test object with custom device directory and fake devices
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
     auto testDeviceDir = TempDir::Random("dcgm-software-dev-");
     s.SetDeviceDirectory(testDeviceDir.Path().string());
     s.CreateFakeNvidiaDevices();
@@ -400,7 +416,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_DEVIC
     std::unique_ptr<MockDcgmSystem> dcgmSystemMock = std::make_unique<MockDcgmSystem>();
     AddEntitiesToMockDcgmSystem(*dcgmSystemMock);
 
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
     auto testDeviceDir = TempDir::Random("dcgm-software-dev-");
     s.SetDeviceDirectory(testDeviceDir.Path().string());
     s.CreateFakeNvidiaDevices();
@@ -439,7 +455,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_FAULT
     DcgmNs::MockDcgmEntity gpu(entity);
     dcgmSystemMock->AddMockedEntity(gpu);
 
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
     auto pEntityList                              = std::make_unique<dcgmDiagPluginEntityList_v1>();
     pEntityList->numEntities                      = 1;
@@ -474,7 +490,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_GRAPH
     // Entity must be registered in MockDcgmSystem for the GPU list
     dcgmSystemMock->AddMockedEntity(gpu);
 
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
     auto pEntityList                              = std::make_unique<dcgmDiagPluginEntityList_v1>();
     pEntityList->numEntities                      = 1;
@@ -500,7 +516,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_GRAPH
 
 TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_CANNOT_OPEN_LIB")
 {
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
     s.SetForceFindLibFailure();
 
     auto pEntityList = std::make_unique<dcgmDiagPluginEntityList_v1>();
@@ -545,7 +561,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_BAD_C
 {
     constexpr const char *envVariable = "CUDA_INJECTION64_PATH";
 
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
     auto pEntityList                              = std::make_unique<dcgmDiagPluginEntityList_v1>();
     pEntityList->numEntities                      = 1;
@@ -599,7 +615,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_PERSI
                 dcgmSystemMock->AddMockedEntity(mockedEntity);
             }
 
-            TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+            TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
             auto pEntityList         = std::make_unique<dcgmDiagPluginEntityList_v1>();
             pEntityList->numEntities = gpuCount;
@@ -644,7 +660,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_DENYL
 {
     std::string const denylistedDriver = "nouveau";
 
-    TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
     auto pEntityList = std::make_unique<dcgmDiagPluginEntityList_v1>();
     s.InitializeForEntityList(SW_PLUGIN_NAME, *pEntityList);
 
@@ -687,7 +703,7 @@ TEST_CASE_METHOD(SoftwareTestFixture, "Software: negative test for DCGM_FR_CORRU
         mockDcgmOps->m_entitiesGetLatestValuesState.returnByFieldId.erase(DCGM_FI_DEV_INFOROM_VALID);
     });
 
-    Software s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+    Software s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
     auto pEntityList                             = std::make_unique<dcgmDiagPluginEntityList_v1>();
     pEntityList->numEntities                     = 1;
@@ -812,7 +828,7 @@ SCENARIO_METHOD(SoftwareTestFixture,
         auto dcgmSystemMock = std::make_unique<MockDcgmSystem>();
         dcgmSystemMock->SetGetAllDevicesReturn(DCGM_ST_GENERIC_ERROR);
 
-        TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+        TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
         auto pEntityList         = std::make_unique<dcgmDiagPluginEntityList_v1>();
         pEntityList->numEntities = 1;
@@ -840,7 +856,7 @@ SCENARIO_METHOD(SoftwareTestFixture,
         auto dcgmSystemMock = std::make_unique<MockDcgmSystem>();
         AddEntitiesToMockDcgmSystem(*dcgmSystemMock);
 
-        TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+        TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
         auto pEntityList         = std::make_unique<dcgmDiagPluginEntityList_v1>();
         pEntityList->numEntities = 2;
@@ -873,7 +889,7 @@ SCENARIO_METHOD(SoftwareTestFixture,
         auto dcgmSystemMock = std::make_unique<MockDcgmSystem>();
         AddEntitiesToMockDcgmSystem(*dcgmSystemMock);
 
-        TestSoftware s(dcgmHandle, mockDcgmOps, &nvvsCommon, dcgmSystemMock.get());
+        TestSoftware s(dcgmHandle, *mockDcgmOps, nvvsCommon, *dcgmSystemMock);
 
         auto tmpDir = TempDir::Random("dcgm-perm-");
         ScopedFilePermissions tmpDirPermissions(
@@ -1271,7 +1287,12 @@ SCENARIO_METHOD(SoftwareGoFixture, "Software page-retirement subtest via Go cove
 
         WHEN("DBE+SBE retired-page totals reach the limit")
         {
-            g_dbeTotalVal = DCGM_LIMIT_MAX_RETIRED_PAGES;
+            auto const maxRetiredPages
+                = nvvsCommon.errorThresholds.GetThresholdByName(DcgmNs::ErrorThresholds::c_maxRetiredPages);
+            REQUIRE(maxRetiredPages.has_value());
+            REQUIRE(maxRetiredPages->value == std::floor(maxRetiredPages->value));
+
+            g_dbeTotalVal = static_cast<long long>(maxRetiredPages->value);
             g_sbeTotalVal = 0;
 
             s.Go(SW_PLUGIN_NAME, pEntityList.get(), params.size(), params.data());
@@ -1382,7 +1403,12 @@ SCENARIO_METHOD(SoftwareGoFixture, "Software row-remap subtest via Go covers all
 
         WHEN("the uncorrectable-remap total reaches the limit")
         {
-            long long const count           = DCGM_LIMIT_MAX_ROW_REMAP_UNCORRECTABLE + 7;
+            auto const maxRowRemapUncorrectable
+                = nvvsCommon.errorThresholds.GetThresholdByName(DcgmNs::ErrorThresholds::c_maxRowRemapUncorrectable);
+            REQUIRE(maxRowRemapUncorrectable.has_value());
+            REQUIRE(maxRowRemapUncorrectable->value == std::floor(maxRowRemapUncorrectable->value));
+
+            long long const count           = static_cast<long long>(maxRowRemapUncorrectable->value) + 7;
             g_rowRemapUncorrectableTotalVal = count;
 
             s.Go(SW_PLUGIN_NAME, pEntityList.get(), params.size(), params.data());

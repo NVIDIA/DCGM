@@ -42,6 +42,26 @@ extern "C" int32_t nvvs_main_should_stop_load()
     return main_should_stop.load(std::memory_order_relaxed);
 }
 
+/** Query CPU SDC cancellation while ignoring a GPU temperature stop.
+ * @return Nonzero for cancellation that applies to CPU SDC; zero when work may continue.
+ * @note This C ABI shim is polled by the Rust CPU SDC plugin and performs a relaxed atomic load.
+ */
+extern "C" int32_t nvvs_cpu_sdc_should_stop_load() __attribute__((visibility("default")));
+extern "C" int32_t nvvs_cpu_sdc_should_stop_load()
+{
+    return DcgmNs::Nvvs::ShouldStopTest(CPU_SDC_PLUGIN_NAME);
+}
+
+/** Query NIC EUD cancellation while ignoring a GPU temperature stop.
+ * @return Nonzero for cancellation that applies to NIC EUD; zero when work may continue.
+ * @note This C ABI shim is polled by the Rust NIC EUD plugin and performs a relaxed atomic load.
+ */
+extern "C" int32_t nvvs_nic_eud_should_stop_load() noexcept __attribute__((visibility("default")));
+extern "C" int32_t nvvs_nic_eud_should_stop_load() noexcept
+{
+    return DcgmNs::Nvvs::ShouldStopTest(NIC_EUD_PLUGIN_NAME);
+}
+
 namespace impl
 {
 

@@ -49,7 +49,7 @@ struct ContextCreateTestFixture
     MockCudaOps *mockCudaOps                               = mockCudaOpsUnique.get();
     std::unique_ptr<MockCudaCommon> mockCudaCommonUnique   = std::make_unique<MockCudaCommon>();
     MockCudaCommon *mockCudaCommon                         = mockCudaCommonUnique.get();
-    CudaCommonAnyPtr cudaCommonPtr { mockCudaCommon };
+    CudaCommonAnyRef cudaCommonPtr { *mockCudaCommon };
     std::unique_ptr<ContextCreatePlugin> plugin;
 
     void InitializePlugin(dcgmHandle_t handle)
@@ -118,13 +118,13 @@ TEST_CASE_METHOD(ContextCreateTestFixture, "ContextCreate::CanCreateContext")
         ContextCreate testContextCreate(plugin->GetInfoStruct().defaultTestParameters,
                                         plugin.get(),
                                         (dcgmHandle_t)0,
-                                        mockDcgmOps,
-                                        mockCudaOps,
+                                        *mockDcgmOps,
+                                        *mockCudaOps,
                                         cudaCommonPtr);
         std::vector<std::unique_ptr<ContextCreateDevice>> theDevices(entityList->numEntities);
         for (size_t i = 0; auto &ptr : theDevices)
         {
-            ptr           = std::make_unique<ContextCreateDevice>(mockDcgmOps, mockCudaOps);
+            ptr           = std::make_unique<ContextCreateDevice>(*mockDcgmOps, *mockCudaOps);
             ptr->gpuId    = i;
             ptr->cuDevice = i++;
         }
@@ -144,11 +144,11 @@ TEST_CASE_METHOD(ContextCreateTestFixture, "ContextCreate::CanCreateContext")
         ContextCreate testContextCreate(plugin->GetInfoStruct().defaultTestParameters,
                                         plugin.get(),
                                         (dcgmHandle_t)0,
-                                        mockDcgmOps,
-                                        mockCudaOps,
+                                        *mockDcgmOps,
+                                        *mockCudaOps,
                                         cudaCommonPtr);
         std::vector<std::unique_ptr<ContextCreateDevice>> theDevices(entityList->numEntities);
-        theDevices[0]        = std::make_unique<ContextCreateDevice>(mockDcgmOps, mockCudaOps);
+        theDevices[0]        = std::make_unique<ContextCreateDevice>(*mockDcgmOps, *mockCudaOps);
         theDevices[0]->gpuId = 0;
 
         int result = testContextCreate.CanCreateContext(theDevices, cuCtxCreateSkipMock, cuCtxDestroyMock);
@@ -182,14 +182,14 @@ TEST_CASE_METHOD(ContextCreateTestFixture, "ContextCreate::CanCreateContext")
         ContextCreate testContextCreate(plugin->GetInfoStruct().defaultTestParameters,
                                         plugin.get(),
                                         handle,
-                                        mockDcgmOps,
-                                        mockCudaOps,
+                                        *mockDcgmOps,
+                                        *mockCudaOps,
                                         cudaCommonPtr);
 
         std::vector<std::unique_ptr<ContextCreateDevice>> theDevices(entityList.numEntities);
         for (size_t i = 0; auto &ptr : theDevices)
         {
-            ptr        = std::make_unique<ContextCreateDevice>(mockDcgmOps, mockCudaOps);
+            ptr        = std::make_unique<ContextCreateDevice>(*mockDcgmOps, *mockCudaOps);
             ptr->gpuId = i++;
         }
 
@@ -242,8 +242,8 @@ TEST_CASE_METHOD(ContextCreateTestFixture, "ContextCreate initializes and report
     ContextCreate testContextCreate(plugin->GetInfoStruct().defaultTestParameters,
                                     plugin.get(),
                                     (dcgmHandle_t)0,
-                                    mockDcgmOps,
-                                    mockCudaOps,
+                                    *mockDcgmOps,
+                                    *mockCudaOps,
                                     cudaCommonPtr);
 
     SECTION("Init reports invalid DCGM group handle")
@@ -260,11 +260,11 @@ TEST_CASE_METHOD(ContextCreateTestFixture, "ContextCreate initializes and report
     SECTION("ContextCreateDevice reports DCGM attribute lookup failures")
     {
         mockDcgmOps->m_deviceAttributesState.returnCode = DCGM_ST_BADPARAM;
-        DcgmHandle handle(mockDcgmOps);
+        DcgmHandle handle(*mockDcgmOps);
         handle = static_cast<dcgmHandle_t>(0);
         CHECK_THROWS_AS(
             ContextCreateDevice(
-                plugin->GetCtxCreateTestName(), 0, "", plugin.get(), handle, mockDcgmOps, mockCudaOps, cudaCommonPtr),
+                plugin->GetCtxCreateTestName(), 0, "", plugin.get(), handle, *mockDcgmOps, *mockCudaOps, cudaCommonPtr),
             DcgmError);
     }
 }

@@ -4,6 +4,8 @@
 ./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/libdcgmmodulepolicy.so.<MAJORVERSION>
 ./usr/libexec/datacenter-gpu-manager-<MAJORVERSION>/libdcgmmodulepolicy.so.<SOFTWAREVERSION>
 ./usr/share/
+./usr/share/datacenter-gpu-manager-<MAJORVERSION>/
+./usr/share/datacenter-gpu-manager-<MAJORVERSION>/dcgm-policy.schema.yaml
 ./usr/share/doc/
 ./usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>-module-policy/
 ./usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>-module-policy/copyright

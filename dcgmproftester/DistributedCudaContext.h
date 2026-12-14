@@ -17,9 +17,9 @@
 
 #include "DistributedCudaContextRuntimeAnyPtr.hpp"
 #include "PhysicalGpuAnyPtr.hpp"
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <CudaWorkerThreadAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs.h>
 
 #include <cstdarg>
@@ -143,8 +143,8 @@ public:
                            std::map<dcgm_field_entity_group_t, dcgm_field_eid_t> entities,
                            const dcgmGroupEntityPair_t &entity,
                            const std::string &cudaVisibleDevices,
-                           DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                           CudaOpsAnyPtr cudaOps,
+                           DcgmNs::DcgmOpsAnyRef dcgmOps,
+                           CudaOpsAnyRef cudaOps,
                            DistributedCudaContextRuntimeAnyPtr runtime,
                            CudaWorkerThreadAnyUniquePtr cudaWorker);
 
@@ -728,8 +728,8 @@ private:
 
     // Physical GPU.
     PhysicalGpuAnyPtr m_physicalGpu;               //!< Borrowed physical GPU that owns this context.
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;               // DCGM API interface.
-    CudaOpsAnyPtr m_cudaOps;                       //!< Borrowed CUDA API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;               // DCGM API interface.
+    CudaOpsAnyRef m_cudaOps;                       //!< Borrowed CUDA API interface.
     DistributedCudaContextRuntimeAnyPtr m_runtime; //!< Borrowed runtime used for process and pipe operations.
 
     // Group of GPUs we are watching.

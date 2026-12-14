@@ -18,7 +18,7 @@
 #include "PluginInterface.h"
 #include "dcgm_errors.h"
 #include "dcgm_fields.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <PluginLib.h>
 #include <PluginLibTest.h>
 #include <PluginStrings.h>
@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <any>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -54,11 +55,12 @@ public:
         std::optional<std::any> auxData;
         dcgm_field_entity_group_t targetEntityGroup = DCGM_FE_GPU;
         TestRuningState runningState                = TestRuningState::Pending;
-        unsigned int runCount                       = 0;
+        std::function<void()> onRun;
+        unsigned int runCount = 0;
         std::vector<std::vector<dcgm_field_eid_t>> runEntityIdSnapshots;
     };
 
-    explicit MockPluginLib(DcgmNs::DcgmOpsAnyPtr, NvvsCommon *)
+    explicit MockPluginLib(DcgmNs::DcgmOpsAnyRef, NvvsCommon &)
     {}
     MockPluginLib(MockPluginLib const &)                = delete;
     MockPluginLib &operator=(MockPluginLib const &)     = delete;
@@ -117,13 +119,17 @@ public:
         return m_globals.statFieldIds;
     }
 
-    void RunTest(std::string const &testName,
-                 std::vector<dcgmDiagPluginEntityInfo_v1> const &entityInfos,
-                 unsigned int,
-                 TestParameters *)
+    dcgmReturn_t RunTest(std::string const &testName,
+                         std::vector<dcgmDiagPluginEntityInfo_v1> const &entityInfos,
+                         unsigned int,
+                         TestParameters *)
     {
         auto &d = m_testData[testName];
         d.runCount++;
+        if (d.onRun)
+        {
+            d.onRun();
+        }
         std::vector<dcgm_field_eid_t> ids;
         ids.reserve(entityInfos.size());
         for (auto const &ei : entityInfos)
@@ -131,6 +137,7 @@ public:
             ids.push_back(ei.entity.entityId);
         }
         d.runEntityIdSnapshots.push_back(std::move(ids));
+        return DCGM_ST_OK;
     }
 
     std::vector<dcgmDiagCustomStats_t> const &GetCustomStats(std::string const &testName) const
@@ -316,6 +323,18 @@ public:
         m_globals.hangDetectMonitor = monitor;
     }
 
+    /** Configure an observable effect when the fake test executes. */
+    void SetRunCallback(std::string const &testName, std::function<void()> callback)
+    {
+        m_testData[testName].onRun = std::move(callback);
+    }
+
+    /** Supply the entity results returned after executing a fake test. */
+    void SetEntityResults(std::string const &testName, dcgmDiagEntityResults_v2 const &results)
+    {
+        m_testData[testName].entityResultsV2 = results;
+    }
+
     void SetPassResult(std::string const &testName)
     {
         m_testData[testName].overallResult = NVVS_RESULT_PASS;
@@ -324,6 +343,22 @@ public:
     void SetFailResult(std::string const &testName)
     {
         m_testData[testName].overallResult = NVVS_RESULT_FAIL;
+    }
+
+    /**
+     * Sets a test's overall result and standard error list independently.
+     *
+     * @param[in] testName Test to configure.
+     * @param[in] result Overall diagnostic result.
+     * @param[in] errors Standard diagnostic errors to report.
+     */
+    void SetResult(std::string const &testName,
+                   nvvsPluginResult_t result,
+                   std::vector<dcgmDiagErrorDetail_v2> errors = {})
+    {
+        auto &data         = m_testData[testName];
+        data.overallResult = result;
+        data.errors        = std::move(errors);
     }
 
     /**

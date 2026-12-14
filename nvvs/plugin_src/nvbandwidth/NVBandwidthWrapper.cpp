@@ -18,6 +18,7 @@
 #include "NVBandwidthPlugin.h"
 #include "dcgm_fields.h"
 
+#include <PluginCommon.h>
 #include <PluginInterface.h>
 #include <PluginLib.h>
 #include <PluginStrings.h>
@@ -100,7 +101,7 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
     {
         using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
         // Use unique_ptr and release in the last step to prevent the object from leaking when an exception occurs.
-        auto tmpObj = std::make_unique<NVBandwidthPlugin>(handle, std::make_unique<DcgmNs::DcgmOps>(), nvvsCommon);
+        auto tmpObj = std::make_unique<NVBandwidthPlugin>(handle, std::make_unique<DcgmNs::DcgmOps>(), *nvvsCommon);
         tmpObj->SetPluginAttr(pluginAttr);
         tmpObj->SetHangDetectMonitor(monitor);
         *userData = tmpObj.release();
@@ -118,34 +119,34 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t handle,
     }
 }
 
-void RunTest(char const *testName,
-             unsigned int /* timeout */,
-             unsigned int numParameters,
-             const dcgmDiagPluginTestParameter_t *testParameters,
-             dcgmDiagPluginEntityList_v1 const *entityInfo,
-             void *userData)
+dcgmReturn_t RunTest(char const *testName,
+                     unsigned int /* timeout */,
+                     unsigned int numParameters,
+                     const dcgmDiagPluginTestParameter_t *testParameters,
+                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                     void *userData)
 {
-    if (testName == nullptr || userData == nullptr || testParameters == nullptr || entityInfo == nullptr)
+    auto const ret
+        = DcgmNs::Nvvs::ValidateRunTestParameters(testName, numParameters, testParameters, entityInfo, userData);
+    if (ret != DCGM_ST_OK)
     {
-        log_error("[NVBandwidth] The RunTest function was called with invalid parameters: {}{}{}{}",
-                  (testName == nullptr ? "[testName is null]" : ""),
-                  (userData == nullptr ? "[userData is null]" : ""),
-                  (testParameters == nullptr ? "[testParameters is null]" : ""),
-                  (entityInfo == nullptr ? "[entityInfo is null]" : ""));
-        return;
+        return ret;
     }
     using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
     auto *nbp = std::launder(reinterpret_cast<NVBandwidthPlugin *>(userData));
     nbp->Go(testName, entityInfo, numParameters, testParameters);
+    return DCGM_ST_OK;
 }
 
-void RetrieveCustomStats(char const * /* testName */, dcgmDiagCustomStats_t * /* customStats */, void * /* userData */)
+dcgmReturn_t RetrieveCustomStats(char const * /* testName */,
+                                 dcgmDiagCustomStats_t * /* customStats */,
+                                 void * /* userData */)
 {
     // There are no custom stats for this plugin
-    return;
+    return DCGM_ST_OK;
 }
 
-void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
+dcgmReturn_t RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData)
 {
     if (testName == nullptr || userData == nullptr || entityResults == nullptr)
     {
@@ -153,11 +154,11 @@ void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResul
                   (testName == nullptr ? "[testName is null]" : ""),
                   (userData == nullptr ? "[userData is null]" : ""),
                   (entityResults == nullptr ? "[entityResults is null]" : ""));
-        return;
+        return DCGM_ST_BADPARAM;
     }
     using namespace DcgmNs::Nvvs::Plugins::NVBandwidth;
     auto *nbp = std::launder(reinterpret_cast<NVBandwidthPlugin *>(userData));
-    nbp->GetResults(testName, entityResults);
+    return nbp->GetResults(testName, entityResults);
 }
 
 

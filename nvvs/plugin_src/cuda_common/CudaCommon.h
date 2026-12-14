@@ -16,7 +16,7 @@
 #ifndef _NVVS_NVVS_Cuda_common_H_
 #define _NVVS_NVVS_Cuda_common_H_
 
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <cublas_v2.h>
 #include <cuda.h>
 #include <string>
@@ -36,7 +36,7 @@ public:
      *
      * @param[in] cudaOps CUDA facade. The caller must keep it alive for the lifetime of this object.
      */
-    explicit CudaCommon(CudaOpsAnyPtr cudaOps);
+    explicit CudaCommon(CudaOpsAnyRef const &cudaOps);
 
     /**
      * Appends CUDA driver error text to an existing message.
@@ -192,7 +192,7 @@ public:
     const char *GetAdditionalCuInitDetail(CUresult cuSt) const;
 
 private:
-    mutable CudaOpsAnyPtr m_cudaOps;
+    mutable CudaOpsAnyRef m_cudaOps;
 };
 
 /*
@@ -200,20 +200,20 @@ private:
  * file name corresponding to the location where the macro is called. If the error message was logged inside the
  * AddCudaError method, the line number and file name would have been obscured.
  */
-#define LOG_CUDA_ERROR_FOR_PLUGIN(cudaCommon, ...)                                   \
-    {                                                                                \
-        std::string pluginCommonCudaError = (cudaCommon)->AddCudaError(__VA_ARGS__); \
-        log_error(pluginCommonCudaError);                                            \
-    }                                                                                \
+#define LOG_CUDA_ERROR_FOR_PLUGIN(cudaCommon, ...)                                  \
+    {                                                                               \
+        std::string pluginCommonCudaError = (cudaCommon).AddCudaError(__VA_ARGS__); \
+        log_error(pluginCommonCudaError);                                           \
+    }                                                                               \
     (void)0
 
 // Only for use by the Plugin subclasses
-#define LOG_CUDA_ERROR(cudaCommon, testName, callName, cuSt, gpuId, ...)                        \
-    {                                                                                           \
-        std::string pluginCommonCudaError                                                       \
-            = (cudaCommon)->AddCudaError(this, testName, callName, cuSt, gpuId, ##__VA_ARGS__); \
-        log_error(pluginCommonCudaError);                                                       \
-    }                                                                                           \
+#define LOG_CUDA_ERROR(cudaCommon, testName, callName, cuSt, gpuId, ...)                       \
+    {                                                                                          \
+        std::string pluginCommonCudaError                                                      \
+            = (cudaCommon).AddCudaError(this, testName, callName, cuSt, gpuId, ##__VA_ARGS__); \
+        log_error(pluginCommonCudaError);                                                      \
+    }                                                                                          \
     (void)0
 
 /*
@@ -221,11 +221,11 @@ private:
  * file name corresponding to the location where the macro is called. If the error message was logged inside the
  * AddCublasError method, the line number and file name would have been obscured.
  */
-#define LOG_CUBLAS_ERROR_FOR_PLUGIN(cudaCommon, ...)                                     \
-    {                                                                                    \
-        std::string pluginCommonCublasError = (cudaCommon)->AddCublasError(__VA_ARGS__); \
-        log_error(pluginCommonCublasError);                                              \
-    }                                                                                    \
+#define LOG_CUBLAS_ERROR_FOR_PLUGIN(cudaCommon, ...)                                    \
+    {                                                                                   \
+        std::string pluginCommonCublasError = (cudaCommon).AddCublasError(__VA_ARGS__); \
+        log_error(pluginCommonCublasError);                                             \
+    }                                                                                   \
     (void)0
 
 // Only for use by the Plugin subclasses

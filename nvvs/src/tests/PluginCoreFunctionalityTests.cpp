@@ -38,7 +38,7 @@ TEST_CASE_METHOD(PluginCoreFunctionalityTestFixture, "PluginCoreFunctionalityTes
 {
     std::vector<unsigned short> fieldIds;
     std::vector<unsigned short> additionalFields;
-    PluginCoreFunctionality core(&mockDcgmOps, &nvvsCommon);
+    PluginCoreFunctionality core(mockDcgmOps, nvvsCommon);
     core.PopulateFieldIds(additionalFields, fieldIds);
 
     for (unsigned int i = 0; standardErrorFields[i].fieldId != 0; i++)

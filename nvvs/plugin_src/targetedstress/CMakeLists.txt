@@ -14,6 +14,14 @@
 
 add_subdirectory(tests)
 
+if (BUILD_TESTING)
+    target_sources(targetedstresstests
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/TargetedStress_wrapper.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/TargetedStress_wrapper.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/TargetedStressPluginInfo.cpp")
+endif()
+
 declare_nvvs_plugin(targetedstress .)
 
 foreach(CUDA_VER IN LISTS SUPPORTED_CUDA_VERSIONS)

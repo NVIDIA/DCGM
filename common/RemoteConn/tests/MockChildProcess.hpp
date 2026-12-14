@@ -46,6 +46,7 @@ public:
      * @param[in] channelFd        Optional legacy framed data-channel descriptor to register.
      * @param[in] environmentMode  Environment composition mode.
      * @param[in] allowedFds       Optional close-all-except descriptor allow-list.
+     * @param[in] commandLineLoggingEnabled  Whether command-line logging is enabled.
      */
     void Create(IoContext &ioContext,
                 boost::filesystem::path const &executable,
@@ -55,7 +56,8 @@ public:
                 std::optional<int> channelFd                                           = std::nullopt,
                 DcgmNs::Common::Subprocess::ChildProcessEnvironmentMode environmentMode
                 = DcgmNs::Common::Subprocess::ChildProcessEnvironmentMode::Inherit,
-                std::optional<DcgmNs::Common::Subprocess::ChildProcessFds> const &allowedFds = std::nullopt) override;
+                std::optional<DcgmNs::Common::Subprocess::ChildProcessFds> const &allowedFds = std::nullopt,
+                bool commandLineLoggingEnabled                                               = false) override;
     void Run() override;
     void Stop(bool force = false) override;
     void Kill(int sigTermTimeoutSec = 10) override;

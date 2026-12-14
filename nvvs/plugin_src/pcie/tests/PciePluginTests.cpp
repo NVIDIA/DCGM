@@ -24,16 +24,31 @@
 #include <MockCudaCommon.h>
 #include <MockCudaOps.h>
 #include <MockDcgmOps.h>
+#include <MockDcgmRecorder.h>
 #include <NvvsCommon.h>
 #include <PluginStrings.h>
 #include <ScopedAtomic.hpp>
+#include <TempDir.hpp>
+#include <TempFile.hpp>
 #include <UniquePtrUtil.h>
 #include <algorithm>
+#include <array>
 #include <catch2/catch_all.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include <array>
+#include <atomic>
 #include <cstring>
+#include <fmt/format.h>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -42,7 +57,7 @@
 class TestBusGrind : public BusGrind
 {
 public:
-    TestBusGrind(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon *nvvsCommon)
+    TestBusGrind(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon &nvvsCommon)
         : BusGrind(handle,
                    std::move(dcgmOps),
                    std::make_unique<MockCudaOps>(),
@@ -84,6 +99,7 @@ public:
 
 namespace
 {
+
 struct PciePluginTestFixture
 {
     MockCudaOps mockCudaOps;
@@ -116,26 +132,273 @@ struct PciePluginTestFixture
         , mockDcgmOpsUnique6(std::make_unique<DcgmNs::MockDcgmOps>())
         , mockDcgmOps6(mockDcgmOpsUnique6.get())
     {}
+
+    using GroupedDoubleStats = std::map<std::pair<std::string, std::string>, std::vector<double>>;
+    using SingleStringStats  = std::map<std::pair<std::string, std::string>, std::string>;
+
+    static GroupedDoubleStats GetGroupedDoubleStats(BusGrind &bg)
+    {
+        GroupedDoubleStats result;
+        // dcgmDiagCustomStats_t is too large for the stack.
+        auto stats = MakeUniqueZero<dcgmDiagCustomStats_t>();
+        do
+        {
+            CHECK(bg.PopulateCustomStats(bg.GetPcieTestName(), *stats) == DCGM_ST_OK);
+            for (unsigned int statIndex = 0; statIndex < stats->numStats; ++statIndex)
+            {
+                auto const &stat = stats->stats[statIndex];
+                if (stat.type != DCGM_CUSTOM_STAT_TYPE_GROUPED)
+                {
+                    continue;
+                }
+
+                auto &values = result[{ stat.category, stat.statName }];
+                for (unsigned int valueIndex = 0; valueIndex < stat.numValues; ++valueIndex)
+                {
+                    if (stat.values[valueIndex].type == DcgmPluginParamFloat)
+                    {
+                        values.push_back(stat.values[valueIndex].value.dbl);
+                    }
+                }
+            }
+        } while (stats->moreStats);
+
+        return result;
+    }
+
+    static SingleStringStats GetSingleStringStats(BusGrind &bg)
+    {
+        SingleStringStats result;
+        // dcgmDiagCustomStats_t is too large for the stack.
+        auto stats = MakeUniqueZero<dcgmDiagCustomStats_t>();
+        do
+        {
+            CHECK(bg.PopulateCustomStats(bg.GetPcieTestName(), *stats) == DCGM_ST_OK);
+            for (unsigned int statIndex = 0; statIndex < stats->numStats; ++statIndex)
+            {
+                auto const &stat = stats->stats[statIndex];
+                if (stat.type == DCGM_CUSTOM_STAT_TYPE_SINGLE && stat.values[0].type == DcgmPluginParamString)
+                {
+                    result[{ stat.category, stat.statName }] = stat.values[0].value.str;
+                }
+            }
+        } while (stats->moreStats);
+
+        return result;
+    }
+
+    static void CheckOnlyGroupedStat(GroupedDoubleStats const &stats,
+                                     std::string const &category,
+                                     std::string const &name,
+                                     double expected)
+    {
+        auto const statIt = stats.find({ category, name });
+        REQUIRE(statIt != stats.end());
+        REQUIRE(statIt->second.size() == 1);
+        CHECK_THAT(statIt->second.front(), Catch::Matchers::WithinRel(expected));
+    }
+
+    static PluginDevice *AddPcieTestGpu(BusGrind &bg,
+                                        DcgmNs::MockDcgmOps &dcgmOps,
+                                        MockCudaOps &cudaOps,
+                                        unsigned int gpuId,
+                                        int cudaDeviceIdx,
+                                        std::string pciBusId)
+    {
+        auto device           = std::make_unique<PluginDevice>(dcgmOps, cudaOps);
+        device->gpuId         = gpuId;
+        device->cudaDeviceIdx = cudaDeviceIdx;
+        device->m_pciBusId    = std::move(pciBusId);
+
+        auto *rawDevice = device.get();
+        bg.gpu.push_back(device.release());
+        return rawDevice;
+    }
+
+    static std::unique_ptr<dcgmDiagPluginEntityList_v1> MakePcieEntityListPtr(unsigned int gpuCount,
+                                                                              DcgmEntityStatus_t status,
+                                                                              unsigned int pciDeviceId)
+    {
+        // dcgmDiagPluginEntityList_v1 is too large for the stack.
+        auto entityInfo         = std::make_unique<dcgmDiagPluginEntityList_v1>();
+        entityInfo->numEntities = gpuCount;
+        for (unsigned int gpuId = 0; gpuId < gpuCount; ++gpuId)
+        {
+            entityInfo->entities[gpuId].entity.entityGroupId                            = DCGM_FE_GPU;
+            entityInfo->entities[gpuId].entity.entityId                                 = gpuId;
+            entityInfo->entities[gpuId].auxField.gpu.status                             = status;
+            entityInfo->entities[gpuId].auxField.gpu.attributes.identifiers.pciDeviceId = pciDeviceId;
+            SafeCopyTo(entityInfo->entities[gpuId].auxField.gpu.attributes.identifiers.pciBusId,
+                       fmt::format("0000:{:02x}:00.0", gpuId + 1).c_str());
+        }
+        return entityInfo;
+    }
+
+    static dcgmNvLinkStatus_v5 MakeNvLinkStatus()
+    {
+        dcgmNvLinkStatus_v5 linkStatus {};
+        linkStatus.version                    = dcgmNvLinkStatus_version5;
+        linkStatus.numGpus                    = 2;
+        linkStatus.gpus[0].entityId           = 0;
+        linkStatus.gpus[0].linkState[0]       = DcgmNvLinkLinkStateUp;
+        linkStatus.gpus[1].entityId           = 1;
+        linkStatus.gpus[1].linkState[0]       = DcgmNvLinkLinkStateUp;
+        linkStatus.numNvSwitches              = 1;
+        linkStatus.nvSwitches[0].entityId     = 0;
+        linkStatus.nvSwitches[0].linkState[0] = DcgmNvLinkLinkStateUp;
+        return linkStatus;
+    }
 };
-} // namespace
 
-namespace
+class TemperatureTransitionRecorder : public MockDcgmRecorder
 {
+public:
+    dcgmReturn_t GetCurrentFieldValue(unsigned int gpuId,
+                                      unsigned short fieldId,
+                                      dcgmFieldValue_v2 &value,
+                                      unsigned int flags) override
+    {
+        auto ret = MockDcgmRecorder::GetCurrentFieldValue(gpuId, fieldId, value, flags);
+        if (ret == DCGM_ST_OK && fieldId == DCGM_FI_DEV_GPU_TEMP_CELSIUS && ++m_temperatureReads > 1)
+        {
+            value.value.i64 = 86;
+        }
+        return ret;
+    }
 
-dcgmNvLinkStatus_v5 MakeNvLinkStatus()
+private:
+    unsigned int m_temperatureReads = 0;
+};
+
+class CallbackTemperatureRecorder : public MockDcgmRecorder
 {
-    dcgmNvLinkStatus_v5 linkStatus {};
-    linkStatus.version                    = dcgmNvLinkStatus_version5;
-    linkStatus.numGpus                    = 2;
-    linkStatus.gpus[0].entityId           = 0;
-    linkStatus.gpus[0].linkState[0]       = DcgmNvLinkLinkStateUp;
-    linkStatus.gpus[1].entityId           = 1;
-    linkStatus.gpus[1].linkState[0]       = DcgmNvLinkLinkStateUp;
-    linkStatus.numNvSwitches              = 1;
-    linkStatus.nvSwitches[0].entityId     = 0;
-    linkStatus.nvSwitches[0].linkState[0] = DcgmNvLinkLinkStateUp;
-    return linkStatus;
-}
+public:
+    std::function<void()> onRead;
+
+    dcgmReturn_t GetCurrentFieldValue(unsigned int gpuId,
+                                      unsigned short fieldId,
+                                      dcgmFieldValue_v2 &value,
+                                      unsigned int flags) override
+    {
+        onRead();
+        return MockDcgmRecorder::GetCurrentFieldValue(gpuId, fieldId, value, flags);
+    }
+};
+
+class SimulatedTransferCudaOps : public MockCudaOps
+{
+public:
+    int failOnRecord     = 0;
+    bool failSynchronize = false;
+    std::function<void()> onCopy;
+    std::atomic<unsigned int> copies = 0;
+
+    void AdvanceTime(float elapsed)
+    {
+        std::lock_guard lock(m_mutex);
+        m_workerTimes[std::this_thread::get_id()] += elapsed;
+    }
+
+    cudaError_t cudaEventCreate(cudaEvent_t *event)
+    {
+        std::lock_guard lock(m_mutex);
+        *event = reinterpret_cast<cudaEvent_t>(++m_nextEvent);
+        return cudaSuccess;
+    }
+
+    cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t)
+    {
+        std::lock_guard lock(m_mutex);
+        if (++m_recordCount == failOnRecord)
+        {
+            return cudaErrorInvalidValue;
+        }
+        m_events[event] = m_workerTimes[std::this_thread::get_id()];
+        return cudaSuccess;
+    }
+
+    cudaError_t cudaEventElapsedTime(float *elapsed, cudaEvent_t start, cudaEvent_t stop)
+    {
+        std::lock_guard lock(m_mutex);
+        if (cudaEventElapsedTimeResult != cudaSuccess)
+        {
+            return cudaEventElapsedTimeResult;
+        }
+        *elapsed = std::max(1.0F, m_events.at(stop) - m_events.at(start));
+        return cudaSuccess;
+    }
+
+    cudaError_t cudaMemcpyAsync(void *dst, void const *src, size_t size, cudaMemcpyKind kind, cudaStream_t stream)
+    {
+        AdvanceTime(1);
+        ++copies;
+        if (onCopy)
+        {
+            onCopy();
+        }
+        return MockCudaOps::cudaMemcpyAsync(dst, src, size, kind, stream);
+    }
+
+    cudaError_t cudaMemcpyPeerAsync(void *dst,
+                                    int dstDevice,
+                                    void const *src,
+                                    int srcDevice,
+                                    size_t size,
+                                    cudaStream_t stream)
+    {
+        AdvanceTime(1);
+        ++copies;
+        return MockCudaOps::cudaMemcpyPeerAsync(dst, dstDevice, src, srcDevice, size, stream);
+    }
+
+    cudaError_t cudaDeviceSynchronize()
+    {
+        std::lock_guard lock(m_mutex);
+        return failSynchronize && m_recordCount >= 2 ? cudaErrorInvalidValue : cudaSuccess;
+    }
+
+private:
+    std::mutex m_mutex;
+    int m_recordCount     = 0;
+    uintptr_t m_nextEvent = 0;
+    std::map<cudaEvent_t, float> m_events;
+    std::map<std::thread::id, float> m_workerTimes;
+};
+
+class ConcurrentTemperatureRecorder : public DcgmRecorderBase
+{
+public:
+    dcgmReturn_t GetCurrentFieldValue(unsigned int gpuId,
+                                      unsigned short fieldId,
+                                      dcgmFieldValue_v2 &value,
+                                      unsigned int) override
+    {
+        std::lock_guard lock(m_mutex);
+        value.status = DCGM_ST_OK;
+        if (fieldId == DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS)
+        {
+            value.value.i64 = 85;
+        }
+        else if (fieldId == DCGM_FI_DEV_GPU_TEMP_CELSIUS)
+        {
+            auto const threadId = std::this_thread::get_id();
+            if (!m_firstPollingThread)
+            {
+                m_firstPollingThread = threadId;
+            }
+            value.value.i64 = gpuId == 2 && threadId != *m_firstPollingThread ? 86 : 80;
+        }
+        else
+        {
+            return DCGM_ST_NOT_SUPPORTED;
+        }
+        return DCGM_ST_OK;
+    }
+
+private:
+    std::mutex m_mutex;
+    std::optional<std::thread::id> m_firstPollingThread;
+};
 } // namespace
 
 TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: pcie_gpu_id_in_list")
@@ -173,13 +436,13 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: pcie_check_nvlink_status_expected
     entityInfo->entities[1].entity.entityGroupId            = DCGM_FE_GPU;
     auto entityResults                                      = MakeUniqueZero<dcgmDiagEntityResults_v2>();
 
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
     bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
     bg.m_gpuNvlinksExpectedUp = 1;
 
     SECTION("Base Case No Errors")
     {
-        pcie_check_nvlink_status(&bg, *entityInfo, mockDcgmOps, handle);
+        pcie_check_nvlink_status(&bg, *entityInfo, *mockDcgmOps, handle);
         bg.GetResults(bg.GetPcieTestName(), entityResults.get());
         CHECK(entityResults->numErrors == 0);
     }
@@ -187,7 +450,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: pcie_check_nvlink_status_expected
     SECTION("Expected Up Mismatch")
     {
         bg.m_gpuNvlinksExpectedUp = 2;
-        pcie_check_nvlink_status(&bg, *entityInfo, mockDcgmOps, handle);
+        pcie_check_nvlink_status(&bg, *entityInfo, *mockDcgmOps, handle);
         bg.GetResults(bg.GetPcieTestName(), entityResults.get());
         CHECK(entityResults->numErrors == 1);
     }
@@ -195,7 +458,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: pcie_check_nvlink_status_expected
     bg.m_nvSwitchNvlinksExpectedUp = 1;
     SECTION("No Errors Again")
     {
-        pcie_check_nvlink_status(&bg, *entityInfo, mockDcgmOps, handle);
+        pcie_check_nvlink_status(&bg, *entityInfo, *mockDcgmOps, handle);
         bg.GetResults(bg.GetPcieTestName(), entityResults.get());
         CHECK(entityResults->numErrors == 0);
     }
@@ -203,7 +466,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: pcie_check_nvlink_status_expected
     SECTION("Expected Up Switches Mismatch")
     {
         bg.m_nvSwitchNvlinksExpectedUp = 2;
-        pcie_check_nvlink_status(&bg, *entityInfo, mockDcgmOps, handle);
+        pcie_check_nvlink_status(&bg, *entityInfo, *mockDcgmOps, handle);
         bg.GetResults(bg.GetPcieTestName(), entityResults.get());
         CHECK(entityResults->numErrors == 1);
     }
@@ -257,7 +520,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs")
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
     // This test keeps six MockDcgmOps-backed BusGrind objects alive at once.
     // The fixture owns the heap-backed mocks because stacking all six can exceed the test thread stack.
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
     entityInfo->numEntities                      = 1;
     entityInfo->entities[0].entity.entityId      = 0;
     entityInfo->entities[0].entity.entityGroupId = DCGM_FE_GPU;
@@ -285,7 +548,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs")
     CHECK(entityResults->errors[0].entity.entityId == 4);
     CHECK(entityResults->errors[0].entity.entityGroupId == DCGM_FE_GPU);
 
-    TestBusGrind bg2(handle, std::move(mockDcgmOpsUnique2), &nvvsCommon);
+    TestBusGrind bg2(handle, std::move(mockDcgmOpsUnique2), nvvsCommon);
     bg2.InitializeForEntityList(bg2.GetPcieTestName(), *entityInfo);
     tp = new TestParameters();
     tp->AddSubTestDouble(groupName, PCIE_STR_MIN_BANDWIDTH, minBw);
@@ -302,7 +565,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs")
     CHECK(entityResults->errors[0].entity.entityId == 7);
     CHECK(entityResults->errors[0].entity.entityGroupId == DCGM_FE_GPU);
 
-    TestBusGrind bg3(handle, std::move(mockDcgmOpsUnique3), &nvvsCommon);
+    TestBusGrind bg3(handle, std::move(mockDcgmOpsUnique3), nvvsCommon);
     bg3.InitializeForEntityList(bg3.GetPcieTestName(), *entityInfo);
     tp = new TestParameters();
     tp->AddSubTestDouble(groupName, PCIE_STR_MIN_BANDWIDTH, minBw);
@@ -316,7 +579,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs")
     bg3.GetResults(bg3.GetPcieTestName(), entityResults.get());
     CHECK(entityResults->numErrors == 0);
 
-    TestBusGrind bg4(handle, std::move(mockDcgmOpsUnique4), &nvvsCommon);
+    TestBusGrind bg4(handle, std::move(mockDcgmOpsUnique4), nvvsCommon);
     bg4.InitializeForEntityList(bg4.GetPcieTestName(), *entityInfo);
     tp = new TestParameters();
     tp->AddSubTestDouble(groupName, PCIE_STR_MIN_BANDWIDTH, minBw);
@@ -335,7 +598,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs")
     CHECK(entityResults->errors[0].entity.entityGroupId == DCGM_FE_NONE);
 
     // Test with stderr output (libnuma warnings on stderr, clean JSON on stdout)
-    TestBusGrind bg5(handle, std::move(mockDcgmOpsUnique5), &nvvsCommon);
+    TestBusGrind bg5(handle, std::move(mockDcgmOpsUnique5), nvvsCommon);
     bg5.InitializeForEntityList(bg5.GetPcieTestName(), *entityInfo);
     tp = new TestParameters();
     tp->AddSubTestDouble(groupName, PCIE_STR_MIN_BANDWIDTH, minBw);
@@ -367,7 +630,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs")
     CHECK(entityResults->numErrors == 0); // No errors
 
     // Test with stderr read failure and JSON parsing failure
-    TestBusGrind bg6(handle, std::move(mockDcgmOpsUnique6), &nvvsCommon);
+    TestBusGrind bg6(handle, std::move(mockDcgmOpsUnique6), nvvsCommon);
     bg6.InitializeForEntityList(bg6.GetPcieTestName(), *entityInfo);
     tp = new TestParameters();
     tp->AddSubTestDouble(groupName, PCIE_STR_MIN_BANDWIDTH, minBw);
@@ -396,7 +659,7 @@ SCENARIO_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs records chi
         dcgmHandle_t handle                                     = {};
         auto entityResults                                      = MakeUniqueZero<dcgmDiagEntityResults_v2>();
         std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
-        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
         entityInfo->numEntities                      = 1;
         entityInfo->entities[0].entity.entityId      = 0;
         entityInfo->entities[0].entity.entityGroupId = DCGM_FE_GPU;
@@ -484,33 +747,32 @@ SCENARIO_METHOD(PciePluginTestFixture, "Pcie: ProcessChildrenOutputs records chi
 TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: StartDcgmGroupWatch")
 {
     mockDcgmOps->m_groupManagementState.addReturn = DCGM_ST_OK;
-    auto *dcgmOps                                 = mockDcgmOps;
     dcgmHandle_t handle                           = mockDcgmOps->m_handleId;
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
-    std::vector<unsigned short> fieldIds = { DCGM_FI_PROF_NVLINK_TX_BYTES };
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
+    std::vector<unsigned short> fieldIds = { DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND };
     std::vector<unsigned int> gpuIds     = { 0, 1, 2 };
 
     SECTION("Happy path returns valid DcgmGroup ptr")
     {
-        std::unique_ptr<DcgmGroup> dcgmGroupPtr = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, dcgmOps, handle);
+        std::unique_ptr<DcgmGroup> dcgmGroupPtr = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, *mockDcgmOps, handle);
         REQUIRE(dcgmGroupPtr.get() != nullptr);
     }
     SECTION("Field group creation error returns nullptr")
     {
-        dcgmOps->m_fieldGroupState.createReturn = DCGM_ST_BADPARAM;
-        std::unique_ptr<DcgmGroup> dcgmGroupPtr = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, dcgmOps, handle);
+        mockDcgmOps->m_fieldGroupState.createReturn = DCGM_ST_BADPARAM;
+        std::unique_ptr<DcgmGroup> dcgmGroupPtr     = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, *mockDcgmOps, handle);
         REQUIRE(dcgmGroupPtr.get() == nullptr);
     }
     SECTION("Group creation error returns nullptr")
     {
-        dcgmOps->m_groupManagementState.createReturn = DCGM_ST_BADPARAM;
-        std::unique_ptr<DcgmGroup> dcgmGroupPtr      = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, dcgmOps, handle);
+        mockDcgmOps->m_groupManagementState.createReturn = DCGM_ST_BADPARAM;
+        std::unique_ptr<DcgmGroup> dcgmGroupPtr = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, *mockDcgmOps, handle);
         REQUIRE(dcgmGroupPtr.get() == nullptr);
     }
     SECTION("Watch field error returns nullptr")
     {
-        dcgmOps->m_fieldGroupState.watchReturn  = DCGM_ST_BADPARAM;
-        std::unique_ptr<DcgmGroup> dcgmGroupPtr = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, dcgmOps, handle);
+        mockDcgmOps->m_fieldGroupState.watchReturn = DCGM_ST_BADPARAM;
+        std::unique_ptr<DcgmGroup> dcgmGroupPtr    = StartDcgmGroupWatch(&bg, fieldIds, gpuIds, *mockDcgmOps, handle);
         REQUIRE(dcgmGroupPtr.get() == nullptr);
     }
 }
@@ -593,7 +855,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "Pcie: SetCopySize")
     static_assert(PCIE_HOPPER_AND_BEFORE_DEFAULT_BROKEN_P2P_SIZE != PCIE_BLACKWELL_DEFAULT_BROKEN_P2P_SIZE);
 
     dcgmHandle_t handle = 42;
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     bg.SetCudaCapabilityInfo(BEFORE_BLACKWELL);
     bg.SetCopySizes(); // expected to be a no-op in this case
@@ -699,7 +961,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: SetCudaCapabilityInfo, negati
 {
     dcgmHandle_t handle                                     = 42;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
     entityInfo->numEntities                      = 2;
     entityInfo->entities[0].entity.entityId      = 0;
     entityInfo->entities[0].entity.entityGroupId = DCGM_FE_GPU;
@@ -748,7 +1010,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_CON
 
     dcgmHandle_t handle                                     = 42;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
     entityInfo->numEntities                      = numGpus;
     entityInfo->entities[0].entity.entityId      = 0;
     entityInfo->entities[0].entity.entityGroupId = DCGM_FE_GPU;
@@ -757,14 +1019,14 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_CON
     SECTION("outputConcurrentPairsP2PBandwidthMatrix")
     {
         bg.ResetPrintedConcurrentGpuErrorMessage();
-        int ret = outputConcurrentPairsP2PBandwidthMatrix(&bg, &mockCudaOps, false);
+        int ret = outputConcurrentPairsP2PBandwidthMatrix(&bg, mockCudaOps, false);
         REQUIRE(ret == 0);
         REQUIRE(bg.GetPrintedConcurrentGpuErrorMessage() == true);
     }
     SECTION("outputConcurrent1DExchangeBandwidthMatrix")
     {
         bg.ResetPrintedConcurrentGpuErrorMessage();
-        int ret = outputConcurrent1DExchangeBandwidthMatrix(&bg, &mockCudaOps, false);
+        int ret = outputConcurrent1DExchangeBandwidthMatrix(&bg, mockCudaOps, false);
         REQUIRE(ret == 0);
         REQUIRE(bg.GetPrintedConcurrentGpuErrorMessage() == true);
     }
@@ -782,7 +1044,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_PCI
     unsigned int targetGpuId                                = 1;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
     entityInfo->numEntities                                 = gpuCount;
-    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     for (unsigned int i = 0; i < gpuCount; i++)
     {
@@ -795,7 +1057,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_PCI
     // Populate bg.gpu with minimal PluginDevice objects, no CUDA needed
     for (unsigned int i = 0; i < gpuCount; i++)
     {
-        auto *pd  = new PluginDevice(mockDcgmOps, &mockCudaOps);
+        auto *pd  = new PluginDevice(*mockDcgmOps, mockCudaOps);
         pd->gpuId = i;
         bg.gpu.push_back(pd);
     }
@@ -854,7 +1116,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_PCI
     unsigned int targetGpuId                                = 1;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
     entityInfo->numEntities                                 = gpuCount;
-    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     for (unsigned int i = 0; i < gpuCount; i++)
     {
@@ -866,7 +1128,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_PCI
 
     for (unsigned int i = 0; i < gpuCount; i++)
     {
-        auto *pd  = new PluginDevice(mockDcgmOps, &mockCudaOps);
+        auto *pd  = new PluginDevice(*mockDcgmOps, mockCudaOps);
         pd->gpuId = i;
         bg.gpu.push_back(pd);
     }
@@ -925,7 +1187,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_LOW
     unsigned int targetGpuId                                = 1;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
     entityInfo->numEntities                                 = gpuCount;
-    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     for (unsigned int i = 0; i < gpuCount; i++)
     {
@@ -938,7 +1200,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_LOW
     // Populate bg.gpu with minimal PluginDevice objects, no CUDA needed
     for (unsigned int i = 0; i < gpuCount; i++)
     {
-        auto *pd  = new PluginDevice(mockDcgmOps, &mockCudaOps);
+        auto *pd  = new PluginDevice(*mockDcgmOps, mockCudaOps);
         pd->gpuId = i;
         bg.gpu.push_back(pd);
     }
@@ -1035,7 +1297,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_LOW
         entityInfo->entities[i].entity.entityId      = i;
         entityInfo->entities[i].entity.entityGroupId = DCGM_FE_GPU;
     }
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
     bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
     auto tp = new TestParameters();
     tp->AddSubTestDouble(groupName, PCIE_STR_MIN_BANDWIDTH, minBandwidth);
@@ -1162,7 +1424,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_LOW
     unsigned int targetGpuId                                = 1;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
     entityInfo->numEntities                                 = gpuCount;
-    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     for (unsigned int i = 0; i < gpuCount; i++)
     {
@@ -1175,7 +1437,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_LOW
     // Populate bg.gpu with minimal PluginDevice objects, no CUDA needed
     for (unsigned int i = 0; i < gpuCount; i++)
     {
-        auto *pd  = new PluginDevice(mockDcgmOps, &mockCudaOps);
+        auto *pd  = new PluginDevice(*mockDcgmOps, mockCudaOps);
         pd->gpuId = i;
         bg.gpu.push_back(pd);
     }
@@ -1278,7 +1540,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_HIG
     unsigned int targetGpuId                                = 1;
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
     entityInfo->numEntities                                 = gpuCount;
-    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(42, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     for (unsigned int i = 0; i < gpuCount; i++)
     {
@@ -1291,7 +1553,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind: negative test for DCGM_FR_HIG
     // Populate bg.gpu with minimal PluginDevice objects, no CUDA needed
     for (unsigned int i = 0; i < gpuCount; i++)
     {
-        auto *pd  = new PluginDevice(mockDcgmOps, &mockCudaOps);
+        auto *pd  = new PluginDevice(*mockDcgmOps, mockCudaOps);
         pd->gpuId = i;
         bg.gpu.push_back(pd);
     }
@@ -1365,7 +1627,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind::Go: negative test for DCGM_FR
     mockDcgmOps->m_groupManagementState.addReturn = DCGM_ST_OK;
     dcgmHandle_t handle                           = mockDcgmOps->m_handleId;
 
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     dcgmFieldValue_v2 cudaComputeVal {};
     cudaComputeVal.value.i64 = 0;
@@ -1394,7 +1656,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind::Go: negative test for DCGM_FR
 TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind main_entry: negative test for DCGM_FR_ABORTED")
 {
     dcgmHandle_t handle = mockDcgmOps->m_handleId;
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     auto entityInfo                              = std::make_unique<dcgmDiagPluginEntityList_v1>();
     entityInfo->numEntities                      = 1;
@@ -1412,7 +1674,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind main_entry: negative test for 
 
     ScopedAtomic stopGuard(main_should_stop, 1);
 
-    CHECK(main_entry(&bg, *entityInfo, mockDcgmOps, handle, &mockCudaOps) == 0);
+    CHECK(main_entry(&bg, *entityInfo, *mockDcgmOps, handle, mockCudaOps) == 0);
     CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_SKIP);
 
     auto entityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
@@ -1446,7 +1708,7 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind::Go: negative test for DCGM_FR
              sizeof(entityInfo->entities[0].auxField.gpu.attributes.identifiers.pciBusId),
              "0000:01:00.0");
     dcgmHandle_t handle = mockDcgmOps->m_handleId;
-    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
 
     dcgmFieldValue_v2 cudaComputeVal {};
     cudaComputeVal.value.i64 = 0;
@@ -1464,13 +1726,12 @@ TEST_CASE_METHOD(PciePluginTestFixture, "BusGrind::Go: negative test for DCGM_FR
 
     bg.Go(bg.GetPcieTestName(), entityInfo.get(), 1, &param);
 
-    CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_SKIP);
+    // The non-injected telemetry path fails before stop finalization; the abort must preserve that failure.
+    CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_FAIL);
 
     auto entityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
     REQUIRE(bg.GetResults(bg.GetPcieTestName(), entityResults.get()) == DCGM_ST_OK);
-
-    // The abort path currently also records setup/telemetry errors from non-injected dependencies.
-    // Isolating only DCGM_FR_ABORTED would require a broad production refactor, so we assert its presence.
+    CHECK(entityResults->numErrors > 1);
     REQUIRE(entityResults->numErrors >= 1);
     bool sawAborted = false;
     for (unsigned int i = 0; i < entityResults->numErrors; ++i)
@@ -1515,7 +1776,7 @@ SCENARIO_METHOD(PciePluginTestFixture, "Pcie: dispatch and initialization paths 
     GIVEN("a PCIe plugin")
     {
         dcgmHandle_t handle = mockDcgmOps->m_handleId;
-        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
 
         WHEN("Go is called with an unknown test name")
         {
@@ -1571,7 +1832,7 @@ SCENARIO_METHOD(PciePluginTestFixture, "Pcie: Init rejects null input and skips 
     GIVEN("a PCIe plugin")
     {
         dcgmHandle_t handle = mockDcgmOps->m_handleId;
-        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
 
         WHEN("Init is called without entity info")
         {
@@ -1622,7 +1883,7 @@ SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: bg_should_stop converts the gl
         entityInfo->entities[0].entity.entityGroupId = DCGM_FE_GPU;
 
         dcgmHandle_t handle = mockDcgmOps->m_handleId;
-        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
         bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
 
         WHEN("the global stop flag is clear")
@@ -1662,6 +1923,365 @@ SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: bg_should_stop converts the gl
     }
 }
 
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: standard PCIe tests stop when one GPU overheats")
+{
+    auto entityInfo     = MakePcieEntityListPtr(2, DcgmEntityStatusOk, 1);
+    dcgmHandle_t handle = mockDcgmOps->m_handleId;
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
+    AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 0, 0, {});
+    AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 1, 1, {});
+
+    bg.test_broken_p2p = false;
+    bg.test_1          = true;
+    bg.test_2 = bg.test_3 = bg.test_4 = bg.test_5 = bg.test_6 = bg.test_7 = false;
+    bg.test_8 = bg.test_9 = bg.test_10 = bg.test_11 = bg.test_12 = bg.test_13 = bg.test_14 = false;
+    bg.test_pinned                                                                         = true;
+    bg.check_errors                                                                        = false;
+
+    auto recorder = std::make_unique<MockDcgmRecorder>();
+    dcgmFieldValue_v2 temperature {};
+    temperature.status    = DCGM_ST_OK;
+    temperature.value.i64 = 86;
+    recorder->SetCurrentFieldValue(1, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_ST_OK, temperature);
+    temperature.value.i64 = 85;
+    recorder->SetCurrentFieldValue(1, DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, DCGM_ST_OK, temperature);
+    bg.SetDcgmRecorder(std::move(recorder));
+
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    CHECK(main_entry(&bg, *entityInfo, *mockDcgmOps, handle, mockCudaOps) == 0);
+
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature));
+    CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_FAIL);
+    auto gpuResults = bg.GetGpuResults(bg.GetPcieTestName());
+    CHECK(gpuResults.at(1) == NVVS_RESULT_FAIL);
+    CHECK(gpuResults.at(0) != NVVS_RESULT_FAIL);
+
+    auto entityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+    REQUIRE(bg.GetResults(bg.GetPcieTestName(), entityResults.get()) == DCGM_ST_OK);
+    REQUIRE(entityResults->numErrors == 1);
+    CHECK(entityResults->errors[0].code == DCGM_FR_TEMP_VIOLATION);
+    CHECK(entityResults->errors[0].entity.entityGroupId == DCGM_FE_GPU);
+    CHECK(entityResults->errors[0].entity.entityId == 1);
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: serial PCIe transfers stop within a long repeat loop")
+{
+    auto entityInfo     = MakePcieEntityListPtr(1, DcgmEntityStatusOk, 1);
+    dcgmHandle_t handle = mockDcgmOps->m_handleId;
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
+    AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 0, 0, {});
+    bg.test_broken_p2p = false;
+    bg.test_1          = true;
+    bg.test_2 = bg.test_3 = bg.test_4 = bg.test_5 = bg.test_6 = bg.test_7 = false;
+    bg.test_8 = bg.test_9 = bg.test_10 = bg.test_11 = bg.test_12 = bg.test_13 = bg.test_14 = false;
+    bg.test_pinned                                                                         = true;
+    bg.check_errors                                                                        = false;
+    bg.GetTestParams().SetSubTestDouble(PCIE_SUBTEST_H2D_D2H_SINGLE_PINNED, PCIE_STR_INTS_PER_COPY, 1.0);
+    bg.GetTestParams().SetSubTestDouble(PCIE_SUBTEST_H2D_D2H_SINGLE_PINNED, PCIE_STR_ITERATIONS, 256.0);
+
+    auto recorder = std::make_unique<TemperatureTransitionRecorder>();
+    dcgmFieldValue_v2 temperature {};
+    temperature.status    = DCGM_ST_OK;
+    temperature.value.i64 = 80;
+    recorder->SetCurrentFieldValue(0, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_ST_OK, temperature);
+    temperature.value.i64 = 85;
+    recorder->SetCurrentFieldValue(0, DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, DCGM_ST_OK, temperature);
+    bg.SetDcgmRecorder(std::move(recorder));
+    mockCudaOps.cudaStubAllocateMemory    = true;
+    mockCudaOps.cudaEventElapsedTimeValue = 1.0F;
+
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    CHECK(main_entry(&bg, *entityInfo, *mockDcgmOps, handle, mockCudaOps) == 0);
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature));
+    CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_FAIL);
+    auto const stats = GetGroupedDoubleStats(bg);
+    CHECK(stats.find({ PCIE_SUBTEST_H2D_D2H_SINGLE_PINNED, "0_d2h" }) == stats.end());
+
+    auto entityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+    REQUIRE(bg.GetResults(bg.GetPcieTestName(), entityResults.get()) == DCGM_ST_OK);
+    REQUIRE(entityResults->numErrors == 1);
+    CHECK(entityResults->errors[0].code == DCGM_FR_TEMP_VIOLATION);
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: telemetry time is excluded from transfer measurements")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    auto entities     = MakePcieEntityListPtr(1, DcgmEntityStatusOk, 1);
+    auto const handle = mockDcgmOps->m_handleId;
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entities);
+    AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 0, 0, {});
+    bg.test_broken_p2p = false;
+    bg.test_1 = bg.test_2 = bg.test_3 = bg.test_4 = bg.test_5 = bg.test_6 = bg.test_7 = false;
+    bg.test_8 = bg.test_9 = bg.test_10 = bg.test_12 = bg.test_13 = bg.test_14 = false;
+    bg.test_11                                                                = true;
+    bg.test_pinned                                                            = true;
+    bg.check_errors                                                           = false;
+    auto const [repeat, failure] = GENERATE(Catch::Generators::table<int, int>({ { 1, 0 },
+                                                                                 { 127, 0 },
+                                                                                 { 128, 0 },
+                                                                                 { 129, 0 },
+                                                                                 { 256, 0 },
+                                                                                 { 257, 0 },
+                                                                                 { 257, 1 },
+                                                                                 { 257, 2 },
+                                                                                 { 257, 3 },
+                                                                                 { 257, 4 },
+                                                                                 { 257, 5 },
+                                                                                 { 257, 6 } }));
+    bg.GetTestParams().SetSubTestDouble(PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED, PCIE_STR_ITERATIONS, repeat);
+    bg.GetTestParams().SetSubTestDouble(PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED, PCIE_STR_MAX_LATENCY, 2000);
+
+    SimulatedTransferCudaOps cuda;
+    cuda.failOnRecord    = failure < 3 ? failure : failure == 5 ? 3 : 0;
+    cuda.failSynchronize = failure == 4;
+    if (failure == 6)
+    {
+        cuda.onCopy = [] {
+            DcgmNs::Nvvs::RequestStop(DcgmNs::Nvvs::StopReason::ExternalCancellation);
+        };
+    }
+    cuda.cudaEventElapsedTimeResult = failure == 3 ? cudaErrorInvalidValue : cudaSuccess;
+    cuda.cudaStubAllocateMemory     = true;
+    auto recorder                   = std::make_unique<CallbackTemperatureRecorder>();
+    recorder->onRead                = [&] {
+        cuda.AdvanceTime(10000);
+    };
+    dcgmFieldValue_v2 value {};
+    value.status    = DCGM_ST_OK;
+    value.value.i64 = 85;
+    recorder->SetCurrentFieldValue(0, DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, DCGM_ST_OK, value);
+    value.value.i64 = 80;
+    recorder->SetCurrentFieldValue(0, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_ST_OK, value);
+    bg.SetDcgmRecorder(std::move(recorder));
+
+    CHECK(main_entry(&bg, *entities, *mockDcgmOps, handle, cuda) == 0);
+    if (failure == 6)
+    {
+        CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_SKIP);
+        CHECK(cuda.copies == 1);
+        auto const errors = bg.GetErrors(bg.GetPcieTestName());
+        REQUIRE_FALSE(errors.empty());
+        CHECK(errors[0].GetCode() == DCGM_FR_ABORTED);
+        CHECK_FALSE(GetGroupedDoubleStats(bg).contains({ PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED, "0_d2h" }));
+        return;
+    }
+    CHECK(main_should_stop == 0);
+    if (failure != 0)
+    {
+        CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_FAIL);
+        auto const errors = bg.GetErrors(bg.GetPcieTestName());
+        REQUIRE_FALSE(errors.empty());
+        CHECK(errors[0].GetCode() == DCGM_FR_CUDA_API);
+        CHECK_FALSE(GetGroupedDoubleStats(bg).contains({ PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED, "0_d2h" }));
+        return;
+    }
+    auto const stats = GetGroupedDoubleStats(bg);
+    CheckOnlyGroupedStat(stats, PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED, "0_d2h", 1000);
+    CheckOnlyGroupedStat(stats, PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED, "0_h2d", 1000);
+    CheckOnlyGroupedStat(stats, PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED, "0_bidir", 2000);
+    CHECK(bg.GetErrors(bg.GetPcieTestName()).empty());
+}
+
+SCENARIO_METHOD(PciePluginTestFixture,
+                "PcieMain: transfer modes preserve GPU and direction measurements across batches")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    auto entities     = MakePcieEntityListPtr(4, DcgmEntityStatusOk, 1);
+    auto const handle = mockDcgmOps->m_handleId;
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entities);
+    for (unsigned int gpu = 0; gpu < 4; ++gpu)
+    {
+        AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, gpu, static_cast<int>(gpu), {});
+    }
+    std::array<bool *, 14> enabled { &bg.test_1,  &bg.test_2,  &bg.test_3,  &bg.test_4, &bg.test_5,
+                                     &bg.test_6,  &bg.test_7,  &bg.test_8,  &bg.test_9, &bg.test_10,
+                                     &bg.test_11, &bg.test_12, &bg.test_13, &bg.test_14 };
+    for (auto flag : enabled)
+    {
+        *flag = false;
+    }
+    auto const mode       = GENERATE(Catch::Generators::range(0U, 14U));
+    *enabled[mode]        = true;
+    bg.test_broken_p2p    = false;
+    bg.test_nvlink_status = false;
+    bg.test_pinned = bg.test_unpinned = bg.test_p2p_on = bg.test_p2p_off = true;
+    bg.check_errors                                                      = false;
+    std::array<std::string, 14> const names { PCIE_SUBTEST_H2D_D2H_SINGLE_PINNED,
+                                              PCIE_SUBTEST_H2D_D2H_SINGLE_UNPINNED,
+                                              PCIE_SUBTEST_H2D_D2H_CONCURRENT_PINNED,
+                                              PCIE_SUBTEST_H2D_D2H_CONCURRENT_UNPINNED,
+                                              PCIE_SUBTEST_P2P_BW_P2P_ENABLED,
+                                              PCIE_SUBTEST_P2P_BW_P2P_DISABLED,
+                                              PCIE_SUBTEST_P2P_BW_CONCURRENT_P2P_ENABLED,
+                                              PCIE_SUBTEST_P2P_BW_CONCURRENT_P2P_DISABLED,
+                                              PCIE_SUBTEST_1D_EXCH_BW_P2P_ENABLED,
+                                              PCIE_SUBTEST_1D_EXCH_BW_P2P_DISABLED,
+                                              PCIE_SUBTEST_H2D_D2H_LATENCY_PINNED,
+                                              PCIE_SUBTEST_H2D_D2H_LATENCY_UNPINNED,
+                                              PCIE_SUBTEST_P2P_LATENCY_P2P_ENABLED,
+                                              PCIE_SUBTEST_P2P_LATENCY_P2P_DISABLED };
+    auto const &name = names[mode];
+    CAPTURE(name);
+    bg.GetTestParams().SetSubTestDouble(name, PCIE_STR_ITERATIONS, 257.0);
+    bg.GetTestParams().SetSubTestDouble(name, PCIE_STR_INTS_PER_COPY, 1.0);
+    bg.GetTestParams().SetSubTestDouble(name, PCIE_STR_MIN_PCI_GEN, 0.0);
+    bg.GetTestParams().SetSubTestDouble(name, PCIE_STR_MIN_PCI_WIDTH, 0.0);
+    SimulatedTransferCudaOps cuda;
+    cuda.cudaStubAllocateMemory = true;
+    auto recorder               = std::make_unique<MockDcgmRecorder>();
+    for (unsigned int gpu = 0; gpu < 4; ++gpu)
+    {
+        dcgmFieldValue_v2 value {};
+        value.status    = DCGM_ST_OK;
+        value.value.i64 = 85;
+        recorder->SetCurrentFieldValue(gpu, DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, DCGM_ST_OK, value);
+        value.value.i64 = 80;
+        recorder->SetCurrentFieldValue(gpu, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_ST_OK, value);
+    }
+    bg.SetDcgmRecorder(std::move(recorder));
+
+    CHECK(main_entry(&bg, *entities, *mockDcgmOps, handle, cuda) == 0);
+    CHECK(main_should_stop == 0);
+    auto const stats           = GetGroupedDoubleStats(bg);
+    constexpr double bandwidth = sizeof(int) / 1.0e6;
+    if (mode < 4 || (mode >= 10 && mode < 12))
+    {
+        for (unsigned int gpu = 0; gpu < 4; ++gpu)
+        {
+            for (std::string_view direction : { "d2h", "h2d", "bidir" })
+            {
+                double const expected = mode < 4 ? bandwidth : direction == "bidir" ? 2000.0 : 1000.0;
+                CheckOnlyGroupedStat(stats, name, fmt::format("{}_{}", gpu, direction), expected);
+            }
+        }
+    }
+    else if (mode < 6 || mode >= 12)
+    {
+        for (unsigned int src = 0; src < 4; ++src)
+        {
+            for (unsigned int dst = 0; dst < 4; ++dst)
+            {
+                if (mode >= 12)
+                {
+                    CheckOnlyGroupedStat(stats, name, fmt::format("{}_{}", src, dst), 1000.0);
+                }
+                else
+                {
+                    for (std::string_view direction : { "onedir", "bidir" })
+                    {
+                        CheckOnlyGroupedStat(stats, name, fmt::format("{}_{}_{}", src, dst, direction), bandwidth);
+                    }
+                }
+            }
+        }
+    }
+    else if (mode < 8)
+    {
+        for (std::string_view direction : { "r2l", "l2r", "bidir" })
+        {
+            double const expected = direction == "bidir" ? 2 * bandwidth : bandwidth;
+            CheckOnlyGroupedStat(stats, name, fmt::format("{}_0_1", direction), expected);
+            CheckOnlyGroupedStat(stats, name, fmt::format("{}_2_3", direction), expected);
+            CheckOnlyGroupedStat(stats, name, fmt::format("{}_sum", direction), 2 * expected);
+            CHECK_FALSE(stats.contains({ name, fmt::format("{}_1_2", direction) }));
+        }
+    }
+    else
+    {
+        for (unsigned int gpu = 0; gpu < 4; ++gpu)
+        {
+            CheckOnlyGroupedStat(stats, name, fmt::format("r2l_{}", gpu), gpu == 3 ? 0 : bandwidth);
+            CheckOnlyGroupedStat(stats, name, fmt::format("l2r_{}", gpu), gpu == 0 ? 0 : bandwidth);
+        }
+        CheckOnlyGroupedStat(stats, name, "r2l_sum", 3 * bandwidth);
+        CheckOnlyGroupedStat(stats, name, "l2r_sum", 3 * bandwidth);
+    }
+    CHECK(bg.GetErrors(bg.GetPcieTestName()).empty());
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: completed tests do not start a new thermal poll")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    auto entities     = MakePcieEntityListPtr(1, DcgmEntityStatusOk, 1);
+    auto const handle = mockDcgmOps->m_handleId;
+    TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entities);
+    AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 0, 0, {});
+    bg.test_broken_p2p = false;
+    bg.test_1 = bg.test_2 = bg.test_3 = bg.test_4 = bg.test_5 = bg.test_6 = bg.test_7 = false;
+    bg.test_8 = bg.test_9 = bg.test_10 = bg.test_11 = bg.test_12 = bg.test_13 = bg.test_14 = false;
+    bg.check_errors                                                                        = false;
+    bg.SetResult(bg.GetPcieTestName(), NVVS_RESULT_PASS);
+    auto recorder    = std::make_unique<CallbackTemperatureRecorder>();
+    recorder->onRead = [] {
+        FAIL("Completed tests must not query telemetry");
+    };
+    bg.SetDcgmRecorder(std::move(recorder));
+
+    CHECK(main_entry(&bg, *entities, *mockDcgmOps, handle, mockCudaOps) == 0);
+    CHECK(bg.GetResult(bg.GetPcieTestName()) == NVVS_RESULT_PASS);
+    CHECK(main_should_stop == 0);
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: cancellation does not wait for an active telemetry poll")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    auto entities = MakePcieEntityListPtr(1, DcgmEntityStatusOk, 1);
+    TestBusGrind bg(mockDcgmOps->m_handleId, std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entities);
+    AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 0, 0, {});
+    auto recorder    = std::make_unique<CallbackTemperatureRecorder>();
+    recorder->onRead = [&] {
+        bool shouldStop = true;
+        std::jthread observer([&] { shouldStop = bg.CheckGpuTemperatures(); });
+        observer.join();
+        CHECK_FALSE(shouldStop);
+        DcgmNs::Nvvs::RequestStop(DcgmNs::Nvvs::StopReason::ExternalCancellation);
+        CHECK(bg.CheckGpuTemperatures());
+    };
+    bg.SetDcgmRecorder(std::move(recorder));
+
+    CHECK(bg.CheckGpuTemperatures());
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::ExternalCancellation));
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: polling resumes after an overlapping temperature check")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    auto entities = MakePcieEntityListPtr(1, DcgmEntityStatusOk, 1);
+    TestBusGrind bg(mockDcgmOps->m_handleId, std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entities);
+    AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 0, 0, {});
+    auto recorder     = std::make_unique<CallbackTemperatureRecorder>();
+    auto *temperature = recorder.get();
+    dcgmFieldValue_v2 value {};
+    value.value.i64 = 85;
+    temperature->SetCurrentFieldValue(0, DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, DCGM_ST_OK, value);
+    value.value.i64 = 80;
+    temperature->SetCurrentFieldValue(0, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_ST_OK, value);
+    temperature->onRead = [&] {
+        bool shouldStop = true;
+        std::jthread observer([&] { shouldStop = bg.CheckGpuTemperatures(); });
+        observer.join();
+        CHECK_FALSE(shouldStop);
+    };
+    bg.SetDcgmRecorder(std::move(recorder));
+
+    CHECK_FALSE(bg.CheckGpuTemperatures());
+    CHECK(bg.GetErrors(bg.GetPcieTestName()).empty());
+    value.value.i64 = 86;
+    temperature->SetCurrentFieldValue(0, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_ST_OK, value);
+    CHECK(bg.CheckGpuTemperatures());
+    auto const errors = bg.GetErrors(bg.GetPcieTestName());
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].GetCode() == DCGM_FR_TEMP_VIOLATION);
+    CHECK(errors[0].GetEntity().entityId == 0);
+}
+
 SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: main_entry validates required inputs")
 {
     GIVEN("a GPU entity list")
@@ -1675,7 +2295,7 @@ SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: main_entry validates required 
 
         WHEN("main_entry is called without a BusGrind instance")
         {
-            int ret = main_entry(nullptr, entityInfo, mockDcgmOps, handle, &mockCudaOps);
+            int ret = main_entry(nullptr, entityInfo, *mockDcgmOps, handle, mockCudaOps);
 
             THEN("the call fails before dereferencing the plugin")
             {
@@ -1697,7 +2317,7 @@ SCENARIO_METHOD(PciePluginTestFixture, "PcieMain verbose metric helpers format G
         entityInfo->entities[1].entity.entityGroupId = DCGM_FE_GPU;
 
         dcgmHandle_t handle = mockDcgmOps->m_handleId;
-        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), &nvvsCommon);
+        TestBusGrind bg(handle, std::move(mockDcgmOpsUnique), nvvsCommon);
         bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
 
         WHEN("latency values are reported for every supported direction")
@@ -1774,5 +2394,219 @@ TEST_CASE("BusGrind::ElapsedMinutes subtracts before truncating to whole minutes
     DYNAMIC_SECTION(testCase.name)
     {
         CHECK(BusGrind::ElapsedMinutes(testCase.start, testCase.end) == testCase.expected);
+    }
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain labels every concurrent GPU pair with its actual entity IDs")
+{
+    GIVEN("four GPUs forming two adjacent bandwidth pairs")
+    {
+        auto entityInfo = MakePcieEntityListPtr(4, DcgmEntityStatusOk, 1);
+        TestBusGrind bg(static_cast<dcgmHandle_t>(42), std::move(mockDcgmOpsUnique), nvvsCommon);
+        bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
+        for (unsigned int gpuId = 0; gpuId < 4; ++gpuId)
+        {
+            AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, gpuId, static_cast<int>(gpuId), {});
+        }
+
+        mockCudaOps.cudaStubAllocateMemory    = true;
+        mockCudaOps.cudaEventElapsedTimeValue = 1.0F;
+        std::string const subTest             = PCIE_SUBTEST_P2P_BW_CONCURRENT_P2P_DISABLED;
+        bg.GetTestParams().SetSubTestDouble(subTest, PCIE_STR_INTS_PER_COPY, 1.0);
+        bg.GetTestParams().SetSubTestDouble(subTest, PCIE_STR_ITERATIONS, 1.0);
+
+        WHEN("the concurrent pair matrix completes")
+        {
+            // This exercises the production worker/barrier access pattern under dynamic analysis
+            // such as ThreadSanitizer.
+            int const result = outputConcurrentPairsP2PBandwidthMatrix(&bg, mockCudaOps, false);
+
+            THEN("the joined workers publish both real pairs without cross-pair labels")
+            {
+                constexpr double oneDirectionBandwidth  = sizeof(int) / 1.0e6;
+                constexpr double bidirectionalBandwidth = 2.0 * oneDirectionBandwidth;
+
+                CHECK(result == 0);
+                auto const stats = GetGroupedDoubleStats(bg);
+                for (std::string_view direction : { "r2l", "l2r" })
+                {
+                    CheckOnlyGroupedStat(stats, subTest, fmt::format("{}_0_1", direction), oneDirectionBandwidth);
+                    CheckOnlyGroupedStat(stats, subTest, fmt::format("{}_2_3", direction), oneDirectionBandwidth);
+                    CHECK(stats.find({ subTest, fmt::format("{}_1_2", direction) }) == stats.end());
+                    CheckOnlyGroupedStat(stats, subTest, fmt::format("{}_sum", direction), 2.0 * oneDirectionBandwidth);
+                }
+                CheckOnlyGroupedStat(stats, subTest, "bidir_0_1", bidirectionalBandwidth);
+                CheckOnlyGroupedStat(stats, subTest, "bidir_2_3", bidirectionalBandwidth);
+                CHECK(stats.find({ subTest, "bidir_1_2" }) == stats.end());
+                CheckOnlyGroupedStat(stats, subTest, "bidir_sum", 2.0 * bidirectionalBandwidth);
+
+                // dcgmDiagEntityResults_v2 is too large for the stack.
+                auto entityResults = MakeUniqueZero<dcgmDiagEntityResults_v2>();
+                REQUIRE(bg.GetResults(bg.GetPcieTestName(), entityResults.get()) == DCGM_ST_OK);
+                CHECK(entityResults->numErrors == 0);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain: each active GPU pair polls temperatures")
+{
+    auto entityInfo = MakePcieEntityListPtr(4, DcgmEntityStatusOk, 1);
+    TestBusGrind bg(static_cast<dcgmHandle_t>(42), std::move(mockDcgmOpsUnique), nvvsCommon);
+    bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
+    for (unsigned int gpuId = 0; gpuId < 4; ++gpuId)
+    {
+        AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, gpuId, static_cast<int>(gpuId), {});
+    }
+    bg.SetDcgmRecorder(std::make_unique<ConcurrentTemperatureRecorder>());
+    mockCudaOps.cudaStubAllocateMemory    = true;
+    mockCudaOps.cudaEventElapsedTimeValue = 1.0F;
+    std::string const subTest             = PCIE_SUBTEST_P2P_BW_CONCURRENT_P2P_DISABLED;
+    bg.GetTestParams().SetSubTestDouble(subTest, PCIE_STR_INTS_PER_COPY, 1.0);
+    bg.GetTestParams().SetSubTestDouble(subTest, PCIE_STR_ITERATIONS, 256.0);
+
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    // The recorder exposes overheating only to a second worker, exercising worker polling and serialization.
+    CHECK(outputConcurrentPairsP2PBandwidthMatrix(&bg, mockCudaOps, false) == 0);
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature));
+    CHECK(bg_should_stop(&bg) == 1);
+    CHECK(bg.GetGpuResults(bg.GetPcieTestName()).at(2) == NVVS_RESULT_FAIL);
+    auto const errors = bg.GetErrors(bg.GetPcieTestName());
+    REQUIRE(errors.size() == 1);
+    CHECK(errors[0].GetCode() == DCGM_FR_TEMP_VIOLATION);
+    CHECK(errors[0].GetEntity().entityId == 2);
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "PcieMain records each P2P clique under its first GPU entity ID")
+{
+    GIVEN("three GPUs split into a two-GPU clique and a singleton")
+    {
+        auto entityInfo                         = MakePcieEntityListPtr(3, DcgmEntityStatusOk, 1);
+        entityInfo->entities[0].entity.entityId = 4;
+        entityInfo->entities[1].entity.entityId = 7;
+        entityInfo->entities[2].entity.entityId = 9;
+
+        TestBusGrind bg(static_cast<dcgmHandle_t>(42), std::move(mockDcgmOpsUnique), nvvsCommon);
+        bg.InitializeForEntityList(bg.GetPcieTestName(), *entityInfo);
+        AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 4, 0, {});
+        AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 7, 1, {});
+        AddPcieTestGpu(bg, *mockDcgmOps, mockCudaOps, 9, 2, {});
+        mockCudaOps.cudaDeviceCanAccessPeerHandler = [](int *canAccess, int device, int peerDevice) {
+            *canAccess = device == 0 && peerDevice == 1;
+            return cudaSuccess;
+        };
+        bg.test_broken_p2p    = false;
+        bg.test_pinned        = false;
+        bg.test_unpinned      = false;
+        bg.test_p2p_on        = false;
+        bg.test_p2p_off       = false;
+        bg.test_nvlink_status = false;
+        bg.check_errors       = false;
+        bg.test_1 = bg.test_2 = bg.test_3 = bg.test_4 = bg.test_5 = bg.test_6 = bg.test_7 = false;
+        bg.test_8 = bg.test_9 = bg.test_10 = bg.test_11 = bg.test_12 = bg.test_13 = bg.test_14 = false;
+
+        WHEN("the PCIe orchestration contract runs")
+        {
+            int const result = main_entry(&bg, *entityInfo, *mockDcgmOps, static_cast<dcgmHandle_t>(42), mockCudaOps);
+
+            THEN("the stats preserve the first GPU ID of both uneven cliques")
+            {
+                CHECK(result == 0);
+                auto const stats = GetSingleStringStats(bg);
+                SingleStringStats const expected {
+                    { { "p2p_cliques", "4" }, "4 7" },
+                    { { "p2p_cliques", "9" }, "9" },
+                };
+                CHECK(stats == expected);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(PciePluginTestFixture, "Pcie: ErrorThresholdForField reads the threshold declared for each field")
+{
+    struct DeclaredThreshold
+    {
+        std::string_view name;
+        char const *fieldIdName;
+        unsigned short fieldId;
+        double value;
+        double expected;
+        char const *system;
+        char const *severity;
+    };
+
+    constexpr std::array c_declared {
+        DeclaredThreshold { DcgmNs::ErrorThresholds::c_nvSwitchFatalError,
+                            "DCGM_FI_DEV_SXID_FATAL_ERROR",
+                            DCGM_FI_DEV_SXID_FATAL_ERROR,
+                            11,
+                            11,
+                            "nvswitch",
+                            "isolate" },
+        DeclaredThreshold { DcgmNs::ErrorThresholds::c_nvSwitchNonFatalError,
+                            "DCGM_FI_DEV_SXID_NON_FATAL_ERROR",
+                            DCGM_FI_DEV_SXID_NON_FATAL_ERROR,
+                            22,
+                            22,
+                            "nvswitch",
+                            "monitor" },
+        DeclaredThreshold { DcgmNs::ErrorThresholds::c_nvLinkRecoveryError,
+                            "DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL",
+                            DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_TOTAL,
+                            33,
+                            33,
+                            "nvlink",
+                            "isolate" },
+        DeclaredThreshold { DcgmNs::ErrorThresholds::c_nvLinkRxSymbolError,
+                            "DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL",
+                            DCGM_FI_DEV_NVLINK_RX_SYMBOL_ERROR_TOTAL,
+                            44,
+                            44,
+                            "nvlink",
+                            "isolate" },
+        DeclaredThreshold { DcgmNs::ErrorThresholds::c_volatileDbe,
+                            "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL",
+                            DCGM_FI_DEV_ECC_DBE_VOL_TOTAL,
+                            55,
+                            0,
+                            "memory",
+                            "isolate" },
+    };
+
+    GIVEN("a file that declares a threshold for one field")
+    {
+        auto const &declared = GENERATE_REF(from_range(c_declared));
+
+        CAPTURE(declared.name, declared.fieldId);
+
+        auto const thresholdsYaml = fmt::format("spec: dcgm-error-thresholds-v1\n"
+                                                "version: \"1.0\"\n"
+                                                "common_thresholds:\n"
+                                                "  {}:\n"
+                                                "    GT:\n"
+                                                "      value: {}\n"
+                                                "      field_id: {}\n"
+                                                "    metadata:\n"
+                                                "      system: {}\n"
+                                                "      severity: {}\n",
+                                                declared.name,
+                                                declared.value,
+                                                declared.fieldIdName,
+                                                declared.system,
+                                                declared.severity);
+
+        TempDir const thresholdsDir { TempDir::Random("dcgm-pcie-thresholds-") };
+        auto const thresholdsFile = TempFile::Fixed(thresholdsDir.Path() / "error_thresholds.yaml", thresholdsYaml);
+
+        REQUIRE(nvvsCommon.errorThresholds.Load(thresholdsFile.Path().string()) == DCGM_ST_OK);
+
+        WHEN("that field's threshold is looked up")
+        {
+            THEN("the declared threshold is returned, or zero when the checks do not read the field")
+            {
+                CHECK(ErrorThresholdForField(nvvsCommon, declared.fieldId) == declared.expected);
+            }
+        }
     }
 }

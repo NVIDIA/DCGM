@@ -15,6 +15,13 @@
  */
 
 #include "DcgmMnDiagManager.h"
+
+#include "MnDiagConnectionManager.h"
+#include "MnDiagNetworkUtils.h"
+#include "MnDiagProcessUtils.h"
+#include "MnDiagRemoteOps.hpp"
+#include "MnDiagSkuConfig.h"
+#include "MnDiagStateMachine.h"
 #include <DcgmBuildInfo.hpp>
 #include <DcgmLogging.h>
 #include <DcgmStringHelpers.h>
@@ -23,20 +30,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <optional>
-#include <pwd.h>
 #include <ranges>
 #include <span>
 #include <sstream>
 #include <thread>
-#include <unordered_set>
 
-#include <arpa/inet.h>
 #include <expected>
-#include <ifaddrs.h>
-#include <netinet/in.h>
 
 #include "DcgmCoreProxyAdapter.h"
 #include "DcgmResourceHandleAdapter.h"
@@ -44,150 +44,16 @@
 #include "MnDiagMpiRunnerAdapter.h"
 #include "MnDiagMpiRunnerFactory.h"
 #include "MnDiagStateMachineAdapter.h"
-#include "TcpSSHTunnelManagerAdapter.h"
-#include "UdsSSHTunnelManagerAdapter.h"
 
-namespace
-{
+using DcgmNs::MnDiag::BatchedFanOut;
+using DcgmNs::MnDiag::FanOutMultinodeRequest;
 
-std::unordered_set<std::string> getLocalIPv4Addresses()
-{
-    struct ifaddrs *ifaddr = nullptr;
-    struct ifaddrs *ifa    = nullptr;
-    char ip[INET_ADDRSTRLEN];
-    std::unordered_set<std::string> addresses;
-
-    if (getifaddrs(&ifaddr) == -1)
-    {
-        log_error("getifaddrs failed: {}", strerror(errno));
-        return addresses; // Return empty set on error
-    }
-
-    for (ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next)
-    {
-        if (ifa->ifa_addr == nullptr)
-            continue;
-
-        // Check if the interface is IPv4 and is UP
-        if (ifa->ifa_addr->sa_family == AF_INET && (ifa->ifa_flags & IFF_UP) && (ifa->ifa_flags & IFF_RUNNING)
-            && std::string(ifa->ifa_name) != "lo")
-        {
-            // Exclude loopback
-            struct sockaddr_in *addr = (struct sockaddr_in *)ifa->ifa_addr;
-            inet_ntop(AF_INET, &addr->sin_addr, ip, INET_ADDRSTRLEN);
-            addresses.insert(ip);
-            log_debug("Found local IPv4 address: {} on interface {}", ip, ifa->ifa_name);
-        }
-    }
-
-    freeifaddrs(ifaddr);
-    log_debug("Collected {} unique local IPv4 addresses", addresses.size());
-    return addresses;
-}
-
-std::expected<HostInfo, dcgmReturn_t> GetLocalHostInfo()
-{
-    HostInfo hostInfo;
-
-    std::array<char, HOST_NAME_MAX + 1> buffer {}; // guarantees NIL termination
-    if (gethostname(buffer.data(), buffer.size() - 1) == 0)
-    {
-        hostInfo.hostname = std::string(buffer.data());
-        std::string_view localHostName(buffer.data());
-        auto dotPos = localHostName.find('.');
-        if (dotPos != std::string_view::npos)
-        {
-            hostInfo.shortHostname = localHostName.substr(0, dotPos);
-        }
-    }
-    else
-    {
-        return std::unexpected(DCGM_ST_GENERIC_ERROR);
-    }
-
-    std::unordered_set<std::string> localIPv4Addresses = getLocalIPv4Addresses();
-    if (localIPv4Addresses.empty())
-    {
-        return std::unexpected(DCGM_ST_GENERIC_ERROR);
-    }
-
-    hostInfo.ipv4Addresses = std::move(localIPv4Addresses);
-    return hostInfo;
-}
-
-std::optional<std::string> GetUsernameFromUid(uid_t uid)
-{
-    auto *pwStruct = getpwuid(uid);
-    if (pwStruct)
-    {
-        return pwStruct->pw_name;
-    }
-    return std::nullopt;
-}
-
-/**
- * Executes a callable on each non-loopback connection in batches of at most @p batchSize concurrent threads.
- *
- * @param[in] connections  The hostname-to-ConnectionInfo map.
- * @param[in] batchSize    Maximum number of concurrent jthreads per batch.
- * @param[in] func         Callable invoked as func(hostname, connInfo) in each thread.
- * @param[in] anyFailure   Optional pointer to an atomic flag checked between batches. When non-null
- *                          and the pointed-to value is true after a batch completes, remaining batches
- *                          are skipped. Atomic because writers may be on threads outside this function's
- *                          own batches (e.g. a concurrent headNodeThread).
- */
-template <std::invocable<std::string const &, ConnectionInfo const &> Func>
-void BatchedFanOut(ConnectionMap const &connections,
-                   std::size_t batchSize,
-                   Func &&func,
-                   std::atomic<bool> const *anyFailure = nullptr)
-{
-    if (batchSize == 0)
-    {
-        log_error("BatchedFanOut called with batchSize=0");
-        return;
-    }
-
-    std::vector<std::pair<std::string, ConnectionInfo>> remoteHosts;
-    for (auto const &[hostname, connInfo] : connections)
-    {
-        if (!connInfo.isLoopback)
-        {
-            remoteHosts.emplace_back(hostname, connInfo);
-        }
-    }
-
-    for (std::size_t i = 0; i < remoteHosts.size(); i += batchSize)
-    {
-        if (anyFailure != nullptr && anyFailure->load(std::memory_order_relaxed))
-        {
-            log_warning("BatchedFanOut: early termination due to failure at batch starting at node {}/{}",
-                        i,
-                        remoteHosts.size());
-            break;
-        }
-
-        std::size_t const end = std::min(i + batchSize, remoteHosts.size());
-        std::vector<std::jthread> threads;
-        threads.reserve(end - i);
-
-        for (std::size_t j = i; j < end; ++j)
-        {
-            threads.emplace_back([&func, hostname = remoteHosts[j].first, connInfo = remoteHosts[j].second]() {
-                func(hostname, connInfo);
-            });
-        }
-    }
-}
-
-} // namespace
-
-DcgmMnDiagManager::DcgmMnDiagManager(dcgmCoreCallbacks_t &dcc, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+DcgmMnDiagManager::DcgmMnDiagManager(dcgmCoreCallbacks_t &dcc, DcgmNs::DcgmOpsAnyRef const &dcgmOps)
     : m_status(MnDiagStatus::READY)
     , m_currentNodeId(GenerateCurrentNodeId())
-    , m_dcgmOps(std::move(dcgmOps))
+    , m_dcgmOps(dcgmOps)
 {
-    auto localHostInfo = GetLocalHostInfo();
+    auto localHostInfo = DcgmNs::MnDiag::GetLocalHostInfo();
     if (!localHostInfo.has_value())
     {
         log_error("Failed to get local host info");
@@ -205,6 +71,8 @@ DcgmMnDiagManager::DcgmMnDiagManager(dcgmCoreCallbacks_t &dcc, DcgmNs::DcgmOpsAn
     m_coreProxy             = std::make_unique<DcgmCoreProxyAdapter>(dcc);
     m_resourceHandleFactory = std::make_unique<DcgmResourceHandleFactory>();
     m_mpiRunnerFactory      = std::make_unique<MnDiagMpiRunnerFactory>();
+    m_workloadFileOps       = std::make_unique<MnDiagDetail::MnDiagWorkloadFileOps>();
+    m_connectionManager     = std::make_unique<MnDiagConnectionManager>(m_dcgmOps, *m_coreProxy, m_localHostInfo);
 
     // Create and initialize the state machine with our callback methods
     m_stateMachine = std::make_unique<MnDiagStateMachineAdapter>(
@@ -224,12 +92,7 @@ DcgmMnDiagManager::DcgmMnDiagManager(dcgmCoreCallbacks_t &dcc, DcgmNs::DcgmOpsAn
     // Start the state machine
     m_stateMachine->Start();
 
-    // Supported SKUs - hardcoded - always lowercase
-    m_supportedSkus = {
-        "2941", // GB200 NVL
-        "31c2", // GB300 NVL-Bianca
-    };
-
+    m_supportedSkus = DcgmNs::MnDiag::LoadMnDiagAllowedSkus();
     LoadSupportedSkusFromEnv();
 }
 
@@ -240,6 +103,7 @@ DcgmMnDiagManager::~DcgmMnDiagManager()
     {
         m_stateMachine->Stop();
     }
+    RemoveWorkloadFile();
 }
 
 dcgmReturn_t DcgmMnDiagManager::DisconnectRemoteNodes()
@@ -255,7 +119,8 @@ dcgmReturn_t DcgmMnDiagManager::DisconnectRemoteNodes()
     }
 
     // Then clean up all connections
-    dcgmReturn_t cleanupResult = CleanupConnections();
+    dcgmReturn_t cleanupResult = m_connectionManager->CleanupConnections();
+    m_nodeInfo.clear();
     if (cleanupResult != DCGM_ST_OK)
     {
         log_error("Failed to cleanup connections: {}", errorString(cleanupResult));
@@ -274,12 +139,143 @@ dcgmReturn_t DcgmMnDiagManager::DisconnectRemoteNodes()
 
 dcgmReturn_t DcgmMnDiagManager::HandleRunHeadNode(dcgmRunMnDiag_t const &params,
                                                   uid_t effectiveUid,
-                                                  dcgmMnDiagResponse_t &response)
+                                                  dcgmMnDiagResponse_t &response,
+                                                  dcgm_connection_id_t connectionId)
 {
-    InitializeSSHTunnelManagers();
+    HeadNodeRunId runId;
+    {
+        std::lock_guard lock(m_headNodeRun.mutex);
+        if (m_headNodeRun.active)
+        {
+            log_info("Rejecting concurrent head-node diagnostic run");
+            return DCGM_ST_IN_USE;
+        }
+        runId = ++m_headNodeRun.lastId;
+        m_headNodeRun.active.emplace(runId, connectionId);
+    }
+    // Admission remains owned through terminal cleanup. Only this run clears its ID,
+    // which prevents an older owner from releasing admission held by a later run.
+    DcgmNs::Defer releaseAdmission([this, runId] {
+        {
+            std::lock_guard lock(m_headNodeRun.mutex);
+            if (m_headNodeRun.active && m_headNodeRun.active->id == runId)
+            {
+                m_headNodeRun.active.reset();
+            }
+        }
+        m_headNodeRun.completionCv.notify_all();
+    });
+
+    HeadNodeRunContext runContext;
+    m_connectionManager->InitializeSSHTunnelManagers();
+    runContext.phases.tunnelsInitialized = true;
     log_debug("SSH tunnel managers initialized");
 
-    return RunHeadNode(params, effectiveUid, response);
+    dcgmReturn_t const executionResult = RunHeadNode(params, effectiveUid, response, runId, runContext);
+    dcgmReturn_t const cleanupResult   = CleanupHeadNodeRun(runContext);
+    return executionResult != DCGM_ST_OK ? executionResult : cleanupResult;
+}
+
+std::expected<DcgmMnDiagManager::RunnerPublication, dcgmReturn_t> DcgmMnDiagManager::PublishHeadNodeRunner(
+    HeadNodeRunId runId,
+    MnDiagMpiRunnerBase *runner)
+{
+    MnDiagMpiRunnerBase *runnerToStop = nullptr;
+    {
+        std::lock_guard lock(m_headNodeRun.mutex);
+        if (!m_headNodeRun.active || m_headNodeRun.active->id != runId)
+        {
+            return RunnerPublication::RunNoLongerActive;
+        }
+
+        m_headNodeRun.active->runner = runner;
+        if (!m_headNodeRun.active->isCancellationRequested)
+        {
+            return RunnerPublication::Published;
+        }
+
+        m_headNodeRun.active->isRunnerStopRequestInFlight = true;
+        runnerToStop                                      = runner;
+    }
+
+    dcgmReturn_t const result = ForwardRunnerStopRequest(runId, runnerToStop);
+    if (result != DCGM_ST_OK)
+    {
+        log_error("Failed to stop runner after an earlier cancellation request: {}", errorString(result));
+        return std::unexpected(result);
+    }
+    return RunnerPublication::CancellationRequested;
+}
+
+void DcgmMnDiagManager::ClearHeadNodeRunner(HeadNodeRunId runId, MnDiagMpiRunnerBase *runner)
+{
+    std::unique_lock lock(m_headNodeRun.mutex);
+    if (m_headNodeRun.active && m_headNodeRun.active->id == runId && m_headNodeRun.active->runner == runner)
+    {
+        m_headNodeRun.runnerStopCv.wait(
+            lock, [this] { return !m_headNodeRun.active || !m_headNodeRun.active->isRunnerStopRequestInFlight; });
+        if (m_headNodeRun.active && m_headNodeRun.active->id == runId && m_headNodeRun.active->runner == runner)
+        {
+            m_headNodeRun.active->runner = nullptr;
+        }
+    }
+}
+
+dcgmReturn_t DcgmMnDiagManager::HandleClientDisconnect(dcgm_connection_id_t connectionId)
+{
+    HeadNodeRunId runId;
+    MnDiagMpiRunnerBase *runnerToStop = nullptr;
+    {
+        std::lock_guard lock(m_headNodeRun.mutex);
+        if (!m_headNodeRun.active || m_headNodeRun.active->connectionId != connectionId)
+        {
+            return DCGM_ST_OK;
+        }
+
+        runId        = m_headNodeRun.active->id;
+        runnerToStop = RequestHeadNodeRunCancellation(*m_headNodeRun.active);
+    }
+
+    dcgmReturn_t const result = runnerToStop != nullptr ? ForwardRunnerStopRequest(runId, runnerToStop) : DCGM_ST_OK;
+    if (result != DCGM_ST_OK)
+    {
+        log_error("Failed to request cancellation for disconnected client {}: {}", connectionId, errorString(result));
+    }
+    return result;
+}
+
+MnDiagMpiRunnerBase *DcgmMnDiagManager::RequestHeadNodeRunCancellation(ActiveHeadNodeRun &activeRun)
+{
+    if (activeRun.isCancellationRequested)
+    {
+        return nullptr;
+    }
+    activeRun.isCancellationRequested = true;
+    if (activeRun.runner == nullptr)
+    {
+        return nullptr;
+    }
+
+    activeRun.isRunnerStopRequestInFlight = true;
+    return activeRun.runner;
+}
+
+dcgmReturn_t DcgmMnDiagManager::ForwardRunnerStopRequest(HeadNodeRunId runId, MnDiagMpiRunnerBase *runner)
+{
+    dcgmReturn_t const result = runner->RequestStopMpiProcess();
+    {
+        std::lock_guard lock(m_headNodeRun.mutex);
+        if (m_headNodeRun.active && m_headNodeRun.active->id == runId && m_headNodeRun.active->runner == runner)
+        {
+            m_headNodeRun.active->isRunnerStopRequestInFlight = false;
+            if (result != DCGM_ST_OK)
+            {
+                m_headNodeRun.active->isCancellationRequested = false;
+            }
+        }
+    }
+    m_headNodeRun.runnerStopCv.notify_all();
+    return result;
 }
 
 std::expected<dcgmMultinodeTestType_t, dcgmReturn_t> GetTestTypeFromName(std::string_view testName)
@@ -301,15 +297,19 @@ std::expected<dcgmMultinodeTestType_t, dcgmReturn_t> GetTestTypeFromName(std::st
 
 dcgmReturn_t DcgmMnDiagManager::RunHeadNode(dcgmRunMnDiag_t const &params,
                                             uid_t effectiveUid,
-                                            dcgmMnDiagResponse_t &response)
+                                            dcgmMnDiagResponse_t &response,
+                                            HeadNodeRunId runId,
+                                            HeadNodeRunContext &runContext)
 {
-    log_debug("Checking if GPU devices are supported");
-    if (!AreDevicesSupported())
+    // 1. Validate GPU support
+    auto const skuSettings = GetLocalSkuSettings();
+    if (!skuSettings.has_value())
     {
         log_error("MnDiag is not supported on the current GPU devices");
         return DCGM_ST_NOT_SUPPORTED;
     }
 
+    // 2. Resolve and validate the test type
     auto testTypeResult = GetTestTypeFromName(params.testName);
     if (!testTypeResult.has_value())
     {
@@ -318,13 +318,14 @@ dcgmReturn_t DcgmMnDiagManager::RunHeadNode(dcgmRunMnDiag_t const &params,
     }
     dcgmMultinodeTestType_t const testType = testTypeResult.value();
     m_currentTestInfo.testType             = testType;
+    runContext.testType                    = testType;
 
+    // 3. Build the host list
     std::vector<std::string> hostList;
     for (int i = 0; i < DCGM_MNDIAG_MAX_NUM_HOSTS && params.hostList[i][0] != '\0'; i++)
     {
         hostList.emplace_back(params.hostList[i]);
     }
-
     if (hostList.size() > DCGM_MN_DIAG_RESPONSE_HOSTS_MAX)
     {
         log_error(
@@ -334,64 +335,90 @@ dcgmReturn_t DcgmMnDiagManager::RunHeadNode(dcgmRunMnDiag_t const &params,
 
     log_debug("Starting multi-node diagnostic on {} hosts", hostList.size());
 
-    // First connect to all remote nodes, save connections in m_connections
-    dcgmReturn_t result = ConnectRemoteNodes(hostList, effectiveUid);
+    // 4. Connect to remote nodes
+    dcgmReturn_t result = m_connectionManager->ConnectRemoteNodes(hostList, effectiveUid);
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to connect to remote nodes");
         return result;
     }
+    runContext.phases.connectionsEstablished = true;
 
-    // Then authorize all connections
+    // 5. Authorize remote connections
     result = AuthorizeRemoteConnections(testType);
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to authorize remote connections");
-        DisconnectRemoteNodes();
         return result;
     }
 
-    // Get dcgm and driver versions from all remote nodes
+    // 6. Collect node metadata
     result = GetNodeInfo(testType);
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to get node info from remote nodes");
-        DisconnectRemoteNodes();
         return result;
     }
 
-    // If all resource checks passed, reserve resources
+    // 7. Reserve resources on all nodes
     result = ReserveRemoteResources(testType);
     if (result != DCGM_ST_OK)
     {
         log_error("Resource reservation failed");
-        DisconnectRemoteNodes();
         return result;
     }
+    runContext.phases.resourcesReserved = true;
 
-    // Create a runner for the requested test type
-    auto mpiRunner = m_mpiRunnerFactory->CreateMpiRunner(*m_coreProxy, testType, effectiveUid);
+    // 8. Create runner, broadcast parameters, launch and monitor the test
+    auto mpiRunner
+        = m_mpiRunnerFactory->CreateMpiRunner(*m_coreProxy, testType, effectiveUid, skuSettings->ubergemmBin);
     if (!mpiRunner)
     {
         log_error("Factory could not create a runner for test type {}", static_cast<int>(testType));
-        StopHeadNode();
         return DCGM_ST_BADPARAM;
     }
 
+    return LaunchAndMonitorTest(params, effectiveUid, response, runId, testType, mpiRunner);
+}
+
+dcgmReturn_t DcgmMnDiagManager::LaunchAndMonitorTest(dcgmRunMnDiag_t const &params,
+                                                     uid_t effectiveUid,
+                                                     dcgmMnDiagResponse_t &response,
+                                                     HeadNodeRunId runId,
+                                                     dcgmMultinodeTestType_t testType,
+                                                     std::unique_ptr<MnDiagMpiRunnerBase> &mpiRunner)
+{
+    auto const runnerPublication = PublishHeadNodeRunner(runId, mpiRunner.get());
+    DcgmNs::Defer clearRunner([this, runId, runner = mpiRunner.get()] { ClearHeadNodeRunner(runId, runner); });
+    if (!runnerPublication.has_value())
+    {
+        return runnerPublication.error();
+    }
+    switch (*runnerPublication)
+    {
+        case RunnerPublication::Published:
+            break;
+        case RunnerPublication::CancellationRequested:
+            return DCGM_ST_CHILD_SIGNAL_RECEIVED;
+        case RunnerPublication::RunNoLongerActive:
+            log_error("Head-node run {} was no longer active when its runner was published", runId);
+            return DCGM_ST_GENERIC_ERROR;
+    }
+
     std::string testBinaryPath;
-    result = mpiRunner->GetTestBinaryPath(testBinaryPath);
+    dcgmReturn_t result = mpiRunner->GetTestBinaryPath(testBinaryPath);
     if (testBinaryPath.empty() || result != DCGM_ST_OK)
     {
         log_error("Failed to get test binary path");
-        StopHeadNode();
         return DCGM_ST_INIT_ERROR;
     }
 
     m_currentTestInfo = {
-        .testType       = testType,
-        .testName       = params.testName,
-        .testBinaryPath = testBinaryPath,
-        .testPrefix     = std::string(mpiRunner->GetTestPrefix()),
+        .testType         = testType,
+        .testName         = params.testName,
+        .testBinaryPath   = testBinaryPath,
+        .testPrefix       = std::string(mpiRunner->GetTestPrefix()),
+        .startupAllowance = mpiRunner->GetStartupAllowance(),
     };
 
     // Get the test run time from the mpi runner
@@ -399,24 +426,29 @@ dcgmReturn_t DcgmMnDiagManager::RunHeadNode(dcgmRunMnDiag_t const &params,
     if (!testRunTimeResult.has_value())
     {
         log_error("Invalid time_to_run in run params: {}", errorString(testRunTimeResult.error()));
-        StopHeadNode();
         return testRunTimeResult.error();
     }
     unsigned int const timeToRunSeconds
         = static_cast<unsigned int>(std::chrono::duration_cast<std::chrono::seconds>(*testRunTimeResult).count());
 
-    result = BroadcastRunParametersToRemoteNodes(params, timeToRunSeconds);
+    // The workload must be prepared before the broadcast so that every node holds
+    // the file at the path ConstructMpiCommand passes to the test binary.
+    auto workload = mpiRunner->PrepareWorkload(params);
+    if (!workload.has_value())
+    {
+        log_error("Failed to prepare the test workload: {}", errorString(workload.error()));
+        return workload.error();
+    }
+
+    result = BroadcastRunParametersToRemoteNodes(params, timeToRunSeconds, *workload, effectiveUid);
     if (result != DCGM_ST_OK)
     {
         log_error("Failed to broadcast parameters to remote nodes");
-        StopHeadNode();
         return result;
     }
 
     if (testType == dcgmMultinodeTestType_t::mnnvbandwidth && IsGpuPairMode(params))
     {
-        // Pair mode keeps every node reserved while the runner owns the sequential MPI child lifecycle.
-        // Skip the normal single-process launch and GPU process-detection path below.
         auto batchResult             = mpiRunner->RunBatch(params, m_nodeInfo, response, *testRunTimeResult);
         dcgmReturn_t executionResult = DCGM_ST_OK;
         if (!batchResult.has_value())
@@ -426,27 +458,22 @@ dcgmReturn_t DcgmMnDiagManager::RunHeadNode(dcgmRunMnDiag_t const &params,
             response           = {};
             response.version   = version;
         }
-
-        dcgmReturn_t const cleanupResult = StopHeadNode();
-        return executionResult != DCGM_ST_OK ? executionResult : cleanupResult;
+        return executionResult;
     }
 
     // Redirect MPI output to files
     DcgmNs::Utils::LogPaths logPaths = DcgmNs::Utils::GetLogFilePath(mpiRunner->GetLogFilePrefix());
 
-    // Generate the MPI command directly from the dcgmRunMnDiag_t struct
     auto commandResult = mpiRunner->ConstructMpiCommand(&params);
     if (!commandResult.has_value())
     {
         log_error("Failed to construct MPI command: {}", errorString(commandResult.error()));
-        StopHeadNode();
         return commandResult.error();
     }
     log_debug("Generated MPI command: {}", mpiRunner->GetLastCommand());
 
     mpiRunner->SetLogFileNames(std::make_pair(logPaths.stdoutFileName.string(), logPaths.stderrFileName.string()));
 
-    // Set the output callback without the response struct - we'll pass it directly in ProcessAndGetMpiOutput
     mpiRunner->SetOutputCallback([&mpiRunner](int fd, void *responseStruct, nodeInfoMap_t const &nodeInfo) {
         return mpiRunner->MnDiagOutputCallback(fd, responseStruct, nodeInfo);
     });
@@ -455,335 +482,230 @@ dcgmReturn_t DcgmMnDiagManager::RunHeadNode(dcgmRunMnDiag_t const &params,
     result = mpiRunner->LaunchMpiProcess();
     if (result != DCGM_ST_OK)
     {
-        log_error("Failed to launch MPI process");
-        StopHeadNode();
+        auto const mpiPid = mpiRunner->GetMpiProcessPid();
+        if (mpiPid.has_value())
+        {
+            dcgmReturn_t const destroyResult = mpiRunner->StopMpiProcess();
+            PopulateMpiFailureResponseStruct(mpiRunner.get(), response, *mpiPid, logPaths);
+            if (destroyResult != DCGM_ST_OK)
+            {
+                log_error("Failed to destroy MPI process {} after interrupted launch: {}",
+                          *mpiPid,
+                          errorString(destroyResult));
+                if (result == DCGM_ST_CHILD_SIGNAL_RECEIVED)
+                {
+                    return destroyResult;
+                }
+            }
+        }
+
+        if (result == DCGM_ST_CHILD_SIGNAL_RECEIVED)
+        {
+            log_info("MPI process launch was interrupted by cancellation");
+        }
+        else
+        {
+            log_error("Failed to launch MPI process: {}", errorString(result));
+        }
         return result;
     }
 
-    // Get the PID of the MPI process
+    auto finalizeMpiRunner = [&mpiRunner](dcgmReturn_t executionResult) {
+        dcgmReturn_t const cleanupResult = mpiRunner->StopMpiProcess();
+        if (cleanupResult != DCGM_ST_OK)
+        {
+            log_error("Failed to destroy MPI process during terminal run cleanup: {}", errorString(cleanupResult));
+        }
+        return executionResult != DCGM_ST_OK ? executionResult : cleanupResult;
+    };
+
     std::optional<pid_t> mpiPID = mpiRunner->GetMpiProcessPid();
     if (!mpiPID.has_value())
     {
         log_error("Failed to get valid MPI process PID");
-        StopHeadNode();
-        return DCGM_ST_CHILD_SPAWN_FAILED;
+        return finalizeMpiRunner(DCGM_ST_CHILD_SPAWN_FAILED);
     }
 
     log_debug("Started MPI diagnostic process with PID: {}", *mpiPID);
 
-    // Wait for all nodes (head + workers) to detect MPI processes running on GPUs
-    // Each node uses nvidia-smi detection with retry logic to handle the startup delay
-    // All nodes are checked in parallel to minimize total detection time
-    DcgmMutex resultMutex(0);
-    std::vector<std::pair<std::string, dcgmReturn_t>> results;
+    // Detect MPI processes on all nodes in parallel
     std::atomic<bool> anyFailure { false };
-
-    // Head node detection result storage
     dcgm_mndiag_msg_resource_t headNodeMsg {};
+    dcgmReturn_t fanOutResult = DCGM_ST_OK;
 
     {
-        // Head node detection runs in parallel with all batched remote requests
-        std::jthread headNodeThread([this, &headNodeMsg, &resultMutex, &results, &anyFailure]() {
+        std::jthread headNodeThread([this, &headNodeMsg, &anyFailure]() {
             HandleDetectProcess((dcgm_module_command_header_t *)&headNodeMsg);
-
-            bool const success      = (headNodeMsg.resource.response == MnDiagStatus::RUNNING);
-            dcgmReturn_t const code = success ? DCGM_ST_OK : DCGM_ST_CHILD_SPAWN_FAILED;
-
+            if (headNodeMsg.resource.response != MnDiagStatus::RUNNING)
             {
-                DcgmLockGuard lg(&resultMutex);
-                results.emplace_back(m_localHostInfo.hostname, code);
-                if (!success)
-                {
-                    anyFailure.store(true, std::memory_order_relaxed);
-                }
-            }
-
-            if (!success)
-            {
+                anyFailure.store(true, std::memory_order_relaxed);
                 log_error("No MPI process running on head node");
             }
         });
 
-        BatchedFanOut(
-            m_connections,
+        fanOutResult = FanOutMultinodeRequest(
+            m_connectionManager->GetConnections(),
+            m_dcgmOps,
             c_maxConcurrentHostRequests,
-            [this, &resultMutex, &results, &anyFailure](std::string const &hostname, ConnectionInfo const &connInfo) {
-                dcgmMultinodeRequest_t request {};
-                request.version                         = dcgmMultinodeRequest_version;
-                request.testType                        = m_currentTestInfo.testType;
-                request.requestType                     = MnDiagRequestType::DetectProcess;
+            m_currentTestInfo.testType,
+            MnDiagRequestType::DetectProcess,
+            [this](std::string const &, dcgmMultinodeRequest_t &request) {
                 request.requestData.resource.headNodeId = m_currentNodeId;
                 request.requestData.resource.response   = MnDiagStatus::UNKNOWN;
-
-                dcgmReturn_t threadResult = m_dcgmOps->dcgmMultinodeRequest(connInfo.handle, &request);
-
-                {
-                    DcgmLockGuard lg(&resultMutex);
-                    results.emplace_back(hostname, threadResult);
-                    if (threadResult != DCGM_ST_OK || request.requestData.resource.response != MnDiagStatus::RUNNING)
-                    {
-                        anyFailure.store(true, std::memory_order_relaxed);
-                    }
-                }
-                // Log errors for failed messages
-                if (threadResult != DCGM_ST_OK)
+            },
+            [](std::string const &hostname, dcgmMultinodeRequest_t &request, dcgmReturn_t rpcResult) -> dcgmReturn_t {
+                if (rpcResult != DCGM_ST_OK)
                 {
                     log_error("Failed to send detect process message to remote node {}. Return: ({}): {}",
                               hostname,
-                              std::to_underlying(threadResult),
-                              errorString(threadResult));
+                              std::to_underlying(rpcResult),
+                              errorString(rpcResult));
+                    return rpcResult;
                 }
-                else if (request.requestData.resource.response != MnDiagStatus::RUNNING)
+                if (request.requestData.resource.response != MnDiagStatus::RUNNING)
                 {
                     log_error("No MPI process running on remote node {}", hostname);
+                    return DCGM_ST_CHILD_SPAWN_FAILED;
                 }
+                return DCGM_ST_OK;
             },
+            DCGM_ST_CHILD_SPAWN_FAILED,
             &anyFailure);
-
-        // headNodeThread joins when going out of scope
     }
 
-    // Check if any failures occurred (head or worker nodes)
     if (anyFailure.load(std::memory_order_relaxed))
     {
         PopulateMpiFailureResponseStruct(mpiRunner.get(), response, *mpiPID, logPaths);
-        StopHeadNode();
-
-        // Return first error found in results (head node will be first if it failed)
-        for (auto const &[hostname, result] : results)
+        if (headNodeMsg.resource.response != MnDiagStatus::RUNNING)
         {
-            if (result != DCGM_ST_OK)
-            {
-                return result;
-            }
+            return finalizeMpiRunner(DCGM_ST_CHILD_SPAWN_FAILED);
         }
-        return DCGM_ST_CHILD_SPAWN_FAILED; // Default error for detection failure
+        return finalizeMpiRunner(fanOutResult);
     }
-    // Block and wait for the MPI process to complete
+
+    // Wait for the MPI process to complete
     log_debug("Waiting for MPI process with PID {} to complete...", *mpiPID);
+    dcgmReturn_t waitResult = mpiRunner->Wait();
 
-    dcgmReturn_t waitResult = mpiRunner->Wait(); // using default timeoutSec -1, wait till the process finishes
-
-    // No matter what is returned form Wait, we need to populate the response structure
     PopulateMpiFailureResponseStruct(mpiRunner.get(), response, *mpiPID, logPaths);
 
     if (waitResult != DCGM_ST_OK)
     {
         log_error("Failed to wait for MPI process with PID {}: {}", *mpiPID, errorString(waitResult));
-        StopHeadNode();
-        return waitResult;
+        return finalizeMpiRunner(waitResult);
     }
 
-    // Release resources and clean up
-    StopHeadNode();
+    return finalizeMpiRunner(DCGM_ST_OK);
+}
 
-    return DCGM_ST_OK;
+dcgmReturn_t DcgmMnDiagManager::WaitForReadyState()
+{
+    dcgmMutexReturn_t waitResult;
+    {
+        DcgmLockGuard lock(&m_resourceMutex);
+        waitResult = m_resourceMutex.CondWait(
+            m_statusCV, MnDiagConstants::MAX_WAIT_MS.count(), [this]() { return m_status == MnDiagStatus::READY; });
+    }
+    if (waitResult == DCGM_MUTEX_ST_OK)
+    {
+        return DCGM_ST_OK;
+    }
+    if (waitResult == DCGM_MUTEX_ST_TIMEOUT)
+    {
+        log_error("State machine did not stabilize to READY within {}ms", MnDiagConstants::MAX_WAIT_MS.count());
+        return DCGM_ST_TIMEOUT;
+    }
+
+    log_error("Error waiting for state machine to stabilize: {}", waitResult);
+    return DCGM_ST_GENERIC_ERROR;
+}
+
+dcgmReturn_t DcgmMnDiagManager::CleanupHeadNodeRun(HeadNodeRunContext const &runContext)
+{
+    dcgmReturn_t finalResult = DCGM_ST_OK;
+    // Cleanup is best-effort: preserve the first error while completing every phase
+    // acquired by this run so admission can always be released.
+    auto recordError = [&finalResult](dcgmReturn_t result) {
+        if (result != DCGM_ST_OK && finalResult == DCGM_ST_OK)
+        {
+            finalResult = result;
+        }
+    };
+
+    bool runnerStillActive;
+    {
+        std::lock_guard lock(m_headNodeRun.mutex);
+        runnerStillActive = m_headNodeRun.active && m_headNodeRun.active->runner != nullptr;
+    }
+    if (runnerStillActive)
+    {
+        log_error("Head-node runner is still active at terminal cleanup");
+        recordError(DCGM_ST_GENERIC_ERROR);
+    }
+
+    if (runContext.phases.resourcesReserved && runContext.testType.has_value())
+    {
+        recordError(ReleaseRemoteResources(*runContext.testType));
+        recordError(WaitForReadyState());
+    }
+
+    if (runContext.phases.connectionsEstablished)
+    {
+        // Authorization follows connection setup and may partially succeed, so always attempt revocation.
+        recordError(DisconnectRemoteNodes());
+    }
+
+    if (runContext.phases.tunnelsInitialized)
+    {
+        m_connectionManager->ResetSSHTunnelManagers();
+        DcgmNs::Common::ProcessUtils::ReapOrphanedSshProcesses();
+    }
+
+    return finalResult;
 }
 
 /****************************************************************************/
 dcgmReturn_t DcgmMnDiagManager::StopHeadNode()
 {
-    dcgmReturn_t finalResult = DCGM_ST_OK;
-
-    // Release resources first - this calls NotifyDiagnosticFinished()
-    dcgmReturn_t releaseResult = ReleaseRemoteResources(m_currentTestInfo.testType);
-    if (releaseResult != DCGM_ST_OK)
+    dcgmReturn_t requestResult        = DCGM_ST_OK;
+    bool completed                    = true;
+    MnDiagMpiRunnerBase *runnerToStop = nullptr;
     {
-        log_error("Failed to release remote resources: {}", errorString(releaseResult));
-        finalResult = releaseResult; // Remember first error
+        std::unique_lock lock(m_headNodeRun.mutex);
+        if (!m_headNodeRun.active)
+        {
+            return DCGM_ST_OK;
+        }
+
+        HeadNodeRunId const runId = m_headNodeRun.active->id;
+        runnerToStop              = RequestHeadNodeRunCancellation(*m_headNodeRun.active);
+        lock.unlock();
+        if (runnerToStop != nullptr)
+        {
+            requestResult = ForwardRunnerStopRequest(runId, runnerToStop);
+        }
+        lock.lock();
+        // coverity[atomicity] `runId` is a scalar copy, not an alias to protected lifecycle state.
+        completed = m_headNodeRun.completionCv.wait_for(lock, MnDiagConstants::MAX_WAIT_MS, [this, runId] {
+            return !m_headNodeRun.active || m_headNodeRun.active->id != runId;
+        });
     }
 
-    // IMPORTANT: Wait for state machine to fully transition to WAITING/READY state
-    // This prevents race conditions with the next run
-    log_debug("Waiting for state machine to stabilize to READY state");
-
-    // Use condition variable to wait for READY status
-    auto startTime = std::chrono::steady_clock::now();
-
-    bool stateStabilized = false;
+    if (requestResult != DCGM_ST_OK)
     {
-        // Acquire lock for CondWait
-        DcgmLockGuard lg(&m_resourceMutex);
-
-        dcgmMutexReturn_t waitResult = m_resourceMutex.CondWait(
-            m_statusCV, MnDiagConstants::MAX_WAIT_MS.count(), [this]() { return m_status == MnDiagStatus::READY; });
-
-        auto elapsed   = std::chrono::steady_clock::now() - startTime;
-        auto elapsedMS = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
-
-        if (waitResult == DCGM_MUTEX_ST_OK)
-        {
-            stateStabilized = true;
-            log_debug("State machine stabilized to READY state after {}ms", elapsedMS);
-        }
-        else if (waitResult == DCGM_MUTEX_ST_TIMEOUT)
-        {
-            log_error("State machine did not stabilize to WAITING/READY within {}ms timeout",
-                      MnDiagConstants::MAX_WAIT_MS.count());
-            if (finalResult == DCGM_ST_OK)
-            {
-                finalResult = DCGM_ST_TIMEOUT;
-            }
-        }
-        else
-        {
-            log_error("Error waiting for state machine to stabilize: {}", waitResult);
-            if (finalResult == DCGM_ST_OK)
-            {
-                finalResult = DCGM_ST_GENERIC_ERROR;
-            }
-        }
-    } // Release lock after CondWait
-
-    // Now proceed with connection cleanup
-    dcgmReturn_t disconnectResult = DisconnectRemoteNodes();
-    if (disconnectResult != DCGM_ST_OK)
-    {
-        log_error("Failed to disconnect remote nodes: {}", errorString(disconnectResult));
-        if (finalResult == DCGM_ST_OK)
-            finalResult = disconnectResult;
+        log_error("Failed to request explicit head-node run cancellation: {}", errorString(requestResult));
     }
-
-    // Reset SSH tunnel managers
-    log_debug("Before resetting SSH tunnel managers");
-    m_tcpSSHTunnelManager.reset();
-    m_udsSSHTunnelManager.reset();
-    log_debug("SSH tunnel managers reset");
-
-    // Reap any orphaned SSH processes
-    ReapOrphanedSshProcesses();
-
-    // Reset ChildProcessManager - critical for system stability
-    dcgmReturn_t resetResult = m_coreProxy->ChildProcessManagerReset();
-    if (resetResult != DCGM_ST_OK)
+    if (!completed)
     {
-        log_error("Failed to reset ChildProcessManager: {}", errorString(resetResult));
-        if (finalResult == DCGM_ST_OK)
-        {
-            finalResult = resetResult;
-        }
+        log_error("Head-node run cleanup did not complete within {}ms", MnDiagConstants::MAX_WAIT_MS.count());
+        return DCGM_ST_TIMEOUT;
     }
-    else
-    {
-        log_debug("Successfully reset ChildProcessManager");
-    }
-
-    // Additional safety: Small delay to ensure kernel-level process cleanup
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    log_debug("StopHeadNode completed, state machine stabilized: {}", stateStabilized);
-
-    return finalResult; // Let caller decide how to handle partial cleanup failures
-}
-
-dcgmReturn_t DcgmMnDiagManager::ConnectRemoteNodes(std::vector<std::string> const &hostList, uid_t effectiveUid)
-{
-    // Get the username from the effective UID
-    {
-        std::optional<std::string> username;
-        username = GetUsernameFromUid(effectiveUid);
-        if (!username.has_value())
-        {
-            log_error("Failed to get username for uid: {}, error: {}", effectiveUid, strerror(errno));
-            return DCGM_ST_NO_PERMISSION;
-        }
-    }
-    // Parse all connection parameters once and validate for duplicates
-    std::vector<ConnectionParams> allConnectionParams;
-    std::unordered_set<std::string> uniqueHosts;
-
-    for (auto const &host : hostList)
-    {
-        try
-        {
-            ConnectionParams params = ParseConnectionParams(host, effectiveUid);
-
-            if (!uniqueHosts.insert(params.hostname).second)
-            {
-                log_error("Duplicate host found in input list: {}", host);
-                return DCGM_ST_BADPARAM;
-            }
-
-            allConnectionParams.push_back(std::move(params));
-        }
-        catch (std::exception const &e)
-        {
-            log_error("Failed to parse connection parameters for host {}: {}", host, e.what());
-            return DCGM_ST_BADPARAM;
-        }
-    }
-    // Handle loopback entries first, collect remote params for batched connect
-    std::vector<ConnectionParams> remoteParams;
-    for (auto const &params : allConnectionParams)
-    {
-        if (IsLoopback(params.hostname))
-        {
-            m_connections[params.hostname] = ConnectionInfo {
-                .handle = 0, .remotePort = 0, .isLoopback = true, .uid = effectiveUid, .remoteSocketPath = ""
-            };
-        }
-        else
-        {
-            remoteParams.push_back(params);
-        }
-    }
-
-    // Batch-connect remote nodes with mutex-protected m_connections writes
-    DcgmMutex connMutex(0);
-    std::atomic<bool> anyFailure { false };
-    dcgmReturn_t firstError = DCGM_ST_OK;
-
-    for (std::size_t i = 0; i < remoteParams.size(); i += c_maxConcurrentHostRequests)
-    {
-        std::size_t const end = std::min(i + c_maxConcurrentHostRequests, remoteParams.size());
-
-        {
-            std::vector<std::jthread> threads;
-            threads.reserve(end - i);
-
-            for (std::size_t j = i; j < end; ++j)
-            {
-                threads.emplace_back([this, params = remoteParams[j], &connMutex, &anyFailure, &firstError]() {
-                    auto result = ConnectSingleNode(params);
-
-                    if (result.has_value())
-                    {
-                        DcgmLockGuard lg(&connMutex);
-                        m_connections[params.hostname] = std::move(*result);
-                    }
-                    else
-                    {
-                        log_error(
-                            "Failed to connect to remote node {}: {}", params.hostname, errorString(result.error()));
-                        DcgmLockGuard lg(&connMutex);
-                        if (!anyFailure.load(std::memory_order_relaxed))
-                        {
-                            firstError = result.error();
-                        }
-                        anyFailure.store(true, std::memory_order_relaxed);
-                    }
-                });
-            }
-        } // threads join here before anyFailure is checked
-
-        if (anyFailure.load(std::memory_order_relaxed))
-        {
-            CleanupConnections();
-            return firstError;
-        }
-    }
-
-    return DCGM_ST_OK;
+    return requestResult;
 }
 
 dcgmReturn_t DcgmMnDiagManager::ReserveRemoteResources(dcgmMultinodeTestType_t testType)
 {
-    // First set all remote nodes to RESERVED status
-    DcgmMutex resultMutex(0);
-    std::vector<std::pair<std::string, dcgmReturn_t>> results;
-    std::atomic<bool> anyFailure { false };
-
     // Handle the head node first
-    // Directly call the reserve resources function on the head node
     dcgm_mndiag_msg_resource_t dummyMsgOnHeadNode {};
     HandleReserveResources((dcgm_module_command_header_t *)&dummyMsgOnHeadNode);
     if (dummyMsgOnHeadNode.resource.response != MnDiagStatus::RESERVED)
@@ -792,55 +714,38 @@ dcgmReturn_t DcgmMnDiagManager::ReserveRemoteResources(dcgmMultinodeTestType_t t
         return DCGM_ST_IN_USE;
     }
 
-
-    BatchedFanOut(
-        m_connections,
+    dcgmReturn_t const fanOutResult = FanOutMultinodeRequest(
+        m_connectionManager->GetConnections(),
+        m_dcgmOps,
         c_maxConcurrentHostRequests,
-        [this, testType, &resultMutex, &results, &anyFailure](std::string const &hostname,
-                                                              ConnectionInfo const &connInfo) {
-            dcgmMultinodeRequest_t request {};
-            request.version                         = dcgmMultinodeRequest_version;
-            request.testType                        = testType;
-            request.requestType                     = MnDiagRequestType::ReserveResources;
+        testType,
+        MnDiagRequestType::ReserveResources,
+        [this](std::string const &, dcgmMultinodeRequest_t &request) {
             request.requestData.resource.headNodeId = m_currentNodeId;
             request.requestData.resource.response   = MnDiagStatus::UNKNOWN;
-
-            dcgmReturn_t threadResult = m_dcgmOps->dcgmMultinodeRequest(connInfo.handle, &request);
-            {
-                DcgmLockGuard lg(&resultMutex);
-                results.emplace_back(hostname, threadResult);
-                if (threadResult != DCGM_ST_OK || request.requestData.resource.response != MnDiagStatus::RESERVED)
-                {
-                    anyFailure.store(true, std::memory_order_relaxed);
-                }
-            }
-            // Log errors for failed messages
-            if (threadResult != DCGM_ST_OK)
+        },
+        [](std::string const &hostname, dcgmMultinodeRequest_t &request, dcgmReturn_t rpcResult) -> dcgmReturn_t {
+            if (rpcResult != DCGM_ST_OK)
             {
                 log_error("Failed to send reserve resources message to remote node {}. Return: ({}): {}",
                           hostname,
-                          std::to_underlying(threadResult),
-                          errorString(threadResult));
+                          std::to_underlying(rpcResult),
+                          errorString(rpcResult));
+                return rpcResult;
             }
-            else if (request.requestData.resource.response != MnDiagStatus::RESERVED)
+            if (request.requestData.resource.response != MnDiagStatus::RESERVED)
             {
                 log_error("Failed to set remote node {} status to RESERVED", hostname);
+                return DCGM_ST_IN_USE;
             }
+            return DCGM_ST_OK;
         },
-        &anyFailure);
+        DCGM_ST_IN_USE);
 
-    // Check if any failures occurred
-    if (anyFailure.load(std::memory_order_relaxed))
+    if (fanOutResult != DCGM_ST_OK)
     {
         ReleaseRemoteResources(testType);
-        for (auto const &[hostname, result] : results)
-        {
-            if (result != DCGM_ST_OK)
-            {
-                return result;
-            }
-        }
-        return DCGM_ST_IN_USE; // Default error if specific error code not found
+        return fanOutResult;
     }
 
     return DCGM_ST_OK;
@@ -848,68 +753,34 @@ dcgmReturn_t DcgmMnDiagManager::ReserveRemoteResources(dcgmMultinodeTestType_t t
 
 dcgmReturn_t DcgmMnDiagManager::ReleaseRemoteResources(dcgmMultinodeTestType_t testType)
 {
-    DcgmMutex resultMutex(0);
-    std::vector<std::pair<std::string, dcgmReturn_t>> results;
-    std::atomic<bool> anyFailure { false };
-
-    BatchedFanOut(
-        m_connections,
+    dcgmReturn_t finalResult = FanOutMultinodeRequest(
+        m_connectionManager->GetConnections(),
+        m_dcgmOps,
         c_maxConcurrentHostRequests,
-        [this, testType, &resultMutex, &results, &anyFailure](std::string const &hostname,
-                                                              ConnectionInfo const &connInfo) {
-            dcgmMultinodeRequest_t request {};
-            request.version                         = dcgmMultinodeRequest_version;
-            request.testType                        = testType;
-            request.requestType                     = MnDiagRequestType::ReleaseResources;
+        testType,
+        MnDiagRequestType::ReleaseResources,
+        [this](std::string const &, dcgmMultinodeRequest_t &request) {
             request.requestData.resource.headNodeId = m_currentNodeId;
             request.requestData.resource.response   = MnDiagStatus::UNKNOWN;
-
-            dcgmReturn_t threadResult = m_dcgmOps->dcgmMultinodeRequest(connInfo.handle, &request);
-
-            {
-                DcgmLockGuard lg(&resultMutex);
-                results.emplace_back(hostname, threadResult);
-                if (threadResult != DCGM_ST_OK || request.requestData.resource.response != MnDiagStatus::READY)
-                {
-                    anyFailure.store(true, std::memory_order_relaxed);
-                }
-            }
-            // Log errors for failed messages
-            if (threadResult != DCGM_ST_OK)
+        },
+        [](std::string const &hostname, dcgmMultinodeRequest_t &request, dcgmReturn_t rpcResult) -> dcgmReturn_t {
+            if (rpcResult != DCGM_ST_OK)
             {
                 log_error("Failed to send release resources message to remote node {}. Return: ({}): {}",
                           hostname,
-                          std::to_underlying(threadResult),
-                          errorString(threadResult));
+                          std::to_underlying(rpcResult),
+                          errorString(rpcResult));
+                return rpcResult;
             }
-            else if (request.requestData.resource.response != MnDiagStatus::READY)
+            if (request.requestData.resource.response != MnDiagStatus::READY)
             {
                 log_error("Failed to release resources on remote node {}", hostname);
+                return DCGM_ST_GENERIC_ERROR;
             }
-        },
-        &anyFailure);
-
-    dcgmReturn_t finalResult = DCGM_ST_OK;
-
-    // Preserve the first remote failure, but continue with head-node cleanup.
-    if (anyFailure.load(std::memory_order_relaxed))
-    {
-        for (auto const &[hostname, result] : results)
-        {
-            if (result != DCGM_ST_OK)
-            {
-                finalResult = result;
-                break;
-            }
-        }
-        if (finalResult == DCGM_ST_OK)
-        {
-            finalResult = DCGM_ST_GENERIC_ERROR;
-        }
-    }
+            return DCGM_ST_OK;
+        });
 
     // Always handle the head node, even when a remote release failed.
-    // Directly call the release resources function on the head node
     dcgm_mndiag_msg_resource_t dummyMsgOnHeadNode {};
     HandleReleaseResources(reinterpret_cast<dcgm_module_command_header_t *>(&dummyMsgOnHeadNode));
     if (dummyMsgOnHeadNode.resource.response != MnDiagStatus::READY)
@@ -926,12 +797,7 @@ dcgmReturn_t DcgmMnDiagManager::ReleaseRemoteResources(dcgmMultinodeTestType_t t
 
 dcgmReturn_t DcgmMnDiagManager::GetNodeInfo(dcgmMultinodeTestType_t testType)
 {
-    DcgmMutex resultMutex(0);
-    std::vector<std::pair<std::string, dcgmReturn_t>> results;
-    results.reserve(m_connections.size());
-    std::atomic<bool> anyFailure { false };
     // Handle the head node first
-    // Directly call the reserve resources function on the head node
     dcgm_mndiag_msg_node_info_t dummyMsgOnHeadNode {};
     dummyMsgOnHeadNode.header.version = dcgm_mndiag_msg_node_info_version;
     if (auto ret = HandleGetNodeInfo((dcgm_module_command_header_t *)&dummyMsgOnHeadNode); ret != DCGM_ST_OK)
@@ -945,14 +811,15 @@ dcgmReturn_t DcgmMnDiagManager::GetNodeInfo(dcgmMultinodeTestType_t testType)
     }
 
     nodeInfo_t localNodeInfo;
-    localNodeInfo.dcgmVersion   = dummyMsgOnHeadNode.nodeInfo.dcgmVersion;
-    localNodeInfo.driverVersion = dummyMsgOnHeadNode.nodeInfo.driverVersion;
+    localNodeInfo.dcgmVersion      = dummyMsgOnHeadNode.nodeInfo.dcgmVersion;
+    localNodeInfo.driverVersion    = dummyMsgOnHeadNode.nodeInfo.driverVersion;
+    localNodeInfo.reportedHostname = dummyMsgOnHeadNode.nodeInfo.hostname;
     for (auto const &gpu : std::span(dummyMsgOnHeadNode.nodeInfo.gpus, dummyMsgOnHeadNode.nodeInfo.numGpus))
     {
         localNodeInfo.gpus.emplace_back(nodeInfo_t::GpuInfo { .gpuId = gpu.gpuId, .uuid = gpu.uuid });
     }
     // Handle loopback entries synchronously before launching remote threads
-    for (auto const &[hostname, connInfo] : m_connections)
+    for (auto const &[hostname, connInfo] : m_connectionManager->GetConnections())
     {
         if (connInfo.isLoopback)
         {
@@ -967,78 +834,52 @@ dcgmReturn_t DcgmMnDiagManager::GetNodeInfo(dcgmMultinodeTestType_t testType)
         }
     }
 
-    BatchedFanOut(
-        m_connections,
-        c_maxConcurrentHostRequests,
-        [this, testType, &resultMutex, &results, &anyFailure](std::string const &hostname,
-                                                              ConnectionInfo const &connInfo) {
-            dcgmMultinodeRequest_t request {};
-            request.version     = dcgmMultinodeRequest_version;
-            request.testType    = testType;
-            request.requestType = MnDiagRequestType::GetNodeInfo;
+    // Protects m_nodeInfo writes across worker threads. The result callback
+    // runs without the helper's internal mutex, so callers that touch shared
+    // state must supply their own synchronization.
+    DcgmMutex nodeInfoMutex(0);
 
-            dcgmReturn_t threadResult = m_dcgmOps->dcgmMultinodeRequest(connInfo.handle, &request);
-            // Log errors for failed messages
-            if (threadResult != DCGM_ST_OK)
+    return FanOutMultinodeRequest(
+        m_connectionManager->GetConnections(),
+        m_dcgmOps,
+        c_maxConcurrentHostRequests,
+        testType,
+        MnDiagRequestType::GetNodeInfo,
+        [](std::string const &, dcgmMultinodeRequest_t &) {},
+        [this, &nodeInfoMutex](
+            std::string const &hostname, dcgmMultinodeRequest_t &request, dcgmReturn_t rpcResult) -> dcgmReturn_t {
+            if (rpcResult != DCGM_ST_OK)
             {
                 log_error("Failed to send get node info message to remote node {}. Return: ({}): {}",
                           hostname,
-                          std::to_underlying(threadResult),
-                          errorString(threadResult));
+                          std::to_underlying(rpcResult),
+                          errorString(rpcResult));
+                return rpcResult;
             }
-            else
+            if (request.requestData.nodeInfo.numGpus > std::size(request.requestData.nodeInfo.gpus))
             {
-                if (request.requestData.nodeInfo.numGpus > std::size(request.requestData.nodeInfo.gpus))
-                {
-                    threadResult = DCGM_ST_BADPARAM;
-                }
-                else
-                {
-                    log_debug("Adding version info for host {}: dcgmVersion - {}, driverVersion - {}",
-                              hostname,
-                              request.requestData.nodeInfo.dcgmVersion,
-                              request.requestData.nodeInfo.driverVersion);
-                }
+                return DCGM_ST_BADPARAM;
             }
-            auto resultEntry = std::make_pair(hostname, threadResult);
+            log_debug("Adding version info for host {}: dcgmVersion - {}, driverVersion - {}",
+                      hostname,
+                      request.requestData.nodeInfo.dcgmVersion,
+                      request.requestData.nodeInfo.driverVersion);
             {
-                DcgmLockGuard lg(&resultMutex);
-                results.emplace_back(std::move(resultEntry));
-                if (threadResult != DCGM_ST_OK)
+                DcgmLockGuard lg(&nodeInfoMutex);
+                auto &nodeInfo            = m_nodeInfo[hostname];
+                nodeInfo.dcgmVersion      = request.requestData.nodeInfo.dcgmVersion;
+                nodeInfo.driverVersion    = request.requestData.nodeInfo.driverVersion;
+                nodeInfo.mpiNodeName      = hostname;
+                nodeInfo.reportedHostname = request.requestData.nodeInfo.hostname;
+                nodeInfo.gpus.clear();
+                for (auto const &gpu :
+                     std::span(request.requestData.nodeInfo.gpus, request.requestData.nodeInfo.numGpus))
                 {
-                    anyFailure.store(true, std::memory_order_relaxed);
-                }
-                else
-                {
-                    auto &nodeInfo         = m_nodeInfo[hostname];
-                    nodeInfo.dcgmVersion   = request.requestData.nodeInfo.dcgmVersion;
-                    nodeInfo.driverVersion = request.requestData.nodeInfo.driverVersion;
-                    nodeInfo.mpiNodeName   = hostname;
-                    nodeInfo.gpus.clear();
-                    for (auto const &gpu :
-                         std::span(request.requestData.nodeInfo.gpus, request.requestData.nodeInfo.numGpus))
-                    {
-                        nodeInfo.gpus.emplace_back(nodeInfo_t::GpuInfo { .gpuId = gpu.gpuId, .uuid = gpu.uuid });
-                    }
+                    nodeInfo.gpus.emplace_back(nodeInfo_t::GpuInfo { .gpuId = gpu.gpuId, .uuid = gpu.uuid });
                 }
             }
-        },
-        &anyFailure);
-
-    // Check if any failures occurred
-    if (anyFailure.load(std::memory_order_relaxed))
-    {
-        for (auto const &[hostname, result] : results)
-        {
-            if (result != DCGM_ST_OK)
-            {
-                return result;
-            }
-        }
-        return DCGM_ST_GENERIC_ERROR; // Default error if specific error code not found
-    }
-
-    return DCGM_ST_OK;
+            return DCGM_ST_OK;
+        });
 }
 
 dcgmReturn_t DcgmMnDiagManager::HandleGetNodeInfo(dcgm_module_command_header_t *moduleCommand)
@@ -1046,11 +887,13 @@ dcgmReturn_t DcgmMnDiagManager::HandleGetNodeInfo(dcgm_module_command_header_t *
     // Cast to our new struct type
     dcgm_mndiag_msg_node_info_t *nodeInfoMsg = std::bit_cast<dcgm_mndiag_msg_node_info_t *>(moduleCommand);
 
-    if (nodeInfoMsg->header.version != dcgm_mndiag_msg_node_info_version2)
+    if (nodeInfoMsg->header.version != dcgm_mndiag_msg_node_info_version3)
     {
         log_error("Unsupported node info message version: {}", nodeInfoMsg->header.version);
         return DCGM_ST_VER_MISMATCH;
     }
+
+    SafeCopyTo(nodeInfoMsg->nodeInfo.hostname, m_localHostInfo.hostname.c_str());
 
     auto dcgmVersion = std::string(DcgmNs::DcgmBuildInfo().GetVersion());
     SafeCopyTo(nodeInfoMsg->nodeInfo.dcgmVersion, dcgmVersion.c_str());
@@ -1124,6 +967,7 @@ dcgmReturn_t DcgmMnDiagManager::HandleReleaseResources(dcgm_module_command_heade
 
     // Notify the state machine that the diagnostic is finished
     m_stateMachine->NotifyDiagnosticFinished();
+    RemoveWorkloadFile();
 
     // Set the response to the status
     resourceMsg->resource.response = MnDiagStatus::READY;
@@ -1183,11 +1027,13 @@ dcgmReturn_t DcgmMnDiagManager::HandleBroadcastRunParameters(dcgm_module_command
     dcgm_mndiag_msg_run_params_t *paramMsg = std::bit_cast<dcgm_mndiag_msg_run_params_t *>(moduleCommand);
 
     // Version incompatibility is not supported between the head node and the remote nodes
-    if (paramMsg->header.version != dcgm_mndiag_msg_run_params_version2)
+    if (paramMsg->header.version != dcgm_mndiag_msg_run_params_version3)
     {
         log_error("Unsupported version of broadcast run parameters message: {}", paramMsg->header.version);
         return DCGM_ST_VER_MISMATCH;
     }
+
+    RemoveWorkloadFile();
 
     log_debug("Handling broadcast parameters request from head node {}, current node ID - {}",
               paramMsg->runParams.headNodeId,
@@ -1226,8 +1072,19 @@ dcgmReturn_t DcgmMnDiagManager::HandleBroadcastRunParameters(dcgm_module_command
     {
         log_debug("No time_to_run parameter specified, using default: {} seconds", timeout.count());
     }
+
+    auto startupAllowance = std::chrono::seconds(paramMsg->runParams.startupAllowanceSeconds);
+    if (startupAllowance.count() == 0)
+    {
+        startupAllowance = MnDiagStateMachine::TimeoutValues::DEFAULT_STARTUP_ALLOWANCE_SEC;
+        log_debug("No startup allowance in message, using default: {} seconds", startupAllowance.count());
+    }
+    else
+    {
+        log_debug("Using startup allowance from message: {} seconds", startupAllowance.count());
+    }
     // Pair children are runner-owned, so keep the state machine in RESERVED for the complete batch budget.
-    m_stateMachine->SetProcessExecutionTimeout(timeout, IsGpuPairMode(paramMsg->runParams.runMnDiag));
+    m_stateMachine->SetProcessExecutionTimeout(timeout, startupAllowance, IsGpuPairMode(paramMsg->runParams.runMnDiag));
 
     // Set the expected test binary path in the state machine
     if (paramMsg->runParams.testBinaryPath[0] == '\0')
@@ -1242,6 +1099,35 @@ dcgmReturn_t DcgmMnDiagManager::HandleBroadcastRunParameters(dcgm_module_command
                   paramMsg->runParams.testBinaryPath,
                   static_cast<unsigned int>(m_currentNodeId));
         m_stateMachine->SetExpectedBinaryPath(paramMsg->runParams.testBinaryPath);
+    }
+
+    auto const &runParams = paramMsg->runParams;
+    if (runParams.workloadFileName[0] != '\0')
+    {
+        auto const fileNameLength = strnlen(runParams.workloadFileName, sizeof(runParams.workloadFileName));
+        auto const userNameLength = strnlen(runParams.sessionUserName, sizeof(runParams.sessionUserName));
+        if (fileNameLength == sizeof(runParams.workloadFileName) || userNameLength == sizeof(runParams.sessionUserName)
+            || runParams.workloadSize > sizeof(runParams.workloadContent))
+        {
+            log_error("Rejecting malformed workload in broadcast run parameters (size {})", runParams.workloadSize);
+            return DCGM_ST_BADPARAM;
+        }
+
+        auto written
+            = MnDiagDetail::WriteMnDiagWorkloadFile(std::string_view(runParams.sessionUserName, userNameLength),
+                                                    std::string_view(runParams.workloadFileName, fileNameLength),
+                                                    std::string_view(runParams.workloadContent, runParams.workloadSize),
+                                                    *m_workloadFileOps);
+        if (!written.has_value())
+        {
+            return written.error();
+        }
+        log_debug(
+            "Recorded workload file {} on node {}", written->string(), static_cast<unsigned int>(m_currentNodeId));
+        std::list<std::filesystem::path> recorded;
+        recorded.push_back(std::move(*written));
+        std::lock_guard lock(m_workloadFileMutex);
+        m_workloadFilePaths.splice(m_workloadFilePaths.end(), recorded);
     }
 
     log_debug("Successfully processed broadcast parameters");
@@ -1390,8 +1276,34 @@ dcgmReturn_t DcgmMnDiagManager::ReleaseResources()
 {
     // This is the callback used by the StateMachine
     m_resourceHandle.reset();
+    RemoveWorkloadFile();
     SetStatus(MnDiagStatus::READY);
     return DCGM_ST_OK;
+}
+
+void DcgmMnDiagManager::RemoveWorkloadFile()
+{
+    std::list<std::filesystem::path> pending;
+    {
+        std::lock_guard lock(m_workloadFileMutex);
+        pending.swap(m_workloadFilePaths);
+    }
+    pending.remove_if([this](std::filesystem::path const &path) {
+        if (MnDiagDetail::RemoveMnDiagWorkloadFile(path, *m_workloadFileOps))
+        {
+            log_debug("Removed workload file {}", path.string());
+            return true;
+        }
+        log_error(
+            "Failed to remove workload file {}, keeping it for a later retry: {}", path.string(), strerror(errno));
+        return false;
+    });
+    if (pending.empty())
+    {
+        return;
+    }
+    std::lock_guard lock(m_workloadFileMutex);
+    m_workloadFilePaths.splice(m_workloadFilePaths.begin(), pending);
 }
 
 void DcgmMnDiagManager::SetStatus(MnDiagStatus status)
@@ -1404,93 +1316,86 @@ void DcgmMnDiagManager::SetStatus(MnDiagStatus status)
     m_statusCV.notify_all();
 }
 
+void DcgmMnDiagManager::SetCurrentTestInfo(TestInfo testInfo)
+{
+    m_currentTestInfo = std::move(testInfo);
+}
+
 MnDiagStatus DcgmMnDiagManager::GetStatus()
 {
     DcgmLockGuard lg(&m_resourceMutex);
     return m_status;
 }
 
-dcgmReturn_t DcgmMnDiagManager::ExtractHostnameAndPort(std::string const &host,
-                                                       std::string &hostname,
-                                                       uint16_t &port,
-                                                       std::string &socketPath)
+void DcgmMnDiagManager::SetConnectionManager(std::unique_ptr<MnDiagConnectionManagerBase> connectionManager)
 {
-    hostname   = "";
-    port       = 0;
-    socketPath = "";
-
-    if (host.empty())
-    {
-        log_error("Empty host string provided");
-        return DCGM_ST_BADPARAM;
-    }
-
-    auto equalPos = host.find('=');
-    std::string hostPart;
-
-    if (equalPos != std::string::npos)
-    {
-        hostPart = host.substr(0, equalPos);
-
-        if (hostPart.empty())
-        {
-            log_error("Missing hostname before GPU list in: {}", host);
-            return DCGM_ST_BADPARAM;
-        }
-    }
-    else
-    {
-        hostPart = host;
-    }
-
-    auto colonPos = hostPart.find(':');
-    if (colonPos != std::string::npos)
-    {
-        hostname = hostPart.substr(0, colonPos);
-
-        if (hostname.empty())
-        {
-            log_error("Empty hostname before colon in: {}", host);
-            return DCGM_ST_BADPARAM;
-        }
-
-        std::string remainder = hostPart.substr(colonPos + 1);
-
-        if (remainder.starts_with(DCGM_UNIX_SOCKET_PREFIX))
-        {
-            // Store only the path part after the unix:// prefix
-            socketPath = remainder.substr(std::string(DCGM_UNIX_SOCKET_PREFIX).length());
-            return DCGM_ST_OK;
-        }
-        else
-        {
-            try
-            {
-                int portNum = DcgmNs::strictStrToInt(remainder);
-                if (portNum < 0 || portNum > 65535)
-                {
-                    log_error("Port number out of range (0-65535) in host: {}", host);
-                    return DCGM_ST_BADPARAM;
-                }
-                port = static_cast<uint16_t>(portNum);
-            }
-            catch (std::exception const &ex)
-            {
-                log_error("Invalid port number in host string: {}, error: {}", host, ex.what());
-                return DCGM_ST_BADPARAM;
-            }
-        }
-    }
-    else
-    {
-        hostname = std::move(hostPart);
-        port     = DCGM_HE_PORT_NUMBER; // Use default port
-    }
-
-    return DCGM_ST_OK;
+    m_connectionManager = std::move(connectionManager);
 }
 
-bool DcgmMnDiagManager::AreDevicesSupported()
+void DcgmMnDiagManager::SetStateMachine(std::unique_ptr<MnDiagStateMachineBase> stateMachine)
+{
+    m_stateMachine = std::move(stateMachine);
+}
+
+void DcgmMnDiagManager::SetCoreProxy(std::unique_ptr<DcgmCoreProxyBase> coreProxy)
+{
+    m_coreProxy = std::move(coreProxy);
+}
+
+void DcgmMnDiagManager::SetResourceHandleFactory(std::unique_ptr<DcgmResourceHandleFactoryBase> factory)
+{
+    m_resourceHandleFactory = std::move(factory);
+}
+
+void DcgmMnDiagManager::SetMpiRunnerFactory(std::unique_ptr<MnDiagMpiRunnerFactoryBase> factory)
+{
+    m_mpiRunnerFactory = std::move(factory);
+}
+
+void DcgmMnDiagManager::SetWorkloadFileOps(std::unique_ptr<MnDiagDetail::MnDiagWorkloadFileOpsBase> ops)
+{
+    m_workloadFileOps = std::move(ops);
+}
+
+void DcgmMnDiagManager::SetProcessDetectionParams(std::chrono::seconds timeout, std::chrono::milliseconds retryInterval)
+{
+    m_processDetectionTimeout       = timeout;
+    m_processDetectionRetryInterval = retryInterval;
+}
+
+nodeInfoMap_t const &DcgmMnDiagManager::GetNodeInfoMap() const
+{
+    return m_nodeInfo;
+}
+
+MnDiagMpiRunnerFactoryBase *DcgmMnDiagManager::GetMpiRunnerFactory()
+{
+    return m_mpiRunnerFactory.get();
+}
+
+DcgmCoreProxyBase *DcgmMnDiagManager::GetCoreProxy()
+{
+    return m_coreProxy.get();
+}
+
+MnDiagConnectionManagerBase *DcgmMnDiagManager::GetConnectionManager()
+{
+    return m_connectionManager.get();
+}
+
+bool DcgmMnDiagManager::HasResourceHandle() const
+{
+    return m_resourceHandle != nullptr;
+}
+
+std::function<void(MnDiagStatus)> DcgmMnDiagManager::MakeStatusCallback()
+{
+    return [this](MnDiagStatus status) {
+        SetStatus(status);
+    };
+}
+
+std::optional<DcgmNs::MnDiag::MnDiagSkuSettings> DcgmMnDiagManager::GetLocalSkuSettings()
 {
     std::vector<unsigned int> gpuIds;
     std::vector<dcgmcm_gpu_info_cached_t> gpuInfo;
@@ -1500,27 +1405,27 @@ bool DcgmMnDiagManager::AreDevicesSupported()
     if (ret != DCGM_ST_OK)
     {
         log_error("Failed to get GPU IDs");
-        return false;
+        return std::nullopt;
     }
 
     ret = m_coreProxy->GetAllGpuInfo(gpuInfo);
     if (ret != DCGM_ST_OK)
     {
         log_error("Failed to get GPU info");
-        return false;
+        return std::nullopt;
     }
 
     if (gpuIds.empty() || gpuInfo.empty())
     {
         log_error("No GPUs found or no GPU info found");
-        return false;
+        return std::nullopt;
     }
 
     bool areAllSameSku = m_coreProxy->AreAllGpuIdsSameSku(gpuIds);
     if (!areAllSameSku)
     {
         log_error("All GPUs must be the same SKU");
-        return false;
+        return std::nullopt;
     }
 
     // Check if first GPU is supported by looking into the SKU list, all other gpus are of same SKU
@@ -1531,7 +1436,7 @@ bool DcgmMnDiagManager::AreDevicesSupported()
     if (it == gpuInfo.end())
     {
         log_error("No GPU info found for GPU ID {}", gpuId);
-        return false;
+        return std::nullopt;
     }
 
     std::stringstream ss;
@@ -1547,21 +1452,19 @@ bool DcgmMnDiagManager::AreDevicesSupported()
     std::string ssid = ss.str();
     std::ranges::transform(ssid, ssid.begin(), ::tolower);
 
-    if (m_supportedSkus.contains(deviceId + ssid))
+    if (auto const skuIt = m_supportedSkus.find(deviceId + ssid); skuIt != m_supportedSkus.end())
     {
         log_debug("Device {} ({}{}) is supported", gpuId, deviceId, ssid);
+        return skuIt->second;
     }
-    else if (m_supportedSkus.contains(deviceId))
+    if (auto const skuIt = m_supportedSkus.find(deviceId); skuIt != m_supportedSkus.end())
     {
         log_debug("Device {} ({}) is supported", gpuId, deviceId);
-    }
-    else
-    {
-        log_error("Device {} ({}{}) is not supported", gpuId, deviceId, ssid);
-        return false;
+        return skuIt->second;
     }
 
-    return true;
+    log_error("Device {} ({}{}) is not supported", gpuId, deviceId, ssid);
+    return std::nullopt;
 }
 
 void DcgmMnDiagManager::LoadSupportedSkusFromEnv()
@@ -1578,65 +1481,74 @@ void DcgmMnDiagManager::LoadSupportedSkusFromEnv()
             if (!sku.empty())
             {
                 std::ranges::transform(sku, sku.begin(), ::tolower);
-                m_supportedSkus.insert(sku);
+                m_supportedSkus.try_emplace(sku);
             }
         }
         log_info("Overriding supported SKUs from environment: {}", envSkus);
     }
 }
 
-std::unordered_set<std::string> DcgmMnDiagManager::GetSupportedSkus()
+std::unordered_map<std::string, DcgmNs::MnDiag::MnDiagSkuSettings> DcgmMnDiagManager::GetSupportedSkus()
 {
     return m_supportedSkus;
 }
 
-bool DcgmMnDiagManager::IsLoopback(std::string_view host)
-{
-    // Basic string matches for common loopback representations
-    if (host.starts_with("localhost") || host.starts_with("127.") || // Covers all 127.0.0.0/8 IPv4 loopback range
-        host == "::1" || host.starts_with("0:0:0:0:0:0:0:1"))
-    {
-        return true;
-    }
-
-    // Check hostname and short hostname
-    if (host == m_localHostInfo.hostname || host == m_localHostInfo.shortHostname)
-    {
-        log_debug("Found loopback match for host {} against hostname {} or shortHostname {}",
-                  host,
-                  m_localHostInfo.hostname,
-                  m_localHostInfo.shortHostname);
-        return true;
-    }
-
-    // Check all local IPv4 addresses using efficient contains() lookup
-    if (m_localHostInfo.ipv4Addresses.contains(std::string(host)))
-    {
-        log_debug("Found loopback match for host {} in local IPv4 addresses", host);
-        return true;
-    }
-
-    return false;
-}
-
 dcgmReturn_t DcgmMnDiagManager::BroadcastRunParametersToRemoteNodes(dcgmRunMnDiag_t const &params,
-                                                                    unsigned int timeToRunSeconds)
+                                                                    unsigned int timeToRunSeconds,
+                                                                    std::optional<MnDiagWorkload> const &workload,
+                                                                    std::optional<uid_t> sessionUid)
 {
-    DcgmMutex resultMutex(0);
-    std::vector<std::pair<std::string, dcgmReturn_t>> results;
-    std::atomic<bool> anyFailure { false };
+    if (workload.has_value()
+        && (workload->fileName.size() >= DCGM_MAX_STR_LENGTH
+            || workload->content.size() > DCGM_MNDIAG_MAX_WORKLOAD_SIZE))
+    {
+        log_error("Workload {} ({} bytes) does not fit in the broadcast run parameters",
+                  workload->fileName,
+                  workload->content.size());
+        return DCGM_ST_BADPARAM;
+    }
+    uid_t const workloadOwner = sessionUid.value_or(m_workloadFileOps->GetProcessEuid());
+    std::optional<std::string> workloadOwnerName;
+    if (workload.has_value())
+    {
+        workloadOwnerName = m_workloadFileOps->GetUserName(workloadOwner);
+        if (!workloadOwnerName.has_value())
+        {
+            log_error(
+                "Workload {} owner UID {} has no local account on the head node", workload->fileName, workloadOwner);
+            return DCGM_ST_NO_PERMISSION;
+        }
+        if (workloadOwnerName->size() >= DCGM_MAX_STR_LENGTH)
+        {
+            log_error("Workload {} owner user name '{}' does not fit in the broadcast run parameters",
+                      workload->fileName,
+                      *workloadOwnerName);
+            return DCGM_ST_BADPARAM;
+        }
+    }
+    auto const fillWorkload = [&workload, &workloadOwnerName](dcgmMultinodeRunParams_v3 &runParams) {
+        if (workload.has_value())
+        {
+            SafeCopyTo(runParams.sessionUserName, workloadOwnerName->c_str());
+            SafeCopyTo(runParams.workloadFileName, workload->fileName.c_str());
+            runParams.workloadSize = static_cast<unsigned int>(workload->content.size());
+            memcpy(runParams.workloadContent, workload->content.data(), workload->content.size());
+        }
+    };
 
     // Handle the head node first (local processing)
-    // Create a dummy message for local processing
     dcgm_mndiag_msg_run_params_t dummyMsgOnHeadNode {};
-    dummyMsgOnHeadNode.header.version             = dcgm_mndiag_msg_run_params_version2;
+    dummyMsgOnHeadNode.header.version             = dcgm_mndiag_msg_run_params_version3;
     dummyMsgOnHeadNode.header.length              = sizeof(dummyMsgOnHeadNode);
     dummyMsgOnHeadNode.runParams.headNodeId       = m_currentNodeId;
     dummyMsgOnHeadNode.runParams.timeToRunSeconds = timeToRunSeconds;
+    dummyMsgOnHeadNode.runParams.startupAllowanceSeconds
+        = static_cast<unsigned int>(m_currentTestInfo.startupAllowance.count());
     memcpy(&dummyMsgOnHeadNode.runParams.runMnDiag, &params, sizeof(dcgmRunMnDiag_v2));
 
     SafeCopyTo(dummyMsgOnHeadNode.runParams.testBinaryPath, m_currentTestInfo.testBinaryPath.c_str());
     SafeCopyTo(dummyMsgOnHeadNode.runParams.testPrefix, m_currentTestInfo.testPrefix.c_str());
+    fillWorkload(dummyMsgOnHeadNode.runParams);
 
     auto headResult = HandleBroadcastRunParameters((dcgm_module_command_header_t *)&dummyMsgOnHeadNode);
     if (headResult != DCGM_ST_OK)
@@ -1645,223 +1557,40 @@ dcgmReturn_t DcgmMnDiagManager::BroadcastRunParametersToRemoteNodes(dcgmRunMnDia
         return headResult;
     }
 
-    BatchedFanOut(
-        m_connections,
+    dcgmReturn_t const fanOutResult = FanOutMultinodeRequest(
+        m_connectionManager->GetConnections(),
+        m_dcgmOps,
         c_maxConcurrentHostRequests,
-        [this, &params, timeToRunSeconds, &resultMutex, &results, &anyFailure](std::string const &hostname,
-                                                                               ConnectionInfo const &connInfo) {
-            dcgmMultinodeRequest_t request {};
-            request.version                                = dcgmMultinodeRequest_version;
-            request.testType                               = m_currentTestInfo.testType;
-            request.requestType                            = MnDiagRequestType::BroadcastRunParameters;
+        m_currentTestInfo.testType,
+        MnDiagRequestType::BroadcastRunParameters,
+        [this, &params, timeToRunSeconds, &fillWorkload](std::string const &, dcgmMultinodeRequest_t &request) {
             request.requestData.runParams.headNodeId       = m_currentNodeId;
             request.requestData.runParams.timeToRunSeconds = timeToRunSeconds;
+            request.requestData.runParams.startupAllowanceSeconds
+                = static_cast<unsigned int>(m_currentTestInfo.startupAllowance.count());
             memcpy(&request.requestData.runParams.runMnDiag, &params, sizeof(dcgmRunMnDiag_v2));
             SafeCopyTo(request.requestData.runParams.testBinaryPath, m_currentTestInfo.testBinaryPath.c_str());
             SafeCopyTo(request.requestData.runParams.testPrefix, m_currentTestInfo.testPrefix.c_str());
-
-            dcgmReturn_t threadResult = m_dcgmOps->dcgmMultinodeRequest(connInfo.handle, &request);
-
-            {
-                DcgmLockGuard lg(&resultMutex);
-                results.emplace_back(hostname, threadResult);
-                if (threadResult != DCGM_ST_OK)
-                {
-                    anyFailure.store(true, std::memory_order_relaxed);
-                }
-            }
-
-            // Log errors for failed messages
-            if (threadResult != DCGM_ST_OK)
+            fillWorkload(request.requestData.runParams);
+        },
+        [](std::string const &hostname, dcgmMultinodeRequest_t &, dcgmReturn_t rpcResult) -> dcgmReturn_t {
+            if (rpcResult != DCGM_ST_OK)
             {
                 log_error("Failed to broadcast parameters to remote node {}. Return: ({}): {}",
                           hostname,
-                          std::to_underlying(threadResult),
-                          errorString(threadResult));
+                          std::to_underlying(rpcResult),
+                          errorString(rpcResult));
+                return rpcResult;
             }
-            else
-            {
-                log_debug("Successfully broadcast parameters to remote node {}", hostname);
-            }
-        },
-        &anyFailure);
+            log_debug("Successfully broadcast parameters to remote node {}", hostname);
+            return DCGM_ST_OK;
+        });
 
-    // Check if any failures occurred
-    if (anyFailure.load(std::memory_order_relaxed))
+    if (fanOutResult == DCGM_ST_OK)
     {
-        for (auto const &[hostname, result] : results)
-        {
-            if (result != DCGM_ST_OK)
-            {
-                return result;
-            }
-        }
-        return DCGM_ST_GENERIC_ERROR; // Default error if specific error code not found
+        log_info("Successfully broadcast parameters to all remote nodes");
     }
-
-    log_info("Successfully broadcast parameters to all remote nodes");
-    return DCGM_ST_OK;
-}
-
-/****************************************************************************/
-void DcgmMnDiagManager::ReapOrphanedSshProcesses()
-{
-    log_debug("Checking for orphaned SSH processes...");
-
-    // First, identify potential SSH zombie processes by examining /proc
-    std::vector<pid_t> sshZombies = FindSshZombieProcesses();
-
-    if (sshZombies.empty())
-    {
-        log_debug("No SSH zombie processes found");
-        return;
-    }
-
-    log_debug("Found {} potential SSH zombie processes", sshZombies.size());
-
-    int status;
-    int reaped = 0;
-
-    // Try to reap each identified SSH zombie process
-    for (pid_t pid : sshZombies)
-    {
-        pid_t result = waitpid(pid, &status, WNOHANG);
-        if (result == pid)
-        {
-            reaped++;
-            if (WIFEXITED(status))
-            {
-                log_debug("Reaped SSH zombie process PID {} (exit code: {})", pid, WEXITSTATUS(status));
-            }
-            else if (WIFSIGNALED(status))
-            {
-                log_debug("Reaped SSH zombie process PID {} (killed by signal: {})", pid, WTERMSIG(status));
-            }
-            else
-            {
-                log_debug("Reaped SSH zombie process PID {} (unknown exit reason)", pid);
-            }
-        }
-        else if (result == 0)
-        {
-            log_debug("SSH process PID {} is still running (not a zombie)", pid);
-        }
-        else if (result == -1)
-        {
-            if (errno == ECHILD)
-            {
-                log_debug("SSH process PID {} already reaped by another process", pid);
-            }
-            else
-            {
-                log_warning("Error trying to reap SSH process PID {}: {} ({})", pid, strerror(errno), errno);
-            }
-        }
-    }
-
-    if (reaped > 0)
-    {
-        log_info("Successfully reaped {} orphaned SSH processes", reaped);
-    }
-    else
-    {
-        log_debug("No SSH zombie processes were reaped");
-    }
-}
-
-/****************************************************************************/
-std::vector<pid_t> DcgmMnDiagManager::FindSshZombieProcesses(std::filesystem::path const &procPath)
-{
-    std::vector<pid_t> sshZombies;
-
-    try
-    {
-        // Look for zombie processes with "ssh" in their command line
-        // and whose parent is our process (nv-hostengine)
-        pid_t ourPid = getpid();
-
-        for (auto const &entry : std::filesystem::directory_iterator(procPath))
-        {
-            if (!entry.is_directory())
-                continue;
-
-            std::string pidStr = entry.path().filename().string();
-            if (!std::all_of(pidStr.begin(), pidStr.end(), ::isdigit))
-                continue;
-
-            pid_t pid = std::stoi(pidStr);
-            if (pid <= 1)
-                continue; // Skip init and kernel threads
-
-            // Check if this process is a zombie
-            std::string statPath = entry.path() / "stat";
-            std::ifstream statFile(statPath);
-            if (!statFile.is_open())
-                continue;
-
-            std::string line;
-            if (!std::getline(statFile, line))
-                continue;
-
-            // Parse /proc/PID/stat format: pid (comm) state ppid ...
-            std::istringstream iss(line);
-            std::string pidField, comm, state, ppidField;
-
-            if (!(iss >> pidField >> comm >> state >> ppidField))
-                continue;
-
-            // Check if it's a zombie (state 'Z') and parent is us
-            if (state != "Z")
-                continue;
-
-            pid_t ppid = std::stoi(ppidField);
-            if (ppid != ourPid)
-                continue;
-
-            // Check if the command contains "ssh"
-            if (comm.contains("ssh"))
-            {
-                log_debug("Found SSH zombie process: PID {} ({})", pid, comm);
-                sshZombies.push_back(pid);
-            }
-        }
-    }
-    catch (const std::exception &e)
-    {
-        log_warning("Error scanning for SSH zombie processes: {}", e.what());
-    }
-
-    return sshZombies;
-}
-
-void DcgmMnDiagManager::InitializeSSHTunnelManagers()
-{
-    m_tcpSSHTunnelManager = std::make_unique<TcpSSHTunnelManagerAdapter>();
-    m_udsSSHTunnelManager = std::make_unique<UdsSSHTunnelManagerAdapter>();
-    DcgmNs::Common::RemoteConn::detail::ChildProcessFuncs const childProcessFuncs = {
-        .Spawn
-        = [this](auto &&...args) { return m_coreProxy->ChildProcessSpawn(std::forward<decltype(args)>(args)...); },
-        .GetStatus
-        = [this](auto &&...args) { return m_coreProxy->ChildProcessGetStatus(std::forward<decltype(args)>(args)...); },
-        .GetStdErrHandle =
-            [this](auto &&...args) {
-                return m_coreProxy->ChildProcessGetStdErrHandle(std::forward<decltype(args)>(args)...);
-            },
-        .GetStdOutHandle =
-            [this](auto &&...args) {
-                return m_coreProxy->ChildProcessGetStdOutHandle(std::forward<decltype(args)>(args)...);
-            },
-        .GetDataChannelHandle =
-            [this](auto &&...args) {
-                return m_coreProxy->ChildProcessGetDataChannelHandle(std::forward<decltype(args)>(args)...);
-            },
-        .Stop = [this](auto &&...args) { return m_coreProxy->ChildProcessStop(std::forward<decltype(args)>(args)...); },
-        .Wait = [this](auto &&...args) { return m_coreProxy->ChildProcessWait(std::forward<decltype(args)>(args)...); },
-        .Destroy
-        = [this](auto &&...args) { return m_coreProxy->ChildProcessDestroy(std::forward<decltype(args)>(args)...); },
-    };
-    m_tcpSSHTunnelManager->SetChildProcessFuncs(&childProcessFuncs);
-    m_udsSSHTunnelManager->SetChildProcessFuncs(&childProcessFuncs);
+    return fanOutResult;
 }
 
 
@@ -1906,57 +1635,30 @@ dcgmReturn_t DcgmMnDiagManager::AuthorizeRemoteConnections(dcgmMultinodeTestType
         return dcgmResult;
     }
 
-    DcgmMutex resultMutex(0);
-    std::vector<std::pair<std::string, dcgmReturn_t>> results;
-    std::atomic<bool> anyFailure { false };
-
-    BatchedFanOut(
-        m_connections,
+    dcgmReturn_t const fanOutResult = FanOutMultinodeRequest(
+        m_connectionManager->GetConnections(),
+        m_dcgmOps,
         c_maxConcurrentHostRequests,
-        [this, testType, &resultMutex, &results, &anyFailure](std::string const &hostname,
-                                                              ConnectionInfo const &connInfo) {
-            dcgmMultinodeRequest_t request {};
-            request.version                              = dcgmMultinodeRequest_version;
-            request.testType                             = testType;
-            request.requestType                          = MnDiagRequestType::AuthorizeConnection;
+        testType,
+        MnDiagRequestType::AuthorizeConnection,
+        [this](std::string const &, dcgmMultinodeRequest_t &request) {
             request.requestData.authorization.headNodeId = m_currentNodeId;
-
-            dcgmReturn_t result = m_dcgmOps->dcgmMultinodeRequest(connInfo.handle, &request);
-
-            {
-                DcgmLockGuard lg(&resultMutex);
-                results.emplace_back(hostname, result);
-                if (result != DCGM_ST_OK)
-                {
-                    anyFailure.store(true, std::memory_order_relaxed);
-                }
-            }
-
-            if (result != DCGM_ST_OK)
-            {
-                log_error("Failed to authorize connection with {}: {}", hostname, errorString(result));
-            }
-            else
-            {
-                log_debug("Successfully authorized connection with {}", hostname);
-            }
         },
-        &anyFailure);
-
-    if (anyFailure.load(std::memory_order_relaxed))
-    {
-        for (auto const &[hostname, result] : results)
-        {
-            if (result != DCGM_ST_OK)
+        [](std::string const &hostname, dcgmMultinodeRequest_t &, dcgmReturn_t rpcResult) -> dcgmReturn_t {
+            if (rpcResult != DCGM_ST_OK)
             {
-                return result;
+                log_error("Failed to authorize connection with {}: {}", hostname, errorString(rpcResult));
+                return rpcResult;
             }
-        }
-        return DCGM_ST_GENERIC_ERROR;
-    }
+            log_debug("Successfully authorized connection with {}", hostname);
+            return DCGM_ST_OK;
+        });
 
-    log_info("Successfully authorized all remote connections");
-    return DCGM_ST_OK;
+    if (fanOutResult == DCGM_ST_OK)
+    {
+        log_info("Successfully authorized all remote connections");
+    }
+    return fanOutResult;
 }
 
 dcgmReturn_t DcgmMnDiagManager::RevokeRemoteAuthorizations()
@@ -1971,258 +1673,31 @@ dcgmReturn_t DcgmMnDiagManager::RevokeRemoteAuthorizations()
         return dcgmResult;
     }
 
-    DcgmMutex resultMutex(0);
-    std::vector<std::pair<std::string, dcgmReturn_t>> results;
-    std::atomic<bool> anyFailure { false };
-
-    BatchedFanOut(
-        m_connections,
+    dcgmReturn_t const fanOutResult = FanOutMultinodeRequest(
+        m_connectionManager->GetConnections(),
+        m_dcgmOps,
         c_maxConcurrentHostRequests,
-        [this, &resultMutex, &results, &anyFailure](std::string const &hostname, ConnectionInfo const &connInfo) {
-            dcgmMultinodeRequest_t request {};
-            request.version                              = dcgmMultinodeRequest_version;
-            request.testType                             = m_currentTestInfo.testType;
-            request.requestType                          = MnDiagRequestType::RevokeAuthorization;
+        m_currentTestInfo.testType,
+        MnDiagRequestType::RevokeAuthorization,
+        [this](std::string const &, dcgmMultinodeRequest_t &request) {
             request.requestData.authorization.headNodeId = m_currentNodeId;
-
-            dcgmReturn_t result = m_dcgmOps->dcgmMultinodeRequest(connInfo.handle, &request);
-
-            {
-                DcgmLockGuard lg(&resultMutex);
-                results.emplace_back(hostname, result);
-                if (result != DCGM_ST_OK)
-                {
-                    anyFailure.store(true, std::memory_order_relaxed);
-                }
-            }
-
-            if (result != DCGM_ST_OK)
+        },
+        [](std::string const &hostname, dcgmMultinodeRequest_t &, dcgmReturn_t rpcResult) -> dcgmReturn_t {
+            if (rpcResult != DCGM_ST_OK)
             {
                 log_error("Failed to revoke authorization for connection: {}. Return: ({}): {}",
                           hostname,
-                          std::to_underlying(result),
-                          errorString(result));
+                          std::to_underlying(rpcResult),
+                          errorString(rpcResult));
+                return rpcResult;
             }
-            else
-            {
-                log_debug("Successfully revoked authorization for connection with {}", hostname);
-            }
-        },
-        &anyFailure);
+            log_debug("Successfully revoked authorization for connection with {}", hostname);
+            return DCGM_ST_OK;
+        });
 
-    if (anyFailure.load(std::memory_order_relaxed))
+    if (fanOutResult == DCGM_ST_OK)
     {
-        for (auto const &[hostname, result] : results)
-        {
-            if (result != DCGM_ST_OK)
-            {
-                return result;
-            }
-        }
-        return DCGM_ST_GENERIC_ERROR;
+        log_info("Successfully revoked all remote authorizations");
     }
-
-    log_info("Successfully revoked all remote authorizations");
-    return DCGM_ST_OK;
-}
-
-DcgmNs::Common::RemoteConn::detail::TunnelState DcgmMnDiagManager::StartTunnelSession(ConnectionParams &params)
-{
-    DcgmNs::Common::RemoteConn::detail::TunnelState tunnelState;
-
-    if (params.isUnixSocket)
-    {
-        std::string const &socketPath = std::get<std::string>(params.remoteAddress);
-        std::string localSocketPath;
-
-        log_debug("Starting SSH tunnel with Unix socket path {} for host {}", socketPath, params.hostname);
-        tunnelState
-            = m_udsSSHTunnelManager->StartSession(params.hostname, socketPath, localSocketPath, params.effectiveUid);
-
-        if (tunnelState == DcgmNs::Common::RemoteConn::detail::TunnelState::Active)
-        {
-            params.localAddress = localSocketPath;
-        }
-        else
-        {
-            log_error(
-                "Failed to create SSH tunnel to {} with socket path {} (TunnelState: {})",
-                params.hostname,
-                socketPath,
-                static_cast<std::underlying_type_t<DcgmNs::Common::RemoteConn::detail::TunnelState>>(tunnelState));
-        }
-    }
-    else
-    {
-        uint16_t const &remotePort = std::get<uint16_t>(params.remoteAddress);
-        uint16_t localPort;
-
-        log_debug("Starting SSH tunnel with port {} for host {}", remotePort, params.hostname);
-        tunnelState = m_tcpSSHTunnelManager->StartSession(params.hostname, remotePort, localPort, params.effectiveUid);
-
-        if (tunnelState == DcgmNs::Common::RemoteConn::detail::TunnelState::Active)
-        {
-            params.localAddress = localPort;
-        }
-        else
-        {
-            log_error(
-                "Failed to create SSH tunnel to {}:{} (TunnelState: {})",
-                params.hostname,
-                remotePort,
-                static_cast<std::underlying_type_t<DcgmNs::Common::RemoteConn::detail::TunnelState>>(tunnelState));
-        }
-    }
-
-    return tunnelState;
-}
-
-void DcgmMnDiagManager::EndTunnelSession(ConnectionParams const &params)
-{
-    if (params.isUnixSocket)
-    {
-        std::string const &socketPath = std::get<std::string>(params.remoteAddress);
-        m_udsSSHTunnelManager->EndSession(params.hostname, socketPath, params.effectiveUid);
-    }
-    else
-    {
-        uint16_t const &remotePort = std::get<uint16_t>(params.remoteAddress);
-        m_tcpSSHTunnelManager->EndSession(params.hostname, remotePort, params.effectiveUid);
-    }
-}
-
-ConnectionParams DcgmMnDiagManager::ParseConnectionParams(std::string const &host, uid_t effectiveUid)
-{
-    ConnectionParams params {};
-    params.effectiveUid = effectiveUid;
-
-    std::string socketPath;
-    uint16_t remotePort;
-
-    dcgmReturn_t res = ExtractHostnameAndPort(host, params.hostname, remotePort, socketPath);
-    if (res != DCGM_ST_OK)
-    {
-        throw std::runtime_error(fmt::format("Failed to extract hostname and port from host: {}", host));
-    }
-
-    if (!socketPath.empty())
-    {
-        params.isUnixSocket  = true;
-        params.remoteAddress = socketPath;
-        // Local address will be populated by StartTunnelSession
-        params.localAddress = std::string {};
-    }
-    else
-    {
-        params.isUnixSocket  = false;
-        params.remoteAddress = remotePort;
-        // Local address will be populated by StartTunnelSession
-        params.localAddress = uint16_t { 0 };
-    }
-
-    return params;
-}
-
-dcgmReturn_t DcgmMnDiagManager::CreateDcgmConnection(ConnectionParams const &params, dcgmHandle_t &handle)
-{
-    std::string connectionString;
-    dcgmConnectV3Params_t connectParams;
-    memset(&connectParams, 0, sizeof(connectParams));
-    connectParams.version = dcgmConnectV3Params_version;
-
-    if (params.isUnixSocket)
-    {
-        connectionString = fmt::format("unix://{}", std::get<std::string>(params.localAddress));
-    }
-    else
-    {
-        connectionString = fmt::format("tcp://127.0.0.1:{}", std::get<uint16_t>(params.localAddress));
-    }
-
-    dcgmReturn_t dcgmResult = m_dcgmOps->dcgmConnect_v3(connectionString.c_str(), &connectParams, &handle);
-
-    if (dcgmResult != DCGM_ST_OK)
-    {
-        log_error("Failed to connect to remote DCGM {} from {}", connectionString, params.hostname);
-    }
-
-    return dcgmResult;
-}
-
-ConnectionInfo DcgmMnDiagManager::CreateConnectionInfo(ConnectionParams const &params, dcgmHandle_t handle)
-{
-    if (params.isUnixSocket)
-    {
-        std::string const &socketPath = std::get<std::string>(params.remoteAddress);
-        return ConnectionInfo { .handle           = handle,
-                                .remotePort       = 0,
-                                .isLoopback       = false,
-                                .uid              = params.effectiveUid,
-                                .remoteSocketPath = socketPath };
-    }
-    else
-    {
-        uint16_t const &remotePort = std::get<uint16_t>(params.remoteAddress);
-        return ConnectionInfo { .handle           = handle,
-                                .remotePort       = remotePort,
-                                .isLoopback       = false,
-                                .uid              = params.effectiveUid,
-                                .remoteSocketPath = "" };
-    }
-}
-
-std::expected<ConnectionInfo, dcgmReturn_t> DcgmMnDiagManager::ConnectSingleNode(ConnectionParams params)
-{
-    auto tunnelState = StartTunnelSession(params);
-    if (tunnelState != DcgmNs::Common::RemoteConn::detail::TunnelState::Active)
-    {
-        return std::unexpected(DCGM_ST_REMOTE_SSH_CONNECTION_FAILED);
-    }
-
-    dcgmHandle_t handle;
-    auto dcgmResult = CreateDcgmConnection(params, handle);
-    if (dcgmResult != DCGM_ST_OK)
-    {
-        EndTunnelSession(params);
-        return std::unexpected(dcgmResult);
-    }
-
-    return CreateConnectionInfo(params, handle);
-}
-
-dcgmReturn_t DcgmMnDiagManager::CleanupConnections()
-{
-    log_debug("Cleaning up connections");
-
-    BatchedFanOut(m_connections,
-                  c_maxConcurrentHostRequests,
-                  [this](std::string const &hostname, ConnectionInfo const &connInfo) {
-                      if (connInfo.handle != 0)
-                      {
-                          m_dcgmOps->dcgmDisconnect(connInfo.handle);
-                      }
-
-                      ConnectionParams params {};
-                      params.hostname     = hostname;
-                      params.effectiveUid = connInfo.uid;
-
-                      if (!connInfo.remoteSocketPath.empty())
-                      {
-                          params.isUnixSocket  = true;
-                          params.remoteAddress = connInfo.remoteSocketPath;
-                      }
-                      else
-                      {
-                          params.isUnixSocket  = false;
-                          params.remoteAddress = connInfo.remotePort;
-                      }
-
-                      EndTunnelSession(params);
-                  });
-
-    m_connections.clear();
-    m_nodeInfo.clear();
-
-    log_debug("Connection cleanup completed");
-    return DCGM_ST_OK;
+    return fanOutResult;
 }

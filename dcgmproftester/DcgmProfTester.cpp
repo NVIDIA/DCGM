@@ -61,7 +61,7 @@ std::atomic_bool g_signalCaught = false;
 DcgmProfTester::DcgmProfTester(DistributedCudaContextRuntimeFactoryAnyUniquePtr runtimeFactory,
                                CudaWorkerThreadFactoryAnyUniquePtr cudaWorkerFactory,
                                DcgmNs::DcgmOpsAnyUniquePtr dcgmOps,
-                               CudaOpsAnyPtr cudaOps)
+                               CudaOpsAnyRef cudaOps)
     : m_argumentSet("dcgmproftester", DCGMPROFTESTER_VERSION)
     , m_dcgmOps(std::move(dcgmOps))
     , m_cudaOps(cudaOps)
@@ -90,7 +90,7 @@ DcgmProfTester::~DcgmProfTester()
 
     if (m_dcgmIsInitialized)
     {
-        m_dcgmOps->dcgmShutdown();
+        m_dcgmOps.dcgmShutdown();
     }
 }
 
@@ -125,7 +125,7 @@ dcgmReturn_t DcgmProfTester::CreateDcgmGroups(short unsigned int fieldId)
     char groupName[32] = { 0 };
     snprintf(groupName, sizeof(groupName), "dpt_%d", getpid());
 
-    dcgmReturn = m_dcgmOps->dcgmGroupCreate(m_dcgmHandle, DCGM_GROUP_EMPTY, groupName, &m_groupId);
+    dcgmReturn = m_dcgmOps.dcgmGroupCreate(m_dcgmHandle, DCGM_GROUP_EMPTY, groupName, &m_groupId);
 
     if (dcgmReturn != DCGM_ST_OK)
     {
@@ -136,7 +136,7 @@ dcgmReturn_t DcgmProfTester::CreateDcgmGroups(short unsigned int fieldId)
 
     for (auto &[entityGroupId, entityId] : m_entities)
     {
-        dcgmReturn = m_dcgmOps->dcgmGroupAddEntity(m_dcgmHandle, m_groupId, entityGroupId, entityId);
+        dcgmReturn = m_dcgmOps.dcgmGroupAddEntity(m_dcgmHandle, m_groupId, entityGroupId, entityId);
 
         if (dcgmReturn != DCGM_ST_OK)
         {
@@ -147,7 +147,7 @@ dcgmReturn_t DcgmProfTester::CreateDcgmGroups(short unsigned int fieldId)
     }
 
     /* Note: using groupName again on purpose since field groups and GPU groups are keyed separately */
-    dcgmReturn = m_dcgmOps->dcgmFieldGroupCreate(m_dcgmHandle, 1, &fieldId, groupName, &m_fieldGroupId);
+    dcgmReturn = m_dcgmOps.dcgmFieldGroupCreate(m_dcgmHandle, 1, &fieldId, groupName, &m_fieldGroupId);
     if (dcgmReturn != DCGM_ST_OK)
     {
         DCGM_LOG_ERROR << "dcgmFieldGroupCreate() returned " << dcgmReturn << ".";
@@ -166,7 +166,7 @@ dcgmReturn_t DcgmProfTester::DestroyDcgmGroups(void)
         return DCGM_ST_OK;
     }
 
-    dcgmReturn = m_dcgmOps->dcgmGroupDestroy(m_dcgmHandle, m_groupId);
+    dcgmReturn = m_dcgmOps.dcgmGroupDestroy(m_dcgmHandle, m_groupId);
 
     if (dcgmReturn != DCGM_ST_OK)
     {
@@ -175,7 +175,7 @@ dcgmReturn_t DcgmProfTester::DestroyDcgmGroups(void)
         return dcgmReturn;
     }
 
-    dcgmReturn = m_dcgmOps->dcgmFieldGroupDestroy(m_dcgmHandle, m_fieldGroupId);
+    dcgmReturn = m_dcgmOps.dcgmFieldGroupDestroy(m_dcgmHandle, m_fieldGroupId);
     if (dcgmReturn != DCGM_ST_OK)
     {
         DCGM_LOG_ERROR << "dcgmFieldGroupDestroy() returned " << dcgmReturn << ".";
@@ -198,7 +198,7 @@ dcgmReturn_t DcgmProfTester::WatchFields(long long updateIntervalUsec, double ma
         return DCGM_ST_OK;
     }
 
-    dcgmReturn = m_dcgmOps->dcgmWatchFields(
+    dcgmReturn = m_dcgmOps.dcgmWatchFields(
         m_dcgmHandle, m_groupId, m_fieldGroupId, updateIntervalUsec, maxKeepAge, maxKeepSamples);
     if (dcgmReturn == DCGM_ST_REQUIRES_ROOT)
     {
@@ -249,7 +249,7 @@ dcgmReturn_t DcgmProfTester::UnwatchFields(void)
         return DCGM_ST_OK;
     }
 
-    dcgmReturn = m_dcgmOps->dcgmUnwatchFields(m_dcgmHandle, m_groupId, m_fieldGroupId);
+    dcgmReturn = m_dcgmOps.dcgmUnwatchFields(m_dcgmHandle, m_groupId, m_fieldGroupId);
     if (dcgmReturn != DCGM_ST_OK)
     {
         DCGM_LOG_ERROR << "dcgmUnwatchFields() returned " << dcgmReturn << ".";
@@ -262,7 +262,7 @@ dcgmReturn_t DcgmProfTester::UnwatchFields(void)
 /*****************************************************************************/
 dcgmReturn_t DcgmProfTester::DcgmInit(void)
 {
-    dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmInit();
+    dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmInit();
     if (dcgmReturn != DCGM_ST_OK)
     {
         std::cerr << "dcgmInit() returned " << std::to_underlying(dcgmReturn) << "." << std::endl;
@@ -270,7 +270,7 @@ dcgmReturn_t DcgmProfTester::DcgmInit(void)
         return dcgmReturn;
     }
 
-    dcgmReturn = m_dcgmOps->dcgmStartEmbedded(DCGM_OPERATION_MODE_AUTO, &m_dcgmHandle);
+    dcgmReturn = m_dcgmOps.dcgmStartEmbedded(DCGM_OPERATION_MODE_AUTO, &m_dcgmHandle);
     if (dcgmReturn != DCGM_ST_OK)
     {
         std::cerr << "dcgmStartEmbedded() returned " << std::to_underlying(dcgmReturn) << "." << std::endl;
@@ -306,7 +306,7 @@ dcgmReturn_t DcgmProfTester::InitializeGpus(const Arguments_t &arguments)
 
     int count = 0;
     unsigned int gpuIdList[DCGM_MAX_NUM_DEVICES];
-    dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmGetAllDevices(m_dcgmHandle, gpuIdList, &count);
+    dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmGetAllDevices(m_dcgmHandle, gpuIdList, &count);
 
     if (dcgmReturn != DCGM_ST_OK)
     {
@@ -349,7 +349,7 @@ dcgmReturn_t DcgmProfTester::InitializeGpus(const Arguments_t &arguments)
                 it->second = std::make_unique<PhysicalGpu>(this,
                                                            gpuIdList[i],
                                                            arguments.m_parameters,
-                                                           m_dcgmOps.AsAnyPtr(),
+                                                           m_dcgmOps.AsAnyRef(),
                                                            m_cudaOps,
                                                            m_cudaWorkerFactory.AsAnyPtr(),
                                                            m_runtimeFactory->Create());
@@ -618,7 +618,8 @@ dcgmReturn_t DcgmProfTester::CreateWorkers(unsigned int testFieldId)
 
         if (gpuInstance.m_isMig)
         {
-            if ((testFieldId != DCGM_FI_PROF_PCIE_TX_BYTES) && (testFieldId != DCGM_FI_PROF_PCIE_RX_BYTES))
+            if ((testFieldId != DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND)
+                && (testFieldId != DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND))
             {
                 entities[DCGM_FE_GPU_I]  = gpuInstance.m_gi;
                 entities[DCGM_FE_GPU_CI] = gpuInstance.m_ci;
@@ -909,10 +910,10 @@ dcgmReturn_t DcgmProfTester::RunTests(double reportingInterval,
 
     switch (testFieldId)
     {
-        case DCGM_FI_PROF_PCIE_TX_BYTES:
-        case DCGM_FI_PROF_PCIE_RX_BYTES:
-        case DCGM_FI_PROF_NVLINK_TX_BYTES:
-        case DCGM_FI_PROF_NVLINK_RX_BYTES:
+        case DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
             maxGpusInParallel = 1;
             break;
 
@@ -1003,7 +1004,7 @@ dcgmReturn_t DcgmProfTester::InitializeGpuInstances(void)
 
     hierarchy.version = dcgmMigHierarchy_version2;
 
-    dcgmReturn_t ret = m_dcgmOps->dcgmGetGpuInstanceHierarchy(m_dcgmHandle, &hierarchy);
+    dcgmReturn_t ret = m_dcgmOps.dcgmGetGpuInstanceHierarchy(m_dcgmHandle, &hierarchy);
     if (ret != DCGM_ST_OK)
     {
         DCGM_LOG_ERROR << "Failed to enumerate GPU instances: " << errorString(ret);
@@ -1081,7 +1082,7 @@ std::expected<std::vector<dcgm_field_eid_t>, std::string> DcgmProfTester::GetMax
     {
         int count = 0;
         unsigned int gpuIdList[DCGM_MAX_NUM_DEVICES];
-        dcgmReturn_t dcgmReturn = m_dcgmOps->dcgmGetAllDevices(m_dcgmHandle, gpuIdList, &count);
+        dcgmReturn_t dcgmReturn = m_dcgmOps.dcgmGetAllDevices(m_dcgmHandle, gpuIdList, &count);
 
         if (dcgmReturn != DCGM_ST_OK)
         {
@@ -1124,7 +1125,7 @@ std::expected<std::vector<dcgm_field_eid_t>, std::string> DcgmProfTester::GetMax
     for (auto const entityId : gpuIds)
     {
         dcgmChipArchitecture_t chipArchitecture;
-        dcgmReturn_t ret = m_dcgmOps->dcgmGetGpuChipArchitecture(m_dcgmHandle, entityId, &chipArchitecture);
+        dcgmReturn_t ret = m_dcgmOps.dcgmGetGpuChipArchitecture(m_dcgmHandle, entityId, &chipArchitecture);
         if (ret != DCGM_ST_OK)
         {
             std::string errorString

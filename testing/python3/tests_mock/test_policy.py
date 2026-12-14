@@ -97,6 +97,10 @@ def test_dcgm_field_policy_callback():
     trampoline()
 
 
+def test_dcgm_field_policy_callback_delivers_each_entity():
+    trampoline()
+
+
 def test_dcgm_field_policy_rate_limit_is_preserved():
     trampoline()
 
@@ -113,7 +117,23 @@ def test_dcgm_field_policy_import():
     trampoline()
 
 
+def test_dcgm_field_policy_import_exposes_parse_counts_on_reject():
+    trampoline()
+
+
 def test_dcgmi_field_policy_import_rejects_invalid_yaml():
+    trampoline()
+
+
+def test_dcgm_field_policy_writes_violation_file():
+    trampoline()
+
+
+def test_dcgm_field_policy_violation_file_rotates():
+    trampoline()
+
+
+def test_dcgmi_field_policy_writes_violation_file():
     trampoline()
 
 
@@ -122,3 +142,95 @@ def test_dcgmi_field_policy_import_rejects_invalid_yaml():
 @test_utils.run_with_nvml_injected_gpus()
 def test_dcgm_policy_get_with_some_gpus_standalone(handle, gpuIds):
     helper_dcgm_policy_get_with_some_gpus_standalone(handle, gpuIds)
+
+
+def test_dcgm_field_policy_rate_limit_controls_violation_delivery():
+    trampoline()
+
+
+def test_dcgm_field_policy_zero_rate_limit_records_every_violation():
+    trampoline()
+
+
+def test_dcgmi_field_policy_all_gpus_watch_json():
+    trampoline()
+
+
+def test_dcgmi_field_policy_concurrent_creates_different_fields():
+    trampoline()
+
+
+def test_dcgmi_field_policy_concurrent_creates_same_field_duplicate_rejection():
+    trampoline()
+
+
+def test_dcgmi_field_policy_create_changed_without_threshold():
+    trampoline()
+
+
+def test_dcgmi_field_policy_create_disabled_then_enable():
+    trampoline()
+
+
+def test_dcgmi_field_policy_create_list_get_delete():
+    trampoline()
+
+
+def test_dcgmi_field_policy_disable_then_enable_controls_violations():
+    trampoline()
+
+
+def test_dcgmi_field_policy_explicit_gpu_entity_syntax():
+    trampoline()
+
+
+def test_dcgmi_field_policy_import_and_delete_all():
+    trampoline()
+
+
+def test_dcgmi_field_policy_import_failure():
+    trampoline()
+
+
+def test_dcgmi_field_policy_invalid_policy_id_failures():
+    trampoline()
+
+
+def test_dcgmi_field_policy_malformed_import_failure():
+    trampoline()
+
+
+def test_dcgmi_field_policy_modify_enable_disable():
+    trampoline()
+
+
+def test_dcgmi_field_policy_modify_name_and_entities():
+    trampoline()
+
+
+def test_dcgmi_field_policy_multiple_entity_violations():
+    trampoline()
+
+
+def test_dcgmi_field_policy_remaining_operator_violations():
+    trampoline()
+
+
+def test_dcgmi_field_policy_text_list_get_and_watch_once():
+    trampoline()
+
+
+def test_dcgmi_field_policy_validation_failures():
+    trampoline()
+
+
+def test_dcgmi_field_policy_watch_json():
+    trampoline()
+
+
+def test_dcgmi_field_policy_import_all_gpus_watch_json():
+    trampoline()
+
+
+def test_dcgmi_field_policy_watch_since_and_max_violations():
+    trampoline()

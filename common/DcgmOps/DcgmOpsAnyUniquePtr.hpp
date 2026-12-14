@@ -25,7 +25,7 @@
 #else
 #error "Could not find DcgmOps header"
 #endif
-#include "DcgmOpsAnyPtr.hpp"
+#include "DcgmOpsAnyRef.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -599,10 +599,11 @@ public:
                     auto *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> DcgmOpsAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> DcgmOpsAnyRef {
                     auto const *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
-                    return DcgmOpsAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return DcgmOpsAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -1151,10 +1152,11 @@ public:
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> DcgmOpsAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> DcgmOpsAnyRef {
                     auto const *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
-                    return DcgmOpsAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return DcgmOpsAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -1219,10 +1221,10 @@ public:
         return this;
     }
 
-    // Convert to DcgmOpsAnyPtr
-    DcgmOpsAnyPtr AsAnyPtr() const
+    // Convert to DcgmOpsAnyRef
+    DcgmOpsAnyRef AsAnyRef() const
     {
-        return m_pVTable->DcgmOpsAsAnyPtr(this->m_storage);
+        return m_pVTable->DcgmOpsAsAnyRef(this->m_storage);
     }
 
     // Declare type's functions
@@ -1743,7 +1745,7 @@ private:
         void (*DcgmOpsReset)(void *);
         bool (*DcgmOpsCompare)(void const *, void const *);
         bool (*DcgmOpsEmpty)(void const *);
-        DcgmOpsAnyPtr (*DcgmOpsAsAnyPtr)(void const *);
+        DcgmOpsAnyRef (*DcgmOpsAsAnyRef)(void const *);
     };
 
     VTable const *m_pVTable;

@@ -36,7 +36,7 @@
 
 
 /********************************************************************************/
-Topo::Topo(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Topo::Topo(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -52,7 +52,7 @@ dcgmReturn_t Topo::DisplayGPUTopology(dcgmHandle_t mNvcmHandle, unsigned int req
     std::stringstream ss;
 
     // Get topology
-    result = m_dcgmOps->dcgmGetDeviceTopology(mNvcmHandle, requestedGPUId, &gpuTopo);
+    result = m_dcgmOps.dcgmGetDeviceTopology(mNvcmHandle, requestedGPUId, &gpuTopo);
     if (result == DCGM_ST_NOT_SUPPORTED)
     {
         std::cout << "Getting topology is not supported for GPU " << requestedGPUId << std::endl;
@@ -162,7 +162,7 @@ dcgmReturn_t Topo::DisplayGroupTopology(dcgmHandle_t mNvcmHandle, dcgmGpuGrp_t r
 
     // Get group name
     stNvcmGroupInfo->version = dcgmGroupInfo_version;
-    result                   = m_dcgmOps->dcgmGroupGetInfo(mNvcmHandle, requestedGroupId, stNvcmGroupInfo.get());
+    result                   = m_dcgmOps.dcgmGroupGetInfo(mNvcmHandle, requestedGroupId, stNvcmGroupInfo.get());
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -172,7 +172,7 @@ dcgmReturn_t Topo::DisplayGroupTopology(dcgmHandle_t mNvcmHandle, dcgmGpuGrp_t r
     }
 
     // Get topology
-    result = m_dcgmOps->dcgmGetGroupTopology(mNvcmHandle, requestedGroupId, &groupTopo);
+    result = m_dcgmOps.dcgmGetGroupTopology(mNvcmHandle, requestedGroupId, &groupTopo);
     if (result == DCGM_ST_NOT_SUPPORTED)
     {
         std::cout << "Getting topology is not supported for group " << requestedGroupId << std::endl;
@@ -452,7 +452,7 @@ std::string Topo::HelperGetNvLinkPath(dcgmGpuTopologyLevel_t path, uint64_t link
  *****************************************************************************/
 
 /*****************************************************************************/
-GetGPUTopo::GetGPUTopo(std::string hostname, unsigned int gpu, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GetGPUTopo::GetGPUTopo(std::string hostname, unsigned int gpu, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , topoObj(dcgmOps)
 {
@@ -475,7 +475,7 @@ dcgmReturn_t GetGPUTopo::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GetGroupTopo::GetGroupTopo(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GetGroupTopo::GetGroupTopo(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , topoObj(dcgmOps)
 {

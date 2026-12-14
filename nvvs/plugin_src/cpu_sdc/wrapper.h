@@ -28,7 +28,8 @@
 extern "C" {
 #endif
 
-int32_t nvvs_main_should_stop_load(void);
+/** Return nonzero for CPU SDC cancellation, excluding GPU temperature stops. */
+int32_t nvvs_cpu_sdc_should_stop_load(void);
 
 #ifdef __cplusplus
 }

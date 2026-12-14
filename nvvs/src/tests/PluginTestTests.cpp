@@ -289,6 +289,9 @@ SCENARIO("PluginTest: records custom stats and observed metrics")
                 REQUIRE(sampleStats.size() == 1);
                 CHECK(sampleStats[0].isInt);
                 CHECK(sampleStats[0].val.i64 == 9);
+                auto stats = MakeUniqueZero<dcgmDiagCustomStats_t>();
+                CHECK(pluginTest.PopulateCustomStats(*stats) == DCGM_ST_OK);
+                CHECK(stats->numStats == 2);
 
                 auto const observedMetrics = pluginTest.GetObservedMetrics();
                 REQUIRE(observedMetrics.contains("bandwidth"));

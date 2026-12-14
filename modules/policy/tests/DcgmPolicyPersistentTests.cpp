@@ -15,12 +15,15 @@
  */
 
 #include <DcgmLogging.h>
+#include <DcgmPolicyNotificationRouter.h>
 #include <DcgmPolicyPersistent.h>
 #include <DcgmPolicyRegistry.h>
+#include <DcgmSettings.h>
 #include <ScopedEnvVars.hpp>
 #include <TempDir.hpp>
 
 #include <catch2/catch_all.hpp>
+#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <array>
@@ -30,6 +33,7 @@
 #include <iterator>
 #include <string_view>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // Test helper: snapshot all policies from the registry.
 static std::vector<DcgmPolicy> GetAllPoliciesOrFail(DcgmPolicyRegistry &registry)
@@ -54,7 +58,9 @@ public:
     name: "GPU Temperature Warning"
     operator: "GREATER_THAN"
     threshold: 85.0
-    entities: [{ entityGroupId: 1, entityId: 0 }, { entityGroupId: 1, entityId: 1 }, { entityGroupId: 1, entityId: 2 }, { entityGroupId: 1, entityId: 3 }]
+    entities:
+      GPU:
+        componentUuids: ["GPU-0", "GPU-1", "GPU-2", "GPU-3"]
     channels: ["CONSOLE", "FILE"]
     status: "ENABLED"
     rateLimitSeconds: 60
@@ -63,7 +69,9 @@ public:
     name: "Power Limit Exceeded"
     operator: "GREATER_THAN"
     threshold: 300.0
-    entities: []
+    entities:
+      GPU:
+        all: true
     channels: ["CONSOLE", "CALLBACK"]
     status: "ENABLED"
     rateLimitSeconds: 30
@@ -104,6 +112,9 @@ public:
     std::filesystem::path m_testFile;
     ScopedEnvVars m_env;
 };
+
+class DcgmPolicyPersistenceTestFixture : public TestPolicyPersistence
+{};
 
 TEST_CASE("DcgmPolicyPersistence")
 {
@@ -153,6 +164,151 @@ TEST_CASE("DcgmPolicyPersistence")
         REQUIRE(homePersistence.LoadPolicies() == DCGM_ST_BADPARAM);
     }
 
+    SECTION("Violation file YAML settings - empty when unconfigured")
+    {
+        TestPolicyPersistence fixture;
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        auto const yaml = persistence.GetViolationFileYamlSettings();
+
+        CHECK_FALSE(yaml.path.has_value());
+        CHECK_FALSE(yaml.maxBytes.has_value());
+        CHECK_FALSE(yaml.maxBackups.has_value());
+
+        auto const config = DcgmPolicyResolveViolationFileConfig(yaml.path, yaml.maxBytes, yaml.maxBackups);
+        CHECK(config.path == std::filesystem::path("/var/log/nvidia-dcgm/policy-violations.jsonl"));
+        CHECK(config.maxBytes == 10UL * 1024 * 1024);
+        CHECK(config.maxBackups == 5);
+        CHECK_FALSE(config.pathIsExplicit);
+    }
+
+    SECTION("Violation file resolve - environment overrides YAML")
+    {
+        TestPolicyPersistence fixture;
+        std::filesystem::path const envPath { "/tmp/violations.log" };
+        fixture.m_env.Add("DCGM_POLICY_VIOLATION_FILE_PATH", envPath.native());
+        fixture.m_env.Add("DCGM_POLICY_VIOLATION_FILE_MAX_BYTES", "4096");
+        fixture.m_env.Add("DCGM_POLICY_VIOLATION_FILE_MAX_BACKUPS", "2");
+
+        auto const config = DcgmPolicyResolveViolationFileConfig(std::nullopt, std::nullopt, std::nullopt);
+
+        CHECK(config.path == envPath);
+        CHECK(config.maxBytes == 4096);
+        CHECK(config.maxBackups == 2);
+        CHECK(config.pathIsExplicit);
+    }
+
+    SECTION("Violation file resolve - size-only env override is explicit")
+    {
+        TestPolicyPersistence fixture;
+        fixture.m_env.Add("DCGM_POLICY_VIOLATION_FILE_MAX_BYTES", "2048");
+
+        auto const config = DcgmPolicyResolveViolationFileConfig(std::nullopt, std::nullopt, std::nullopt);
+
+        CHECK(config.path == std::filesystem::path("/var/log/nvidia-dcgm/policy-violations.jsonl"));
+        CHECK(config.maxBytes == 2048);
+        CHECK(config.maxBackups == 5);
+        CHECK(config.pathIsExplicit);
+    }
+
+    SECTION("Violation file resolve - rejects signed size env values")
+    {
+        TestPolicyPersistence fixture;
+        fixture.m_env.Add("DCGM_POLICY_VIOLATION_FILE_MAX_BYTES", "-1");
+
+        auto const config = DcgmPolicyResolveViolationFileConfig(std::nullopt, std::nullopt, std::nullopt);
+
+        CHECK(config.maxBytes == 10UL * 1024 * 1024);
+        CHECK_FALSE(config.pathIsExplicit);
+    }
+
+    SECTION("Violation file resolve - environment wins over YAML path")
+    {
+        TestPolicyPersistence fixture;
+        std::filesystem::path const yamlPath { "/tmp/from-yaml.log" };
+        std::filesystem::path const envPath { "/tmp/from-env.log" };
+
+        // YAML path must lose to the environment so operators can override without editing the file.
+        {
+            std::ofstream yamlFile(fixture.m_testFile);
+            yamlFile << "schema_version: 1\n"
+                        "violation_file:\n"
+                        "  path: \""
+                     << yamlPath.native()
+                     << "\"\n"
+                        "policies: []\n";
+        }
+        fixture.m_env.Add("DCGM_POLICY_VIOLATION_FILE_PATH", envPath.native());
+        fixture.m_env.Add("DCGM_POLICY_VIOLATION_FILE_MAX_BYTES", "8192");
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+
+        auto const yaml   = persistence.GetViolationFileYamlSettings();
+        auto const config = DcgmPolicyResolveViolationFileConfig(yaml.path, yaml.maxBytes, yaml.maxBackups);
+        CHECK(config.path == envPath);
+        CHECK(config.maxBytes == 8192);
+        CHECK(config.maxBackups == 5);
+        CHECK(yaml.path == yamlPath);
+    }
+
+    SECTION("Violation file configuration - survives a policy save")
+    {
+        TestPolicyPersistence fixture;
+        std::filesystem::path const keptPath { "/tmp/keep-me.log" };
+
+        {
+            std::ofstream yamlFile(fixture.m_testFile);
+            yamlFile << "schema_version: 1\n"
+                        "violation_file:\n"
+                        "  path: \""
+                     << keptPath.native()
+                     << "\"\n"
+                        "  max_size_bytes: 2048\n"
+                        "  max_backups: 4\n"
+                        "policies: []\n";
+        }
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+        REQUIRE(persistence.SavePolicies() == DCGM_ST_OK);
+
+        // Saving a policy change rewrites the whole file; the log block must not be dropped.
+        DcgmPolicyPersistence reloaded(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(reloaded.LoadPolicies() == DCGM_ST_OK);
+
+        auto const yaml = reloaded.GetViolationFileYamlSettings();
+        REQUIRE(yaml.path.has_value());
+        CHECK(*yaml.path == keptPath);
+        REQUIRE(yaml.maxBytes.has_value());
+        CHECK(*yaml.maxBytes == 2048);
+        REQUIRE(yaml.maxBackups.has_value());
+        CHECK(*yaml.maxBackups == 4);
+    }
+
+    SECTION("Violation file configuration - malformed settings fall back without failing the load")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream(fixture.m_testFile) << R"(schema_version: 1
+violation_file:
+  path: ""
+  max_size_bytes: "not-a-number"
+policies: []
+)";
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+
+        auto const yaml = persistence.GetViolationFileYamlSettings();
+        CHECK_FALSE(yaml.path.has_value());
+        CHECK_FALSE(yaml.maxBytes.has_value());
+
+        auto const config = DcgmPolicyResolveViolationFileConfig(yaml.path, yaml.maxBytes, yaml.maxBackups);
+        CHECK(config.path == std::filesystem::path("/var/log/nvidia-dcgm/policy-violations.jsonl"));
+        CHECK(config.maxBytes == 10UL * 1024 * 1024);
+    }
+
     SECTION("Path validation - directory traversal attacks")
     {
         TestPolicyPersistence fixture;
@@ -178,7 +334,9 @@ TEST_CASE("DcgmPolicyPersistence")
         REQUIRE(policies[0].GetFieldId() == 150);
         REQUIRE(policies[0].GetThreshold() == 85.0f);
         REQUIRE(policies[0].GetPolicyOperator() == DCGM_POLICY_OP_GT);
+        REQUIRE(policies[0].GetEntities().size() == 4);
         REQUIRE(policies[1].GetFieldId() == 155);
+        REQUIRE(policies[1].GetEntities().empty());
 
         unsigned int channelMask = policies[0].GetChannelMask();
         REQUIRE((channelMask & DCGM_POLICY_CHANNEL_CONSOLE) != 0);
@@ -222,6 +380,74 @@ TEST_CASE("DcgmPolicyPersistence")
         REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
     }
 
+    SECTION("Load policies - unsupported entity group")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream file(fixture.m_testFile);
+        file << R"(policies:
+  - fieldId: 150
+    name: "Unsupported Entity Group"
+    operator: "GREATER_THAN"
+    threshold: 85.0
+    entities:
+      NVSWITCH:
+        componentUuids: ["GPU-0"]
+    channels: ["CONSOLE"]
+    status: "ENABLED"
+    rateLimitSeconds: 60
+)";
+        file.close();
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+        REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).empty());
+    }
+
+    SECTION("Load policies - rejects invalid grouped entity selectors")
+    {
+        struct TestCase
+        {
+            std::string_view description;
+            std::string_view entities;
+        };
+        constexpr std::array<TestCase, 9> testCases = {
+            TestCase { "empty entities map", "    entities: {}\n" },
+            TestCase { "all false", "    entities: { GPU: { all: false } }\n" },
+            TestCase { "all quoted true", "    entities: { GPU: { all: \"true\" } }\n" },
+            TestCase { "all yes", "    entities: { GPU: { all: yes } }\n" },
+            TestCase { "all on", "    entities: { GPU: { all: on } }\n" },
+            TestCase { "empty UUID list", "    entities: { GPU: { componentUuids: [] } }\n" },
+            TestCase { "both selectors", "    entities: { GPU: { all: true, componentUuids: [GPU-0] } }\n" },
+            TestCase { "duplicate UUIDs", "    entities: { GPU: { componentUuids: [GPU-0, GPU-0] } }\n" },
+            TestCase { "unknown selector", "    entities: { GPU: { unexpected: true } }\n" },
+        };
+
+        for (auto const &testCase : testCases)
+        {
+            DYNAMIC_SECTION(testCase.description)
+            {
+                TestPolicyPersistence fixture;
+                std::ofstream file(fixture.m_testFile);
+                file << R"(schema_version: 2
+policies:
+  - fieldId: 150
+    name: "Invalid Grouped Selector"
+    operator: "GREATER_THAN"
+    threshold: 85.0
+)" << testCase.entities
+                     << R"(    channels: ["CONSOLE"]
+    status: "ENABLED"
+)";
+                file.close();
+
+                DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+                REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+                REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).empty());
+            }
+        }
+    }
+
     SECTION("Load policies - preserves double precision threshold")
     {
         TestPolicyPersistence fixture;
@@ -240,11 +466,14 @@ TEST_CASE("DcgmPolicyPersistence")
         file.close();
 
         DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
-        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+        DcgmPolicyParseStats parseStats;
+        REQUIRE(persistence.LoadPolicies(false, &parseStats) == DCGM_ST_OK);
 
         auto policies = GetAllPoliciesOrFail(fixture.m_registry);
         REQUIRE(policies.size() == 1);
         REQUIRE(policies[0].GetThreshold() == Catch::Approx(300.123456789));
+        REQUIRE(parseStats.parsedCount == 1);
+        REQUIRE(parseStats.skippedCount == 0);
     }
 
     SECTION("Load policies - malformed policy node rejects file with invalid entries")
@@ -273,8 +502,11 @@ TEST_CASE("DcgmPolicyPersistence")
         file.close();
 
         DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
-        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+        DcgmPolicyParseStats parseStats;
+        REQUIRE(persistence.LoadPolicies(false, &parseStats) == DCGM_ST_BADPARAM);
         REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).empty());
+        REQUIRE(parseStats.parsedCount == 1);
+        REQUIRE(parseStats.skippedCount == 1);
     }
 
     SECTION("Load policies - missing entities key means all GPUs")
@@ -313,6 +545,55 @@ TEST_CASE("DcgmPolicyPersistence")
         REQUIRE(persistence.LoadPolicies() == DCGM_ST_FILE_IO_ERROR);
     }
 
+    SECTION("Load policies - FIFO rejection")
+    {
+        TestPolicyPersistence fixture;
+
+        REQUIRE(mkfifo(fixture.m_testFile.c_str(), 0600) == 0);
+
+        // No writer ever attaches; O_NONBLOCK on the open keeps this from blocking.
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_FILE_IO_ERROR);
+    }
+
+    SECTION("Load policies - directory rejection")
+    {
+        TestPolicyPersistence fixture;
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testDir);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_FILE_IO_ERROR);
+    }
+
+    SECTION("Load policies - oversized file rejection")
+    {
+        TestPolicyPersistence fixture;
+
+        fixture.CreateValidYamlFile();
+        // 10 MB + 1 byte, matching MAX_CONFIG_FILE_SIZE in DcgmPolicyPersistent.cpp; sparse so it is fast.
+        REQUIRE(truncate(fixture.m_testFile.c_str(), 10 * 1024 * 1024 + 1) == 0);
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("Load policies - oversized trailing content after first document is rejected")
+    {
+        TestPolicyPersistence fixture;
+
+        // A small valid document followed by a document separator and >10 MiB of trailing bytes. YAML::Load
+        // only consumes the first document, so the size limit must be enforced on the whole file.
+        fixture.CreateValidYamlFile();
+        {
+            std::ofstream file(fixture.m_testFile, std::ios::app);
+            file << "\n---\n";
+        }
+        REQUIRE(truncate(fixture.m_testFile.c_str(), 10 * 1024 * 1024 + 1) == 0);
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+        REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).empty());
+    }
+
     SECTION("Save policies - directory creation and atomic write")
     {
         TestPolicyPersistence fixture;
@@ -325,7 +606,7 @@ TEST_CASE("DcgmPolicyPersistence")
                                                         0.0,
                                                         static_cast<double>(85.0),
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -351,7 +632,7 @@ TEST_CASE("DcgmPolicyPersistence")
                                                         0.0,
                                                         static_cast<double>(85.0),
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -382,7 +663,7 @@ TEST_CASE("DcgmPolicyPersistence")
                                                         0.0,
                                                         static_cast<double>(85.0),
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -414,7 +695,7 @@ TEST_CASE("DcgmPolicyPersistence")
                                                         0.0,
                                                         static_cast<double>(85.0),
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -506,6 +787,86 @@ TEST_CASE("DcgmPolicyPersistence")
         REQUIRE(policies[0].GetRateLimit() == std::chrono::seconds { 60 });
     }
 
+    SECTION("CHANGED operator accepts a missing threshold")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream file(fixture.m_testFile);
+        file << R"(policies:
+  - fieldId: 150
+    name: "Changed Test"
+    operator: "CHANGED"
+    channels: ["CONSOLE"]
+)";
+        file.close();
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+        auto const policies = GetAllPoliciesOrFail(fixture.m_registry);
+        REQUIRE(policies.size() == 1);
+        CHECK(policies[0].GetPolicyOperator() == DCGM_POLICY_OP_CHANGED);
+        CHECK(policies[0].GetThreshold() == 0.0);
+    }
+
+    SECTION("Comparison operator rejects a missing threshold")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream file(fixture.m_testFile);
+        file << R"(policies:
+  - fieldId: 150
+    name: "Comparison Test"
+    operator: "GREATER_THAN"
+    channels: ["CONSOLE"]
+)";
+        file.close();
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        CHECK(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+        CHECK(GetAllPoliciesOrFail(fixture.m_registry).empty());
+    }
+
+    SECTION("Missing status defaults to enabled")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream file(fixture.m_testFile);
+        file << R"(policies:
+  - fieldId: 150
+    name: "Test"
+    operator: "GREATER_THAN"
+    threshold: 85.0
+    channels: ["CONSOLE"]
+)";
+        file.close();
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+        auto const policies = GetAllPoliciesOrFail(fixture.m_registry);
+        REQUIRE(policies.size() == 1);
+        REQUIRE(policies[0].IsEnabled());
+    }
+
+    SECTION("Malformed status rejects the file instead of defaulting to enabled")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream file(fixture.m_testFile);
+        file << R"(policies:
+  - fieldId: 150
+    name: "Test"
+    operator: "GREATER_THAN"
+    threshold: 85.0
+    channels: ["CONSOLE"]
+    status: { value: "ENABLED" }
+)";
+        file.close();
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+        REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).empty());
+    }
+
     SECTION("Invalid channel causes policy to be skipped")
     {
         TestPolicyPersistence fixture;
@@ -562,14 +923,14 @@ TEST_CASE("DcgmPolicyPersistence")
                                                         0.0,
                                                         1.0,
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
                 == DCGM_ST_OK);
 
         std::ofstream file(fixture.m_testFile);
-        file << R"(schema_version: 1
+        file << R"(schema_version: 2
 policies:
   - fieldId: 150
     name: "Valid Policy"
@@ -591,9 +952,12 @@ policies:
         file.close();
 
         DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
-        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+        DcgmPolicyParseStats parseStats;
+        REQUIRE(persistence.LoadPolicies(false, &parseStats) == DCGM_ST_BADPARAM);
         REQUIRE(fixture.m_registry.HasPolicy(999));
         REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).size() == 1);
+        REQUIRE(parseStats.parsedCount == 1);
+        REQUIRE(parseStats.skippedCount == 1);
     }
 
     SECTION("Load policies rejects missing policies key")
@@ -601,7 +965,7 @@ policies:
         TestPolicyPersistence fixture;
 
         std::ofstream file(fixture.m_testFile);
-        file << R"(schema_version: 1
+        file << R"(schema_version: 2
 )";
         file.close();
 
@@ -614,7 +978,7 @@ policies:
         TestPolicyPersistence fixture;
 
         std::ofstream file(fixture.m_testFile);
-        file << R"(schema_version: 1
+        file << R"(schema_version: 2
 policies: {}
 )";
         file.close();
@@ -628,14 +992,17 @@ policies: {}
         TestPolicyPersistence fixture;
 
         std::ofstream file(fixture.m_testFile);
-        file << R"(schema_version: 1
+        file << R"(schema_version: 2
 policies: []
 )";
         file.close();
 
         DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
-        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+        DcgmPolicyParseStats parseStats;
+        REQUIRE(persistence.LoadPolicies(false, &parseStats) == DCGM_ST_OK);
         REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).empty());
+        REQUIRE(parseStats.parsedCount == 0);
+        REQUIRE(parseStats.skippedCount == 0);
     }
 
     SECTION("Load policies rejects empty policies sequence for import validation")
@@ -643,7 +1010,7 @@ policies: []
         TestPolicyPersistence fixture;
 
         std::ofstream file(fixture.m_testFile);
-        file << R"(schema_version: 1
+        file << R"(schema_version: 2
 policies: []
 )";
         file.close();
@@ -682,7 +1049,7 @@ policies: []
                                                             0.0,
                                                             85.0,
                                                             op,
-                                                            std::vector<dcgmGroupEntityPair_t> {},
+                                                            std::vector<DcgmPolicyEntity> {},
                                                             DCGM_POLICY_CHANNEL_CONSOLE,
                                                             DCGM_POLICY_STATE_ENABLED,
                                                             60))
@@ -711,7 +1078,7 @@ policies: []
                                0.0,
                                85.0,
                                DCGM_POLICY_OP_GT,
-                               std::vector<dcgmGroupEntityPair_t> {},
+                               std::vector<DcgmPolicyEntity> {},
                                DCGM_POLICY_CHANNEL_CONSOLE | DCGM_POLICY_CHANNEL_FILE | DCGM_POLICY_CHANNEL_CALLBACK,
                                DCGM_POLICY_STATE_ENABLED,
                                60))
@@ -740,7 +1107,7 @@ policies: []
                                                         0.0,
                                                         static_cast<double>(50.0),
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         30))
@@ -751,7 +1118,7 @@ policies: []
                                                         0.0,
                                                         static_cast<double>(75.0),
                                                         DCGM_POLICY_OP_LT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_FILE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         45))
@@ -789,7 +1156,7 @@ policies: []
                                                         0.0,
                                                         static_cast<double>(85.0),
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -801,10 +1168,47 @@ policies: []
         std::ifstream file(fixture.m_testFile);
         std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
-        REQUIRE(content.find("schema_version: 1") != std::string::npos);
+        auto const root = YAML::Load(content);
+        REQUIRE(root["schema_version"]["major"].as<unsigned int>() == 2);
+        REQUIRE(root["schema_version"]["minor"].as<unsigned int>() == 0);
+        REQUIRE(content.find("GPU:") != std::string::npos);
+        REQUIRE(content.find("all: true") != std::string::npos);
     }
 
-    SECTION("Schema version - loads files without version (defaults to 1)")
+    SECTION("Schema version - component UUIDs are persisted and loaded without a resolver")
+    {
+        TestPolicyPersistence fixture;
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+        REQUIRE(fixture.m_registry.AddPolicy(DcgmPolicy(150,
+                                                        "UUID Policy",
+                                                        0.0,
+                                                        85.0,
+                                                        DCGM_POLICY_OP_GT,
+                                                        { { DCGM_FE_GPU, DCGM_ENTITY_ID_BAD, "GPU-persisted-uuid" } },
+                                                        DCGM_POLICY_CHANNEL_CONSOLE,
+                                                        DCGM_POLICY_STATE_ENABLED,
+                                                        60))
+                == DCGM_ST_OK);
+
+        REQUIRE(persistence.SavePolicies() == DCGM_ST_OK);
+
+        std::ifstream file(fixture.m_testFile);
+        std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        REQUIRE(content.find("componentUuids: [GPU-persisted-uuid]") != std::string::npos);
+        REQUIRE(content.find("entityId") == std::string::npos);
+
+        REQUIRE(fixture.m_registry.RemoveAllPolicies() == DCGM_ST_OK);
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+
+        auto policies = GetAllPoliciesOrFail(fixture.m_registry);
+        REQUIRE(policies.size() == 1);
+        REQUIRE(policies[0].GetEntities().size() == 1);
+        REQUIRE(policies[0].GetEntities()[0].entityGroupId == DCGM_FE_GPU);
+        REQUIRE(policies[0].GetEntities()[0].entityId == DCGM_ENTITY_ID_BAD);
+        REQUIRE(policies[0].GetEntities()[0].componentUuid.data() == std::string_view("GPU-persisted-uuid"));
+    }
+
+    SECTION("Schema version - loads files without version as version 2.0")
     {
         TestPolicyPersistence fixture;
 
@@ -815,7 +1219,8 @@ policies: []
     name: "No Version Test"
     operator: "GREATER_THAN"
     threshold: 85.0
-    entities: []
+    entities:
+      - { entityGroupId: 1, componentUuid: "GPU-legacy-uuid" }
     channels: ["CONSOLE"]
     status: "ENABLED"
     rateLimitSeconds: 60
@@ -824,18 +1229,22 @@ policies: []
 
         DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
 
-        // Should load successfully (defaults to version 1)
         REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
-        REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).size() == 1);
+        auto policies = GetAllPoliciesOrFail(fixture.m_registry);
+        REQUIRE(policies.size() == 1);
+        REQUIRE(policies[0].GetEntities().size() == 1);
+        REQUIRE(policies[0].GetEntities()[0].componentUuid.data() == std::string_view("GPU-legacy-uuid"));
     }
 
-    SECTION("Schema version - rejects future versions")
+    SECTION("Schema version - rejects future major versions")
     {
         TestPolicyPersistence fixture;
 
         // Create YAML file with future schema version
         std::ofstream file(fixture.m_testFile);
-        file << R"(schema_version: 999
+        file << R"(schema_version:
+  major: 999
+  minor: 0
 policies:
   - fieldId: 150
     name: "Future Version Test"
@@ -854,6 +1263,39 @@ policies:
         REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
     }
 
+    SECTION("Schema version - rejects future minor versions")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream file(fixture.m_testFile);
+        file << R"(schema_version:
+  major: 2
+  minor: 1
+policies: []
+)";
+        file.close();
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+    }
+
+    SECTION("Schema version - rejects versions without both components")
+    {
+        TestPolicyPersistence fixture;
+
+        std::ofstream file(fixture.m_testFile);
+        file << R"(schema_version:
+  major: 2
+policies: []
+)";
+        file.close();
+
+        DcgmPolicyPersistence persistence(fixture.m_registry, fixture.m_testFile);
+
+        REQUIRE(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+    }
+
     SECTION("File permissions - saved with 0600 permissions")
     {
         TestPolicyPersistence fixture;
@@ -866,7 +1308,7 @@ policies:
                                                         0.0,
                                                         static_cast<double>(85.0),
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -895,7 +1337,7 @@ policies:
                                                         0.0,
                                                         1.0,
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -926,7 +1368,7 @@ policies:
                                                         0.0,
                                                         1.0,
                                                         DCGM_POLICY_OP_GT,
-                                                        std::vector<dcgmGroupEntityPair_t> {},
+                                                        std::vector<DcgmPolicyEntity> {},
                                                         DCGM_POLICY_CHANNEL_CONSOLE,
                                                         DCGM_POLICY_STATE_ENABLED,
                                                         60))
@@ -955,4 +1397,76 @@ policies:
         REQUIRE(fixture.m_registry.HasPolicy(999));
         REQUIRE(GetAllPoliciesOrFail(fixture.m_registry).size() == 1);
     }
+}
+
+SCENARIO_METHOD(DcgmPolicyPersistenceTestFixture, "DcgmPolicyPersistence: loads explicit disabled status")
+{
+    std::string yaml { VALID_POLICIES_YAML };
+    constexpr std::string_view enabledStatus = "status: \"ENABLED\"";
+    auto const statusPosition                = yaml.find(enabledStatus);
+    REQUIRE(statusPosition != std::string::npos);
+    yaml.replace(statusPosition, enabledStatus.size(), "status: \"DISABLED\"");
+    std::ofstream(m_testFile) << yaml;
+
+    DcgmPolicyPersistence persistence(m_registry, m_testFile);
+    REQUIRE(persistence.LoadPolicies() == DCGM_ST_OK);
+    auto const policies = GetAllPoliciesOrFail(m_registry);
+    REQUIRE(policies.size() == 2);
+    CHECK(policies[0].GetState() == DCGM_POLICY_STATE_DISABLED);
+    CHECK(policies[1].GetState() == DCGM_POLICY_STATE_ENABLED);
+}
+
+SCENARIO_METHOD(DcgmPolicyPersistenceTestFixture,
+                "DcgmPolicyPersistence: invalid status preserves enabled policies and saved configuration")
+{
+    CreateValidYamlFile();
+    DcgmPolicyPersistence activePersistence(m_registry, m_testFile);
+    REQUIRE(activePersistence.LoadPolicies() == DCGM_ST_OK);
+    REQUIRE(activePersistence.SavePolicies() == DCGM_ST_OK);
+
+    std::ifstream savedFile(m_testFile);
+    REQUIRE(savedFile.good());
+    std::string const savedContents { std::istreambuf_iterator<char>(savedFile), std::istreambuf_iterator<char>() };
+    savedFile.close();
+
+    std::string invalidYaml { VALID_POLICIES_YAML };
+    constexpr std::string_view enabledStatus = "status: \"ENABLED\"";
+    auto const statusPosition                = invalidYaml.find(enabledStatus);
+    REQUIRE(statusPosition != std::string::npos);
+    invalidYaml.replace(statusPosition, enabledStatus.size(), "status: \"INVALID_STATUS\"");
+    auto const invalidFile = m_testDir / "invalid_status.yaml";
+    std::ofstream(invalidFile) << invalidYaml;
+
+    DcgmPolicyPersistence importPersistence(m_registry, invalidFile);
+    CHECK(importPersistence.LoadPolicies() == DCGM_ST_BADPARAM);
+
+    auto const policies = GetAllPoliciesOrFail(m_registry);
+    REQUIRE(policies.size() == 2);
+    CHECK(policies[0].GetFieldId() == 150);
+    CHECK(policies[0].GetState() == DCGM_POLICY_STATE_ENABLED);
+    CHECK(policies[1].GetFieldId() == 155);
+    CHECK(policies[1].GetState() == DCGM_POLICY_STATE_ENABLED);
+
+    std::ifstream unchangedFile(m_testFile);
+    REQUIRE(unchangedFile.good());
+    std::string const unchangedContents { std::istreambuf_iterator<char>(unchangedFile),
+                                          std::istreambuf_iterator<char>() };
+    CHECK(unchangedContents == savedContents);
+}
+
+SCENARIO_METHOD(DcgmPolicyPersistenceTestFixture, "DcgmPolicyPersistence: rejects near-miss status spellings")
+{
+    auto const status = GENERATE(as<std::string> {}, "enabled", "Disabled", "ON", "");
+    CAPTURE(status);
+
+    std::string yaml { VALID_POLICIES_YAML };
+    constexpr std::string_view enabledStatus = "status: \"ENABLED\"";
+    auto const statusPosition                = yaml.find(enabledStatus);
+    REQUIRE(statusPosition != std::string::npos);
+    yaml.replace(statusPosition, enabledStatus.size(), "status: \"" + status + "\"");
+    std::ofstream(m_testFile) << yaml;
+
+    DcgmPolicyPersistence persistence(m_registry, m_testFile);
+    CHECK(persistence.LoadPolicies() == DCGM_ST_BADPARAM);
+    CHECK(GetAllPoliciesOrFail(m_registry).empty());
 }

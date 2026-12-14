@@ -15,6 +15,17 @@
 add_subdirectory(adapters)
 add_subdirectory(tests)
 
+configure_file("${CMAKE_SOURCE_DIR}/nvvs/diag-skus.yaml.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/diag-skus.yaml" @ONLY)
+
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/diag-skus.yaml" MNDIAG_FALLBACK_SKU_YAML_RAW)
+string(REPLACE "\\" "\\\\" MNDIAG_FALLBACK_SKU_YAML_CONTENTS
+    "${MNDIAG_FALLBACK_SKU_YAML_RAW}")
+string(REPLACE "\n" "\\n" MNDIAG_FALLBACK_SKU_YAML_CONTENTS
+    "${MNDIAG_FALLBACK_SKU_YAML_CONTENTS}")
+configure_file(MnDiagFallbackSkuConfig.cpp.in
+    "${CMAKE_CURRENT_BINARY_DIR}/MnDiagFallbackSkuConfig.cpp" ESCAPE_QUOTES @ONLY)
+
 target_include_directories(mndiag_interface INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/adapters")
@@ -47,10 +58,19 @@ set(SRCS
     DcgmModuleMnDiag.h
     DcgmMnDiagManager.cpp
     DcgmMnDiagManager.h
+    MnDiagConnectionManager.cpp
+    MnDiagConnectionManager.h
+    MnDiagConnectionTypes.h
+    MnDiagRemoteOps.hpp
+    MnDiagRemoteOps.cpp
     MnDiagCommon.cpp
     MnDiagCommon.h
     MnDiagOutputHelpers.cpp
     MnDiagOutputHelpers.h
+    MnDiagSkuConfig.cpp
+    MnDiagSkuConfig.h
+    MnDiagFallbackSkuConfig.h
+    "${CMAKE_CURRENT_BINARY_DIR}/MnDiagFallbackSkuConfig.cpp"
     MpiRunner.cpp
     MpiRunner.h
     MnDiagMpiRunner.cpp
@@ -62,10 +82,18 @@ set(SRCS
     MnDiagMpiNvloomRunner.h
     MnDiagMpiNvbandwidthRunner.cpp
     MnDiagMpiNvbandwidthRunner.h
+    MnDiagMpiUbergemm2Runner.cpp
+    MnDiagMpiUbergemm2Runner.h
+    MnDiagUbergemm2WorkloadBuilder.cpp
+    MnDiagUbergemm2WorkloadBuilder.h
+    MnDiagWorkloadFile.cpp
+    MnDiagWorkloadFile.h
     MnDiagStateMachine.cpp
     MnDiagStateMachine.h
     MnDiagProcessUtils.cpp
-    MnDiagProcessUtils.h)
+    MnDiagProcessUtils.h
+    MnDiagNetworkUtils.cpp
+    MnDiagNetworkUtils.h)
 
 target_link_libraries(dcgmmodulemndiag_private_static
     PRIVATE
@@ -80,6 +108,9 @@ target_link_libraries(dcgmmodulemndiag_private_static
         dcgm_logging
         dcgm_mutex
         serialize
+        jsoncpp_static
+        user_credentials
+        yaml-cpp::yaml-cpp
         Boost::regex
         fmt::fmt)
 
@@ -101,6 +132,8 @@ target_link_libraries(dcgmmodulemndiag
         dcgm_mutex
         serialize
         jsoncpp_static
+        user_credentials
+        yaml-cpp::yaml-cpp
         Boost::regex
         fmt::fmt)
 

@@ -49,6 +49,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <list>
 #include <map>
@@ -62,6 +63,7 @@
 #include <sys/types.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #define DRIVER_VERSION_510 510
 
@@ -1446,7 +1448,7 @@ dcgmReturn_t DcgmCacheManager::InitializeGpuInstances(dcgmcm_gpu_info_t &gpuInfo
 
     unsigned int maxGpcs = 0;
 
-    if (geteuid() != 0)
+    if (geteuid() != 0 && !m_usingInjectionNvml)
     {
         // We cannot access MIG information unless we are root.
         DCGM_LOG_ERROR << "MIG mode is currently enabled; DCGM must be run as root if MIG mode is enabled.";
@@ -1590,11 +1592,17 @@ dcgmReturn_t DcgmCacheManager::InitializeGpuInstances(dcgmcm_gpu_info_t &gpuInfo
 /*****************************************************************************/
 // NOTE: NVML is initialized by DcgmHostEngineHandler before DcgmCacheManager is instantiated
 DcgmCacheManager::DcgmCacheManager()
+    : DcgmCacheManager(std::getenv("NVML_INJECTION_MODE") != nullptr)
+{}
+
+DcgmCacheManager::DcgmCacheManager(bool usingInjectionNvml)
     : DcgmCacheManager(MakeDefaultNvLinkBandwidthReader(),
                        MakeDefaultNvLinkBerReader(),
                        MakeDefaultNvLinkStateReader(),
                        MakeDefaultNvLinkErrorCounterReader())
-{}
+{
+    m_usingInjectionNvml = usingInjectionNvml;
+}
 
 DcgmCacheManager::DcgmCacheManager(std::unique_ptr<DcgmNvLinkBandwidthReader> nvLinkBandwidthReader,
                                    std::unique_ptr<DcgmNvLinkBerReader> nvLinkBerReader,
@@ -1649,7 +1657,7 @@ DcgmCacheManager::DcgmCacheManager(std::unique_ptr<DcgmNvLinkBandwidthReader> nv
 
     memset(&m_currentEventMask[0], 0, sizeof(m_currentEventMask));
 
-    for (unsigned short fieldId = 1; fieldId < DCGM_FI_MAX_FIELDS; ++fieldId)
+    for (unsigned short fieldId = 1; fieldId < DCGM_FI_SYSTEM_FIELD_MAX_IDS; ++fieldId)
     {
         dcgm_field_meta_p fieldMeta = DcgmFieldGetById(fieldId);
         if (fieldMeta && fieldMeta->fieldId != DCGM_FI_SYSTEM_FIELD_UNKNOWN)
@@ -2173,6 +2181,12 @@ dcgmReturn_t DcgmCacheManager::AttachGpus(bool nvmlLoaded)
     // Since we will re-init NVML. We must clear the current event mask so that we can re-register for events in
     // ManageDeviceEvents.
     memset(&m_currentEventMask[0], 0, sizeof(m_currentEventMask));
+    m_gpuGoeState.fill(GpuOperationalEventState::Unregistered);
+    m_useGoeEventThread = false;
+    for (auto &events : m_unmatchedXidEvents)
+    {
+        events.clear();
+    }
 
     /* Read and cache the GPU exclusion list on each attach */
     ReadAndCacheGpuExclusionList();
@@ -3448,8 +3462,17 @@ dcgmReturn_t DcgmCacheManager::ManageDeviceEvents(unsigned int /* addWatchOnGpuI
         return ret;
     }
 
-    std::vector<std::pair<unsigned int, SafeNvmlHandle>> changedGpus;
-    changedGpus.reserve(DCGM_MAX_NUM_DEVICES);
+    struct GpuEventRegistration
+    {
+        unsigned int gpuId;
+        SafeNvmlHandle safeNvmlHandle;
+        std::string uuid;
+    };
+
+    std::vector<GpuEventRegistration> eventMaskChangedGpus;
+    std::vector<GpuEventRegistration> unregisteredGoeGpus;
+    eventMaskChangedGpus.reserve(DCGM_MAX_NUM_DEVICES);
+    unregisteredGoeGpus.reserve(DCGM_MAX_NUM_DEVICES);
     {
         DcgmLockGuard dlg(m_mutex);
 
@@ -3483,51 +3506,101 @@ dcgmReturn_t DcgmCacheManager::ManageDeviceEvents(unsigned int /* addWatchOnGpuI
 #endif
 
             // TODO: add a check here to investigate gpuInstanceId and computeInstanceId.
+            GpuEventRegistration gpuRegistration {
+                .gpuId          = gpuId,
+                .safeNvmlHandle = m_gpus[gpuId].safeNvmlHandle,
+                .uuid           = m_gpus[gpuId].uuid,
+            };
             if (desiredEvents[gpuId] != m_currentEventMask[gpuId])
             {
-                changedGpus.emplace_back(gpuId, m_gpus[gpuId].safeNvmlHandle);
+                eventMaskChangedGpus.push_back(gpuRegistration);
+            }
+            if (m_gpuGoeState[gpuId] == GpuOperationalEventState::Unregistered)
+            {
+                unregisteredGoeGpus.push_back(std::move(gpuRegistration));
             }
         }
     }
 
-    if (changedGpus.empty())
+    if (eventMaskChangedGpus.empty() && unregisteredGoeGpus.empty())
     {
         return DCGM_ST_OK;
     }
 
-    for (unsigned int i = 0; i < std::size(desiredEvents); ++i)
+    for (auto const &gpu : eventMaskChangedGpus)
     {
-        if (desiredEvents[i])
+        log_debug("gpuId {}, desiredEvents x{}, m_currentEventMask x{}",
+                  gpu.gpuId,
+                  desiredEvents[gpu.gpuId],
+                  m_currentEventMask[gpu.gpuId]);
+    }
+
+    for (auto const &gpu : unregisteredGoeGpus)
+    {
+        nvmlGpuOperationalEventConfig_v1_t config {};
+        SafeCopyTo(config.uuid, gpu.uuid.c_str());
+        config.minLogLevel = NVML_GPU_OPERATIONAL_EVENT_LOG_LEVEL_ALL;
+        config.minSeverity = NVML_OPERATIONAL_EVENT_SEVERITY_ALL;
+
+        nvmlReturn = m_nvmlDriver->NvmlEventSetRegisterGpuOperationalEvents_v1(m_nvmlEventSet, &config);
+        switch (nvmlReturn)
         {
-            log_debug(
-                "gpuId {}, desiredEvents x{}, m_currentEventMask x{}", i, desiredEvents[i], m_currentEventMask[i]);
+            case NVML_SUCCESS:
+            {
+                DcgmLockGuard dlg(m_mutex);
+                m_gpuGoeState[gpu.gpuId] = GpuOperationalEventState::Active;
+            }
+                m_useGoeEventThread = true;
+                break;
+            case NVML_ERROR_FUNCTION_NOT_FOUND:
+            case NVML_ERROR_NOT_SUPPORTED:
+            case NVML_ERROR_INSUFFICIENT_RESOURCES:
+            {
+                DcgmLockGuard dlg(m_mutex);
+                m_gpuGoeState[gpu.gpuId] = GpuOperationalEventState::Unavailable;
+            }
+                log_debug("GPU Operational Events are unavailable for gpuId {}. Using legacy XID events.", gpu.gpuId);
+                break;
+            default:
+                log_error("ManageDeviceEvents: nvmlEventSetRegisterGpuOperationalEvents_v1 returned {} for gpuId {}",
+                          static_cast<int>(nvmlReturn),
+                          gpu.gpuId);
+                return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlReturn);
         }
     }
 
-    for (auto &[gpuId, safeNvmlHandle] : changedGpus)
+    for (auto const &gpu : eventMaskChangedGpus)
     {
-        auto appliedMask = desiredEvents[gpuId] & ~nvmlEventMigConfigChange;
-        nvmlReturn       = m_nvmlDriver->NvmlDeviceRegisterEvents(safeNvmlHandle, appliedMask, m_nvmlEventSet);
-        if (nvmlReturn == NVML_ERROR_NOT_SUPPORTED)
+        unsigned long long appliedMask = 0;
+
+        // The v3 wait API also delivers event-bit subscriptions, so retain them when GOE is enabled.
+        auto const maskToRegister = desiredEvents[gpu.gpuId] & ~nvmlEventMigConfigChange;
+        if (maskToRegister != 0)
         {
-            log_warning("ManageDeviceEvents: Desired events are not supported for gpuId: {}. Events mask: {}",
-                        (int)gpuId,
-                        appliedMask);
-            continue;
-        }
-        else if (nvmlReturn != NVML_SUCCESS)
-        {
-            log_error(
-                "ManageDeviceEvents: nvmlDeviceRegisterEvents returned {} for gpuId {}", (int)nvmlReturn, (int)gpuId);
-            return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlReturn);
+            nvmlReturn = m_nvmlDriver->NvmlDeviceRegisterEvents(gpu.safeNvmlHandle, maskToRegister, m_nvmlEventSet);
+            if (nvmlReturn == NVML_ERROR_NOT_SUPPORTED)
+            {
+                log_warning("ManageDeviceEvents: Desired events are not supported for gpuId: {}. Events mask: {}",
+                            gpu.gpuId,
+                            maskToRegister);
+                continue;
+            }
+            else if (nvmlReturn != NVML_SUCCESS)
+            {
+                log_error("ManageDeviceEvents: nvmlDeviceRegisterEvents returned {} for gpuId {}",
+                          static_cast<int>(nvmlReturn),
+                          gpu.gpuId);
+                return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlReturn);
+            }
+            appliedMask |= maskToRegister;
         }
 
-        if (desiredEvents[gpuId] & nvmlEventMigConfigChange)
+        if (desiredEvents[gpu.gpuId] & nvmlEventMigConfigChange)
         {
             // New nvml enables us to listen to MIG change event regardless MIG state.
             // Ignore NVML_ERROR_NOT_SUPPORTED to ensure backward compatibility with older drivers.
             nvmlReturn
-                = m_nvmlDriver->NvmlDeviceRegisterEvents(safeNvmlHandle, nvmlEventMigConfigChange, m_nvmlEventSet);
+                = m_nvmlDriver->NvmlDeviceRegisterEvents(gpu.safeNvmlHandle, nvmlEventMigConfigChange, m_nvmlEventSet);
             switch (nvmlReturn)
             {
                 case NVML_ERROR_NOT_SUPPORTED:
@@ -3538,16 +3611,16 @@ dcgmReturn_t DcgmCacheManager::ManageDeviceEvents(unsigned int /* addWatchOnGpuI
                 default:
                     log_error("ManageDeviceEvents: nvmlDeviceRegisterEvents returned {} for gpuId {}",
                               (int)nvmlReturn,
-                              (int)gpuId);
+                              (int)gpu.gpuId);
                     return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlReturn);
             }
         }
 
-        log_debug("Set nvmlIndex {} event mask to x{}", gpuId, appliedMask);
+        log_debug("Set nvmlIndex {} event mask to x{}", gpu.gpuId, appliedMask);
 
         {
-            DcgmLockGuard dlg         = DcgmLockGuard(m_mutex);
-            m_currentEventMask[gpuId] = appliedMask;
+            DcgmLockGuard dlg             = DcgmLockGuard(m_mutex);
+            m_currentEventMask[gpu.gpuId] = appliedMask;
         }
     }
 
@@ -3766,7 +3839,7 @@ dcgmReturn_t DcgmCacheManager::AddFieldWatch(dcgm_field_entity_group_t entityGro
                  * NvSwitch link fields in the NvSwitch field range are pushed by the
                  * NvSwitch module and can be serviced by NSCQ/NVSDM without NVML.
                  */
-                if (dcgmFieldId < DCGM_FI_FIRST_NVSWITCH_FIELD_ID || dcgmFieldId > DCGM_FI_LAST_NVSWITCH_FIELD_ID
+                if (dcgmFieldId < DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID || dcgmFieldId > DCGM_FI_SYSTEM_NVSWITCH_LAST_ID
                     || !IsModulePushedFieldId(dcgmFieldId))
                 {
                     bool const readerCanServiceBandwidth
@@ -3789,6 +3862,12 @@ dcgmReturn_t DcgmCacheManager::AddFieldWatch(dcgm_field_entity_group_t entityGro
     fieldMeta = DcgmFieldGetById(dcgmFieldId);
     if (!fieldMeta)
         return DCGM_ST_UNKNOWN_FIELD;
+
+    if (auto ret = DcgmValidateProfFieldWatchFrequency(entityGroupId, entityId, dcgmFieldId, monitorIntervalUsec);
+        ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
 
     if (fieldMeta->scope == DCGM_FS_GLOBAL && entityGroupId != DCGM_FE_NONE)
     {
@@ -3843,6 +3922,17 @@ dcgmReturn_t DcgmCacheManager::UpdateFieldWatch(dcgmcm_watch_info_p watchInfo,
     {
         dcgm_mutex_unlock(m_mutex);
         return DCGM_ST_NOT_WATCHED;
+    }
+
+    if (auto ret
+        = DcgmValidateProfFieldWatchFrequency(static_cast<dcgm_field_entity_group_t>(watchInfo->watchKey.entityGroupId),
+                                              watchInfo->watchKey.entityId,
+                                              watchInfo->watchKey.fieldId,
+                                              monitorIntervalUsec);
+        ret != DCGM_ST_OK)
+    {
+        dcgm_mutex_unlock(m_mutex);
+        return ret;
     }
 
     watchInfo->monitorIntervalUsec = monitorIntervalUsec;
@@ -4033,7 +4123,7 @@ dcgmReturn_t DcgmCacheManager::AddEntityFieldWatch(dcgm_field_entity_group_t ent
     bool wasAdded           = false;
     dcgm_watch_watcher_info_t newWatcher;
 
-    if (dcgmFieldId >= DCGM_FI_MAX_FIELDS)
+    if (dcgmFieldId >= DCGM_FI_SYSTEM_FIELD_MAX_IDS)
         return DCGM_ST_BADPARAM;
     else if (dcgmFieldId == DCGM_FI_DEV_INFOROM_CHECKSUM || dcgmFieldId == DCGM_FI_DEV_INFOROM_VALID)
     {
@@ -4263,9 +4353,10 @@ dcgmReturn_t DcgmCacheManager::RemoveEntityFieldWatch(dcgm_field_entity_group_t 
 {
     dcgmcm_watch_info_p watchInfo;
     dcgm_watch_watcher_info_t remWatcher;
-    dcgmReturn_t retSt = DCGM_ST_OK;
+    dcgmReturn_t retSt               = DCGM_ST_OK;
+    timeseries_p timeSeriesToDestroy = nullptr;
 
-    if (dcgmFieldId >= DCGM_FI_MAX_FIELDS)
+    if (dcgmFieldId >= DCGM_FI_SYSTEM_FIELD_MAX_IDS)
         return DCGM_ST_BADPARAM;
 
     /* Populate the cache manager version of watcher so we can remove it in this watchInfo's
@@ -4306,7 +4397,16 @@ dcgmReturn_t DcgmCacheManager::RemoveEntityFieldWatch(dcgm_field_entity_group_t 
         return DCGM_ST_NOT_WATCHED;
     }
 
-    RemoveWatcher(watchInfo, &remWatcher);
+    dcgmReturn_t const removeWatcherSt = RemoveWatcher(watchInfo, &remWatcher);
+    if (removeWatcherSt == DCGM_ST_OK && !watchInfo->isWatched)
+    {
+        ClearWatchInfo(watchInfo, 0);
+        if (clearCache)
+        {
+            timeSeriesToDestroy   = watchInfo->timeSeries;
+            watchInfo->timeSeries = nullptr;
+        }
+    }
 
     if (entityKeySupportsGpm)
     {
@@ -4315,6 +4415,12 @@ dcgmReturn_t DcgmCacheManager::RemoveEntityFieldWatch(dcgm_field_entity_group_t 
         {
             DCGM_LOG_ERROR << "Unexpected return " << retSt << " from m_gpmManager->RemoveWatcher()";
         }
+    }
+
+    dlg.reset(nullptr);
+    if (timeSeriesToDestroy)
+    {
+        timeseries_destroy(timeSeriesToDestroy);
     }
 
     DCGM_LOG_DEBUG << "RemoveEntityFieldWatch eg " << entityGroupId << ", eid " << entityId << ", fieldId "
@@ -4341,7 +4447,7 @@ dcgmReturn_t DcgmCacheManager::AddGlobalFieldWatch(unsigned short dcgmFieldId,
     bool wasAdded = false;
     dcgm_watch_watcher_info_t newWatcher;
 
-    if (dcgmFieldId >= DCGM_FI_MAX_FIELDS)
+    if (dcgmFieldId >= DCGM_FI_SYSTEM_FIELD_MAX_IDS)
         return DCGM_ST_BADPARAM;
 
     { /* Scoped lock */
@@ -4411,20 +4517,39 @@ dcgmReturn_t DcgmCacheManager::RemoveGlobalFieldWatch(unsigned short dcgmFieldId
 {
     dcgmcm_watch_info_p watchInfo;
     dcgm_watch_watcher_info_t remWatcher;
+    timeseries_p timeSeriesToDestroy = nullptr;
 
-    if (dcgmFieldId >= DCGM_FI_MAX_FIELDS)
+    if (dcgmFieldId >= DCGM_FI_SYSTEM_FIELD_MAX_IDS)
         return DCGM_ST_BADPARAM;
 
     /* Populate the cache manager version of watcher so we can remove it in this watchInfo's
        watcher table */
     remWatcher.watcher = watcher;
 
-    DcgmLockGuard dlg(m_mutex);
+    {
+        DcgmLockGuard dlg(m_mutex);
 
-    watchInfo = GetGlobalWatchInfo(dcgmFieldId, 0);
+        watchInfo = GetGlobalWatchInfo(dcgmFieldId, 0);
 
-    if (watchInfo)
-        RemoveWatcher(watchInfo, &remWatcher);
+        if (watchInfo)
+        {
+            dcgmReturn_t const removeWatcherSt = RemoveWatcher(watchInfo, &remWatcher);
+            if (removeWatcherSt == DCGM_ST_OK && !watchInfo->isWatched)
+            {
+                ClearWatchInfo(watchInfo, 0);
+                if (clearCache)
+                {
+                    timeSeriesToDestroy   = watchInfo->timeSeries;
+                    watchInfo->timeSeries = nullptr;
+                }
+            }
+        }
+    }
+
+    if (timeSeriesToDestroy)
+    {
+        timeseries_destroy(timeSeriesToDestroy);
+    }
 
     log_debug("RemoveGlobalFieldWatch dcgmFieldId {}, clearCache {}", dcgmFieldId, clearCache);
 
@@ -4546,7 +4671,7 @@ dcgmReturn_t DcgmCacheManager::GetUniquePidLists(dcgm_field_entity_group_t entit
 {
     if (!pidInfo || !numPids)
         return DCGM_ST_BADPARAM;
-    if (dcgmFieldId != DCGM_FI_DEV_GRAPHICS_PIDS && dcgmFieldId != DCGM_FI_DEV_COMPUTE_PIDS)
+    if (dcgmFieldId != DCGM_FI_DEV_GRAPHICS_PIDS && dcgmFieldId != DCGM_FI_DEV_GPU_COMPUTE_PIDS)
         return DCGM_ST_BADPARAM;
 
     dcgm_mutex_lock(m_mutex);
@@ -4574,7 +4699,7 @@ dcgmReturn_t DcgmCacheManager::GetUniquePidLists(dcgm_field_entity_group_t entit
 {
     if (!pids || !numPids)
         return DCGM_ST_BADPARAM;
-    if (dcgmFieldId != DCGM_FI_DEV_GRAPHICS_PIDS && dcgmFieldId != DCGM_FI_DEV_COMPUTE_PIDS)
+    if (dcgmFieldId != DCGM_FI_DEV_GRAPHICS_PIDS && dcgmFieldId != DCGM_FI_DEV_GPU_COMPUTE_PIDS)
         return DCGM_ST_BADPARAM;
 
     dcgm_mutex_lock(m_mutex);
@@ -4651,7 +4776,8 @@ dcgmReturn_t DcgmCacheManager::GetUniquePidUtilLists(dcgm_field_entity_group_t e
 {
     if (!processUtilSamples || !numUniqueSamples)
         return DCGM_ST_BADPARAM;
-    if (dcgmFieldId != DCGM_FI_DEV_GPU_UTIL_SAMPLES && dcgmFieldId != DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES)
+    if (dcgmFieldId != DCGM_FI_DEV_GPU_UTIL_SAMPLES && dcgmFieldId != DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES
+        && dcgmFieldId != DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO && dcgmFieldId != DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO)
         return DCGM_ST_BADPARAM;
 
     dcgm_mutex_lock(m_mutex);
@@ -5853,27 +5979,30 @@ dcgmReturn_t DcgmCacheManager::AppendSamples(DcgmFvBuffer *fvBuffer)
         if (watchInfo->maxAgeUsec)
             expireTime = now - watchInfo->maxAgeUsec;
 
-        threadCtx.watchInfo = watchInfo;
+        bool const allowUnwatchedCacheWrite = fieldMeta->scope == DCGM_FS_GLOBAL;
+        threadCtx.watchInfo                 = watchInfo;
+        // Global module results are published without a client watch.
         threadCtx.entityKey = watchInfo->watchKey;
 
         switch (fv->fieldType)
         {
             case DCGM_FT_DOUBLE:
-                AppendEntityDouble(threadCtx, fv->value.dbl, 0.0, fv->timestamp, expireTime);
+                AppendEntityDouble(threadCtx, fv->value.dbl, 0.0, fv->timestamp, expireTime, allowUnwatchedCacheWrite);
                 break;
 
             case DCGM_FT_INT64:
-                AppendEntityInt64(threadCtx, fv->value.i64, 0, fv->timestamp, expireTime);
+                AppendEntityInt64(threadCtx, fv->value.i64, 0, fv->timestamp, expireTime, allowUnwatchedCacheWrite);
                 break;
 
             case DCGM_FT_STRING:
-                AppendEntityString(threadCtx, fv->value.str, fv->timestamp, expireTime);
+                AppendEntityString(threadCtx, fv->value.str, fv->timestamp, expireTime, allowUnwatchedCacheWrite);
                 break;
 
             case DCGM_FT_BINARY:
             {
                 size_t valueSize = (size_t)fv->length - (sizeof(*fv) - sizeof(fv->value));
-                AppendEntityBlob(threadCtx, fv->value.blob, valueSize, fv->timestamp, expireTime);
+                AppendEntityBlob(
+                    threadCtx, fv->value.blob, valueSize, fv->timestamp, expireTime, allowUnwatchedCacheWrite);
                 break;
             }
 
@@ -5939,10 +6068,11 @@ dcgmReturn_t DcgmCacheManager::InjectSamples(dcgm_field_entity_group_t entityGro
     if (watchInfo->hasSubscribedWatchers)
         threadCtx.initFvBuffer();
 
-    threadCtx.watchInfo               = watchInfo;
-    threadCtx.entityKey.entityGroupId = entityGroupId;
-    threadCtx.entityKey.entityId      = entityId;
-    threadCtx.entityKey.fieldId       = fieldMeta->fieldId;
+    bool const allowUnwatchedCacheWrite = true;
+    threadCtx.watchInfo                 = watchInfo;
+    threadCtx.entityKey.entityGroupId   = entityGroupId;
+    threadCtx.entityKey.entityId        = entityId;
+    threadCtx.entityKey.fieldId         = fieldMeta->fieldId;
 
     now        = timelib_usecSince1970();
     expireTime = 0;
@@ -5967,13 +6097,21 @@ dcgmReturn_t DcgmCacheManager::InjectSamples(dcgm_field_entity_group_t entityGro
         switch (fieldMeta->fieldType)
         {
             case DCGM_FT_DOUBLE:
-                AppendEntityDouble(
-                    threadCtx, currentSample->val.d, currentSample->val2.d, currentSample->timestamp, expireTime);
+                AppendEntityDouble(threadCtx,
+                                   currentSample->val.d,
+                                   currentSample->val2.d,
+                                   currentSample->timestamp,
+                                   expireTime,
+                                   allowUnwatchedCacheWrite);
                 break;
 
             case DCGM_FT_INT64:
-                AppendEntityInt64(
-                    threadCtx, currentSample->val.i64, currentSample->val2.i64, currentSample->timestamp, expireTime);
+                AppendEntityInt64(threadCtx,
+                                  currentSample->val.i64,
+                                  currentSample->val2.i64,
+                                  currentSample->timestamp,
+                                  expireTime,
+                                  allowUnwatchedCacheWrite);
                 break;
 
             case DCGM_FT_STRING:
@@ -5987,7 +6125,8 @@ dcgmReturn_t DcgmCacheManager::InjectSamples(dcgm_field_entity_group_t entityGro
                     return DCGM_ST_BADPARAM;
                 }
 
-                AppendEntityString(threadCtx, currentSample->val.str, currentSample->timestamp, expireTime);
+                AppendEntityString(
+                    threadCtx, currentSample->val.str, currentSample->timestamp, expireTime, allowUnwatchedCacheWrite);
                 break;
 
             case DCGM_FT_BINARY:
@@ -6005,7 +6144,8 @@ dcgmReturn_t DcgmCacheManager::InjectSamples(dcgm_field_entity_group_t entityGro
                                  currentSample->val.blob,
                                  currentSample->val2.ptrSize,
                                  currentSample->timestamp,
-                                 expireTime);
+                                 expireTime,
+                                 allowUnwatchedCacheWrite);
                 break;
 
             default:
@@ -6163,9 +6303,11 @@ bool DcgmCacheManager::IsModulePushedFieldId(unsigned int fieldId)
      * was the root cause of DCGM-6546.
      */
 
-    if ((fieldId >= DCGM_FI_FIRST_NVSWITCH_FIELD_ID && fieldId < DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0)
+    if ((fieldId >= DCGM_FI_SYSTEM_NVSWITCH_FIRST_ID && fieldId < DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0)
         || (fieldId > DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL && fieldId < DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0)
-        || (fieldId > DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL && fieldId <= DCGM_FI_LAST_NVSWITCH_FIELD_ID))
+        || (fieldId > DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL && fieldId <= DCGM_FI_SYSTEM_NVSWITCH_LAST_ID)
+        || (fieldId >= DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS && fieldId <= DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL)
+        || (fieldId >= DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL && fieldId <= DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL))
     {
         return true;
     }
@@ -6175,12 +6317,14 @@ bool DcgmCacheManager::IsModulePushedFieldId(unsigned int fieldId)
         return true;
     }
 
-    if (fieldId >= DCGM_FI_SYSMON_FIRST_ID && fieldId <= DCGM_FI_SYSMON_LAST_ID)
+    if (DCGM_FIELD_ID_IS_SYSMON_FIELD(fieldId))
     {
         return true;
     }
 
-    if (fieldId >= DCGM_FI_DEV_FIRST_CONNECTX_FIELD_ID && fieldId <= DCGM_FI_DEV_LAST_CONNECTX_FIELD_ID)
+    if ((fieldId >= DCGM_FI_SYSTEM_CONNECTX_FIRST_ID && fieldId <= DCGM_FI_SYSTEM_CONNECTX_LAST_ID)
+        || fieldId == DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND
+        || fieldId == DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND)
     {
         return true;
     }
@@ -7438,9 +7582,11 @@ static bool FieldSupportsLiveUpdates(dcgm_field_entity_group_t entityGroupId, un
     {
         case DCGM_FI_DEV_VGPU_SUPPORTED_INFO:
         case DCGM_FI_DEV_GRAPHICS_PIDS:
-        case DCGM_FI_DEV_COMPUTE_PIDS:
+        case DCGM_FI_DEV_GPU_COMPUTE_PIDS:
         case DCGM_FI_DEV_GPU_UTIL_SAMPLES:
         case DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES:
+        case DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO:
+        case DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO:
             return false;
 
         default:
@@ -8100,7 +8246,21 @@ dcgmReturn_t DcgmCacheManager::ActuallyUpdateGpuFieldValues(dcgmcm_update_thread
                         case DCGM_FI_DEV_GPU_RELIABILITY_THROTTLE_SECONDS_TOTAL:
                         case DCGM_FI_DEV_GPU_APP_THROTTLE_SECONDS_TOTAL:
                         case DCGM_FI_DEV_GPU_BASE_THROTTLE_SECONDS_TOTAL:
-                            value /= 1e9; /* NVML perf-policy counters are nanoseconds */
+                        case DCGM_FI_DEV_GPU_SW_THERMAL_THROTTLE_SECONDS_TOTAL:
+                        case DCGM_FI_DEV_GPU_HW_THERMAL_THROTTLE_SECONDS_TOTAL:
+                        case DCGM_FI_DEV_GPU_HW_POWER_BRAKE_THROTTLE_SECONDS_TOTAL:
+                            value /= 1e9; /* NVML throttle counters are nanoseconds */
+                            break;
+                        case DCGM_FI_DEV_PWR_SMOOTHING_MAX_TMP_FLOOR_RATIO:
+                        case DCGM_FI_DEV_PWR_SMOOTHING_MIN_TMP_FLOOR_RATIO:
+                        case DCGM_FI_DEV_PWR_SMOOTHING_LIFETIME_REMAINING_RATIO:
+                        case DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_TMP_FLOOR_RATIO:
+                        case DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_TMP_FLOOR_RATIO:
+                            value /= 100.0; /* NVML power smoothing fields report percentages */
+                            break;
+                        case DCGM_FI_DEV_PWR_SMOOTHING_PROFILE_RAMP_DOWN_HYST_SECONDS:
+                        case DCGM_FI_DEV_PWR_SMOOTHING_ADMIN_OVERRIDE_RAMP_DOWN_HYST_SECONDS:
+                            value /= 1e3; /* NVML power smoothing hysteresis is milliseconds */
                             break;
                         default:
                             break;
@@ -8469,7 +8629,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityDouble(dcgmcm_update_thread_t &thread
                                                   double value1,
                                                   double value2,
                                                   timelib64_t timestamp,
-                                                  timelib64_t oldestKeepTimestamp)
+                                                  timelib64_t oldestKeepTimestamp,
+                                                  bool allowUnwatchedCacheWrite)
 {
     dcgmReturn_t dcgmReturn;
     dcgmcm_watch_info_p watchInfo = threadCtx.watchInfo;
@@ -8490,7 +8651,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityDouble(dcgmcm_update_thread_t &thread
     {
         dcgmMutexReturn_t mutexSt = dcgm_mutex_lock_me(m_mutex);
 
-        if (!watchInfo->timeSeries)
+        bool const shouldCache = allowUnwatchedCacheWrite || watchInfo->isWatched || watchInfo->timeSeries;
+        if (shouldCache && !watchInfo->timeSeries)
         {
             dcgmReturn = AllocWatchInfoTimeSeries(watchInfo, TS_TYPE_DOUBLE);
             if (dcgmReturn != DCGM_ST_OK)
@@ -8501,8 +8663,11 @@ dcgmReturn_t DcgmCacheManager::AppendEntityDouble(dcgmcm_update_thread_t &thread
             }
         }
 
-        timeseries_insert_double_coerce(watchInfo->timeSeries, timestamp, value1, value2);
-        EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        if (shouldCache)
+        {
+            timeseries_insert_double_coerce(watchInfo->timeSeries, timestamp, value1, value2);
+            EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        }
 
         if (mutexSt == DCGM_MUTEX_ST_OK)
             dcgm_mutex_unlock(m_mutex);
@@ -8567,7 +8732,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityInt64(dcgmcm_update_thread_t &threadC
                                                  long long value1,
                                                  long long value2,
                                                  timelib64_t timestamp,
-                                                 timelib64_t oldestKeepTimestamp)
+                                                 timelib64_t oldestKeepTimestamp,
+                                                 bool allowUnwatchedCacheWrite)
 {
     dcgmReturn_t dcgmReturn;
     dcgmcm_watch_info_p watchInfo = threadCtx.watchInfo;
@@ -8587,7 +8753,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityInt64(dcgmcm_update_thread_t &threadC
     {
         dcgmMutexReturn_t mutexSt = dcgm_mutex_lock_me(m_mutex);
 
-        if (!watchInfo->timeSeries)
+        bool const shouldCache = allowUnwatchedCacheWrite || watchInfo->isWatched || watchInfo->timeSeries;
+        if (shouldCache && !watchInfo->timeSeries)
         {
             dcgmReturn = AllocWatchInfoTimeSeries(watchInfo, TS_TYPE_INT64);
             if (dcgmReturn != DCGM_ST_OK)
@@ -8598,8 +8765,11 @@ dcgmReturn_t DcgmCacheManager::AppendEntityInt64(dcgmcm_update_thread_t &threadC
             }
         }
 
-        timeseries_insert_int64_coerce(watchInfo->timeSeries, timestamp, value1, value2);
-        EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        if (shouldCache)
+        {
+            timeseries_insert_int64_coerce(watchInfo->timeSeries, timestamp, value1, value2);
+            EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        }
 
         if (mutexSt == DCGM_MUTEX_ST_OK)
             dcgm_mutex_unlock(m_mutex);
@@ -8621,7 +8791,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityInt64(dcgmcm_update_thread_t &threadC
 dcgmReturn_t DcgmCacheManager::AppendEntityString(dcgmcm_update_thread_t &threadCtx,
                                                   const char *value,
                                                   timelib64_t timestamp,
-                                                  timelib64_t oldestKeepTimestamp)
+                                                  timelib64_t oldestKeepTimestamp,
+                                                  bool allowUnwatchedCacheWrite)
 {
     dcgmReturn_t dcgmReturn;
     dcgmcm_watch_info_p watchInfo = threadCtx.watchInfo;
@@ -8641,7 +8812,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityString(dcgmcm_update_thread_t &thread
     {
         dcgmMutexReturn_t mutexSt = dcgm_mutex_lock_me(m_mutex);
 
-        if (!watchInfo->timeSeries)
+        bool const shouldCache = allowUnwatchedCacheWrite || watchInfo->isWatched || watchInfo->timeSeries;
+        if (shouldCache && !watchInfo->timeSeries)
         {
             dcgmReturn = AllocWatchInfoTimeSeries(watchInfo, TS_TYPE_STRING);
             if (dcgmReturn != DCGM_ST_OK)
@@ -8652,8 +8824,11 @@ dcgmReturn_t DcgmCacheManager::AppendEntityString(dcgmcm_update_thread_t &thread
             }
         }
 
-        timeseries_insert_string(watchInfo->timeSeries, timestamp, value);
-        EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        if (shouldCache)
+        {
+            timeseries_insert_string(watchInfo->timeSeries, timestamp, value);
+            EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        }
 
         if (mutexSt == DCGM_MUTEX_ST_OK)
             dcgm_mutex_unlock(m_mutex);
@@ -8675,7 +8850,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityBlob(dcgmcm_update_thread_t &threadCt
                                                 void *value,
                                                 int valueSize,
                                                 timelib64_t timestamp,
-                                                timelib64_t oldestKeepTimestamp)
+                                                timelib64_t oldestKeepTimestamp,
+                                                bool allowUnwatchedCacheWrite)
 {
     dcgmReturn_t dcgmReturn;
     dcgmcm_watch_info_p watchInfo = threadCtx.watchInfo;
@@ -8696,7 +8872,8 @@ dcgmReturn_t DcgmCacheManager::AppendEntityBlob(dcgmcm_update_thread_t &threadCt
     {
         dcgmMutexReturn_t mutexSt = dcgm_mutex_lock_me(m_mutex);
 
-        if (!watchInfo->timeSeries)
+        bool const shouldCache = allowUnwatchedCacheWrite || watchInfo->isWatched || watchInfo->timeSeries;
+        if (shouldCache && !watchInfo->timeSeries)
         {
             dcgmReturn = AllocWatchInfoTimeSeries(watchInfo, TS_TYPE_BLOB);
             if (dcgmReturn != DCGM_ST_OK)
@@ -8707,8 +8884,11 @@ dcgmReturn_t DcgmCacheManager::AppendEntityBlob(dcgmcm_update_thread_t &threadCt
             }
         }
 
-        timeseries_insert_blob(watchInfo->timeSeries, timestamp, value, valueSize);
-        EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        if (shouldCache)
+        {
+            timeseries_insert_blob(watchInfo->timeSeries, timestamp, value, valueSize);
+            EnforceWatchInfoQuota(watchInfo, timestamp, oldestKeepTimestamp);
+        }
 
         if (mutexSt == DCGM_MUTEX_ST_OK)
             dcgm_mutex_unlock(m_mutex);
@@ -8912,13 +9092,13 @@ void DcgmCacheManager::RecordXidForGpu(unsigned int gpuId,
      * because of the for loop condition */
     watchInfo->lastStatus = nvmlReturn;
 
-    AppendEntityInt64(threadCtx, eventData, 0, now, expireTime);
+    AppendEntityInt64(threadCtx, eventData, 0, now, expireTime, true);
 }
 
 /*****************************************************************************/
 void DcgmCacheManager::RecordXidForComputeInstance(unsigned int gpuId,
                                                    dcgmcm_update_thread_t &threadCtx,
-                                                   nvmlEventData_t &eventData,
+                                                   nvmlEventData_t const &eventData,
                                                    nvmlReturn_t nvmlReturn,
                                                    timelib64_t now)
 {
@@ -8942,7 +9122,7 @@ void DcgmCacheManager::RecordXidForComputeInstance(unsigned int gpuId,
 
             watchInfo->lastStatus = nvmlReturn;
 
-            AppendEntityInt64(threadCtx, eventData.eventData, 0, now, expireTime);
+            AppendEntityInt64(threadCtx, eventData.eventData, 0, now, expireTime, true);
         }
     }
     else
@@ -8955,7 +9135,7 @@ void DcgmCacheManager::RecordXidForComputeInstance(unsigned int gpuId,
 /*****************************************************************************/
 void DcgmCacheManager::RecordXidForGpuInstance(unsigned int gpuId,
                                                dcgmcm_update_thread_t &threadCtx,
-                                               nvmlEventData_t &eventData,
+                                               nvmlEventData_t const &eventData,
                                                nvmlReturn_t nvmlReturn,
                                                timelib64_t now)
 {
@@ -8977,7 +9157,7 @@ void DcgmCacheManager::RecordXidForGpuInstance(unsigned int gpuId,
 
             watchInfo->lastStatus = nvmlReturn;
 
-            AppendEntityInt64(threadCtx, eventData.eventData, 0, now, expireTime);
+            AppendEntityInt64(threadCtx, eventData.eventData, 0, now, expireTime, true);
         }
     }
     else
@@ -9107,6 +9287,24 @@ void DcgmCacheManager::UpdateLostGpus()
 /*****************************************************************************/
 void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
 {
+    if (m_useGoeEventThread)
+    {
+        log_debug("Using GOE event thread");
+        EventThreadMainV3(eventThread);
+    }
+    else
+    {
+        log_debug("Using legacy event thread");
+        EventThreadMainV2(eventThread);
+    }
+}
+
+/*****************************************************************************/
+void DcgmCacheManager::EventThreadMainV2(DcgmCacheManagerEventThread *eventThread)
+{
+    static constexpr auto EVENT_LOOP_INTERVAL_SEC    = std::chrono::seconds { 1 };
+    static constexpr auto eventLoopSleepIntervalUsec = DcgmNs::Timelib::ToLegacyTimestamp(EVENT_LOOP_INTERVAL_SEC);
+
     nvmlReturn_t nvmlReturn;
     nvmlEventData_t eventData = {};
     unsigned int nvmlGpuIndex;
@@ -9115,7 +9313,6 @@ void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
     int numErrors          = 0;
     unsigned int timeoutMs = 0; // Do not block in the NVML event call
     dcgmcm_update_thread_t threadCtx;
-    static const unsigned int MIG_RECONFIG_DELAY_TIMEOUT = 10000000; // 10 seconds in microseconds
 
     if (!m_nvmlLoaded.load(std::memory_order_acquire))
     {
@@ -9129,7 +9326,8 @@ void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
         TaskRunner::Stop(); /* Skip the next loop */
     }
 
-    auto fatalXids = ReadEnvForFatalXids();
+    auto fatalXids         = ReadEnvForFatalXids();
+    auto nextLostGpuUpdate = std::chrono::steady_clock::time_point::min();
 
     while (!eventThread->ShouldStop())
     {
@@ -9176,11 +9374,16 @@ void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
         {
             // Verify that all the GPUs being tracked by the CM are still detected by NVML.
             // Update status of GPUs that may have fallen off the bus.
-            UpdateLostGpus();
+            // Keep GPU discovery periodic while queued events drain without sleeping.
+            if (std::chrono::steady_clock::now() >= nextLostGpuUpdate)
+            {
+                UpdateLostGpus();
+                nextLostGpuUpdate = std::chrono::steady_clock::now() + EVENT_LOOP_INTERVAL_SEC;
+            }
 
             if (!m_nvmlEventSetInitialized)
             {
-                Sleep(1000000);
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
                 continue;
             }
 
@@ -9194,7 +9397,7 @@ void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
             {
                 // This happens often and is expected to. Only log if set to verbose to reduce noise
                 DCGM_LOG_VERBOSE << "nvmlEventSetWait timeout.";
-                Sleep(1000000);
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
                 continue; /* We expect to get this 99.9% of the time. Keep on reading */
             }
             else if (nvmlReturn != NVML_SUCCESS)
@@ -9207,7 +9410,7 @@ void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
                     this will cripple event reading, but it will prevent DCGM from using 100% CPU */
                     log_fatal("Quitting EventThreadMain() after {} errors.", numErrors);
                 }
-                Sleep(1000000);
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
                 continue;
             }
 
@@ -9220,7 +9423,7 @@ void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
             if (nvmlReturn != NVML_SUCCESS)
             {
                 log_warning("Unable to convert device handle to index");
-                Sleep(1000000);
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
                 continue;
             }
 
@@ -9228,73 +9431,403 @@ void DcgmCacheManager::EventThreadMain(DcgmCacheManagerEventThread *eventThread)
             if (!gpuIdOpt)
             {
                 log_warning("failed to get the gpu id from nvml index: {}.", nvmlGpuIndex);
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
                 continue;
             }
 
             gpuId = *gpuIdOpt;
             log_debug("Got nvmlEvent {} for gpuId {}", eventData.eventType, gpuId);
 
-            switch (eventData.eventType)
-            {
-                case nvmlEventTypeXidCriticalError:
-                    if (!m_driverIsR450OrNewer || m_gpus[gpuId].migEnabled == false)
-                    {
-                        RecordXidForGpu(gpuId, threadCtx, eventData.eventData, nvmlReturn, now);
-                    }
-                    else if (eventData.gpuInstanceId == DCGM_BLANK_ENTITY_ID
-                             && eventData.computeInstanceId == DCGM_BLANK_ENTITY_ID)
-                    {
-                        RecordXidForGpu(gpuId, threadCtx, eventData.eventData, nvmlReturn, now);
-                    }
-                    else if (eventData.computeInstanceId != DCGM_BLANK_ENTITY_ID)
-                    {
-                        RecordXidForComputeInstance(gpuId, threadCtx, eventData, nvmlReturn, now);
-                    }
-                    else
-                    {
-                        RecordXidForGpuInstance(gpuId, threadCtx, eventData, nvmlReturn, now);
-                    }
-                    break;
-
-                case nvmlEventMigConfigChange:
-                {
-                    updatedMigGpuId = gpuId;
-
-                    dcgmMutexReturn_t mutexSt = dcgm_mutex_lock_me(m_mutex);
-                    // If the user has requested that we delay processing this event within a reasonable timeout,
-                    // then do so.
-                    dcgmReturn_t ret = DCGM_ST_OK;
-                    if (now - m_delayedMigReconfigProcessingTimestamp >= MIG_RECONFIG_DELAY_TIMEOUT)
-                    {
-                        ClearGpuMigInfo(m_gpus[gpuId]);
-                        ret = InitializeGpuInstances(m_gpus[gpuId]);
-                    }
-                    if (mutexSt != DCGM_MUTEX_ST_LOCKEDBYME)
-                        dcgm_mutex_unlock(m_mutex);
-
-                    if (ret != DCGM_ST_OK)
-                    {
-                        DCGM_LOG_ERROR << "Could not re-initialize MIG information for GPU " << gpuId << ": "
-                                       << errorString(ret);
-                    }
-
-                    break;
-                }
-
-                default:
-                    log_warning("Unhandled event type {:X}", eventData.eventType);
-                    break;
-            }
+            ProcessNvmlEvent(eventData, gpuId, threadCtx, now, updatedMigGpuId);
 
             if (threadCtx.fvBuffer)
+            {
                 UpdateFvSubscribers(threadCtx);
+            }
 
             if (updatedMigGpuId != DCGM_MAX_NUM_DEVICES)
             {
                 NotifyMigUpdateSubscribers(updatedMigGpuId);
             }
         }
-        Sleep(1000000);
+        else
+        {
+            eventThread->Sleep(eventLoopSleepIntervalUsec);
+        }
+    }
+}
+
+/*****************************************************************************/
+std::optional<unsigned int> DcgmCacheManager::GetGpuIdFromUuid(std::string_view uuid) const
+{
+    DcgmLockGuard dlg(m_mutex);
+    for (auto const &gpu : m_gpus | std::views::take(m_numGpus))
+    {
+        if (uuid == gpu.uuid)
+        {
+            return gpu.gpuId;
+        }
+    }
+    return std::nullopt;
+}
+
+/*****************************************************************************/
+void DcgmCacheManager::ProcessNvmlEvent(nvmlEventData_t const &eventData,
+                                        unsigned int gpuId,
+                                        dcgmcm_update_thread_t &threadCtx,
+                                        timelib64_t now,
+                                        unsigned int &updatedMigGpuId)
+{
+    static constexpr auto migReconfigDelayTimeout = DcgmNs::Timelib::ToLegacyTimestamp(std::chrono::seconds { 10 });
+
+    switch (eventData.eventType)
+    {
+        case nvmlEventTypeXidCriticalError:
+            if (!m_driverIsR450OrNewer || !IsGpuMigEnabled(gpuId))
+            {
+                RecordXidForGpu(gpuId, threadCtx, eventData.eventData, NVML_SUCCESS, now);
+            }
+            else if (eventData.gpuInstanceId == DCGM_BLANK_ENTITY_ID
+                     && eventData.computeInstanceId == DCGM_BLANK_ENTITY_ID)
+            {
+                RecordXidForGpu(gpuId, threadCtx, eventData.eventData, NVML_SUCCESS, now);
+            }
+            else if (eventData.computeInstanceId != DCGM_BLANK_ENTITY_ID)
+            {
+                RecordXidForComputeInstance(gpuId, threadCtx, eventData, NVML_SUCCESS, now);
+            }
+            else
+            {
+                RecordXidForGpuInstance(gpuId, threadCtx, eventData, NVML_SUCCESS, now);
+            }
+            break;
+
+        case nvmlEventMigConfigChange:
+        {
+            updatedMigGpuId = gpuId;
+
+            dcgmMutexReturn_t mutexSt = dcgm_mutex_lock_me(m_mutex);
+            // If the user has requested that we delay processing this event within a reasonable timeout, then do so.
+            dcgmReturn_t ret = DCGM_ST_OK;
+            if (now - m_delayedMigReconfigProcessingTimestamp >= migReconfigDelayTimeout)
+            {
+                ClearGpuMigInfo(m_gpus[gpuId]);
+                ret = InitializeGpuInstances(m_gpus[gpuId]);
+            }
+            if (mutexSt != DCGM_MUTEX_ST_LOCKEDBYME)
+            {
+                dcgm_mutex_unlock(m_mutex);
+            }
+
+            if (ret != DCGM_ST_OK)
+            {
+                DCGM_LOG_ERROR << "Could not re-initialize MIG information for GPU " << gpuId << ": "
+                               << errorString(ret);
+            }
+            break;
+        }
+
+        default:
+            log_warning("Unhandled event type {:X}", eventData.eventType);
+            break;
+    }
+}
+
+/*****************************************************************************/
+bool DcgmCacheManager::ShouldRecordXidEvent(unsigned int gpuId,
+                                            unsigned long long xidCode,
+                                            XidEventSource source,
+                                            std::chrono::steady_clock::time_point observedAt)
+{
+    auto &unmatchedEvents = m_unmatchedXidEvents[gpuId];
+
+    std::erase_if(unmatchedEvents, [observedAt](UnmatchedXidEvent const &event) {
+        return observedAt - event.observedAt > c_xidDedupWindow;
+    });
+
+    bool duplicateFound = false;
+    DcgmNs::Utils::EraseIf(unmatchedEvents, [&duplicateFound, xidCode, source](UnmatchedXidEvent const &event) {
+        if (duplicateFound)
+        {
+            return false;
+        }
+
+        duplicateFound = event.xidCode == xidCode && event.source != source;
+        return duplicateFound;
+    });
+    if (duplicateFound)
+    {
+        log_debug("Matched duplicate XID {} for gpuId {} across the legacy and GOE event APIs", xidCode, gpuId);
+        return false;
+    }
+
+    if (unmatchedEvents.size() == c_maxUnmatchedXidEventsPerGpu)
+    {
+        unmatchedEvents.pop_front();
+    }
+    unmatchedEvents.push_back(UnmatchedXidEvent {
+        .xidCode    = xidCode,
+        .source     = source,
+        .observedAt = observedAt,
+    });
+    return true;
+}
+
+/*****************************************************************************/
+std::optional<unsigned int> DcgmCacheManager::GetGoeLegacyXid(nvmlEventSetGetContextInfo_v1_t const &contextInfo,
+                                                              unsigned int gpuId)
+{
+    nvmlEventSetGetGpuOperationalEventContextLegacyXid_v1_t legacyXidContext {
+        .index   = contextInfo.index,
+        .xidCode = 0,
+    };
+    auto nvmlReturn
+        = m_nvmlDriver->NvmlEventSetGetGpuOperationalEventContextLegacyXid_v1(m_nvmlEventSet, &legacyXidContext);
+    if (nvmlReturn == NVML_ERROR_NOT_FOUND || nvmlReturn == NVML_ERROR_NOT_SUPPORTED
+        || nvmlReturn == NVML_ERROR_FUNCTION_NOT_FOUND)
+    {
+        // Driver 616.15 returns NOT_FOUND for valid legacy-XID contexts due to a bad size check;
+        // older drivers may not provide the decoded accessor.
+        log_debug("Falling back to raw GOE legacy XID context {} for gpuId {}", contextInfo.index, gpuId);
+
+        unsigned int constexpr maxAllowedPayloadSize = 4096;
+        if (contextInfo.dataSize < sizeof(legacyXidContext.xidCode) || contextInfo.dataSize > maxAllowedPayloadSize)
+        {
+            log_warning("GOE legacy XID context {} for gpuId {} has invalid payload size {}",
+                        contextInfo.index,
+                        gpuId,
+                        contextInfo.dataSize);
+            return std::nullopt;
+        }
+
+        std::vector<std::byte> rawPayload(contextInfo.dataSize);
+        nvmlEventSetGetContextData_v1_t contextData {
+            .data     = rawPayload.data(),
+            .index    = contextInfo.index,
+            .dataSize = static_cast<unsigned int>(rawPayload.size()),
+        };
+        nvmlReturn = m_nvmlDriver->NvmlEventSetGetContextData_v1(m_nvmlEventSet, &contextData);
+        if (nvmlReturn != NVML_SUCCESS)
+        {
+            log_warning("Failed to get raw GOE legacy XID fallback context {} for gpuId {}: {}",
+                        contextInfo.index,
+                        gpuId,
+                        nvmlReturn);
+            return std::nullopt;
+        }
+
+        std::memcpy(&legacyXidContext.xidCode, rawPayload.data(), sizeof(legacyXidContext.xidCode));
+    }
+    else if (nvmlReturn != NVML_SUCCESS)
+    {
+        log_warning(
+            "Failed to get decoded GOE legacy XID context {} for gpuId {}: {}", contextInfo.index, gpuId, nvmlReturn);
+        return std::nullopt;
+    }
+
+    return legacyXidContext.xidCode;
+}
+
+/*****************************************************************************/
+void DcgmCacheManager::EventThreadMainV3(DcgmCacheManagerEventThread *eventThread)
+{
+    static constexpr auto EVENT_LOOP_INTERVAL_SEC    = std::chrono::seconds { 1 };
+    static constexpr auto eventLoopSleepIntervalUsec = DcgmNs::Timelib::ToLegacyTimestamp(EVENT_LOOP_INTERVAL_SEC);
+
+    int numErrors          = 0;
+    unsigned int timeoutMs = 0; // Do not block in the NVML event call
+    dcgmcm_update_thread_t threadCtx;
+
+    if (!m_nvmlLoaded.load(std::memory_order_acquire))
+    {
+        return;
+    }
+
+    if (!m_nvmlEventSetInitialized)
+    {
+        log_error("event set not initialized");
+        TaskRunner::Stop();
+    }
+
+    auto fatalXids         = ReadEnvForFatalXids();
+    auto nextLostGpuUpdate = std::chrono::steady_clock::time_point::min();
+
+    while (!eventThread->ShouldStop())
+    {
+        unsigned int updatedMigGpuId = DCGM_MAX_NUM_DEVICES;
+
+        threadCtx.Clear();
+        if (!threadCtx.fvBuffer && m_haveAnyLiveSubscribers)
+        {
+            threadCtx.initFvBuffer();
+        }
+
+        std::vector<std::unique_ptr<KmsgXidData>> kmsgXids = m_kmsgThread->GetParsedKmsgXids();
+        for (auto const &kmsgXid : kmsgXids)
+        {
+            if (!pciBusGpuIdMap.contains(dcgmStrToLower(kmsgXid->pciBdf)))
+            {
+                log_error("PCI slot information parsed from /dev/kmsg is invalid: {}", kmsgXid->pciBdf);
+                continue;
+            }
+
+            auto gpuId = pciBusGpuIdMap[kmsgXid->pciBdf];
+            RecordXidForGpu(gpuId, threadCtx, kmsgXid->xid, NVML_SUCCESS, kmsgXid->timestamp);
+            if (fatalXids.contains(kmsgXid->xid))
+            {
+                m_skipDriverCalls = true;
+                log_error(
+                    "XID {} detected in /dev/kmsg. Hostengine restart required. Ensure nvidia-smi is responsive before attempting to restart the hostengine.",
+                    kmsgXid->xid);
+            }
+            else
+            {
+                log_error("XID {} detected on GPU {}({}) in /dev/kmsg.", kmsgXid->xid, gpuId, kmsgXid->pciBdf);
+            }
+        }
+
+        if (!m_skipDriverCalls)
+        {
+            // Keep GPU discovery periodic while queued events drain without sleeping.
+            if (std::chrono::steady_clock::now() >= nextLostGpuUpdate)
+            {
+                UpdateLostGpus();
+                nextLostGpuUpdate = std::chrono::steady_clock::now() + EVENT_LOOP_INTERVAL_SEC;
+            }
+
+            if (!m_nvmlEventSetInitialized)
+            {
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
+                continue;
+            }
+
+            nvmlEventSetWait_v3_t eventData {};
+            eventData.timeoutMs     = timeoutMs;
+            nvmlReturn_t nvmlReturn = m_nvmlDriver->NvmlEventSetWait_v3(m_nvmlEventSet, &eventData);
+            if (nvmlReturn == NVML_ERROR_TIMEOUT)
+            {
+                DCGM_LOG_VERBOSE << "nvmlEventSetWait_v3 timeout.";
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
+                continue;
+            }
+            else if (nvmlReturn != NVML_SUCCESS)
+            {
+                log_warning("Got st {} from nvmlEventSetWait_v3", static_cast<int>(nvmlReturn));
+                numErrors++;
+                if (numErrors >= 1000)
+                {
+                    log_fatal("Quitting EventThreadMainV3() after {} errors.", numErrors);
+                    return;
+                }
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
+                continue;
+            }
+
+            auto const uuidLength = strnlen(eventData.uuid, sizeof(eventData.uuid));
+            auto const gpuId      = GetGpuIdFromUuid(std::string_view { eventData.uuid, uuidLength });
+            if (!gpuId)
+            {
+                log_warning("Failed to get the gpu id from NVML event UUID '{}'.",
+                            std::string_view { eventData.uuid, uuidLength });
+                eventThread->Sleep(eventLoopSleepIntervalUsec);
+                continue;
+            }
+
+            auto const receivedAt        = timelib_usecSince1970();
+            bool const isFutureTimestamp = eventData.timestampUsec > static_cast<unsigned long long>(receivedAt);
+            // Default to host receipt time when the event timestamp is zero or in the future (DCGM-8352).
+            timelib64_t const eventTimestamp = eventData.timestampUsec == 0 || isFutureTimestamp
+                                                   ? receivedAt
+                                                   : static_cast<timelib64_t>(eventData.timestampUsec);
+            if (isFutureTimestamp)
+            {
+                log_debug("NVML event for gpuId {} has future timestamp {} usec; using host receipt time {} usec.",
+                          *gpuId,
+                          eventData.timestampUsec,
+                          receivedAt);
+            }
+            // Event timestamps use wall-clock time; XID deduplication uses monotonic time to avoid host-clock
+            // adjustments.
+            auto const observedAt = std::chrono::steady_clock::now();
+
+            switch (eventData.dataType)
+            {
+                case NVML_EVENT_DATA_TYPE_NVML_EVENT:
+                {
+                    nvmlEventData_t legacyEvent {
+                        .device            = nullptr,
+                        .eventType         = eventData.eventType,
+                        .eventData         = eventData.eventData,
+                        .gpuInstanceId     = eventData.gpuInstanceId,
+                        .computeInstanceId = eventData.computeInstanceId,
+                    };
+                    log_debug("Got nvmlEvent {} for gpuId {}", legacyEvent.eventType, *gpuId);
+                    if (legacyEvent.eventType == nvmlEventTypeXidCriticalError
+                        && !ShouldRecordXidEvent(*gpuId, legacyEvent.eventData, XidEventSource::Legacy, observedAt))
+                    {
+                        break;
+                    }
+                    ProcessNvmlEvent(legacyEvent, *gpuId, threadCtx, eventTimestamp, updatedMigGpuId);
+                    break;
+                }
+                case NVML_EVENT_DATA_TYPE_GPU_OPERATIONAL_EVENT:
+                {
+                    nvmlEventSetGetContextCount_v1_t contextCount {};
+                    nvmlReturn = m_nvmlDriver->NvmlEventSetGetContextCount_v1(m_nvmlEventSet, &contextCount);
+                    if (nvmlReturn != NVML_SUCCESS)
+                    {
+                        log_warning("Failed to get GOE context count for gpuId {}: {}", *gpuId, nvmlReturn);
+                        break;
+                    }
+
+                    for (unsigned int index = 0; index < contextCount.count; ++index)
+                    {
+                        nvmlEventSetGetContextInfo_v1_t contextInfo {};
+                        contextInfo.index = index;
+                        nvmlReturn        = m_nvmlDriver->NvmlEventSetGetContextInfo_v1(m_nvmlEventSet, &contextInfo);
+                        if (nvmlReturn != NVML_SUCCESS)
+                        {
+                            log_warning("Failed to get GOE context {} for gpuId {}: {}", index, *gpuId, nvmlReturn);
+                            continue;
+                        }
+                        if (contextInfo.nvmlGpuOperationalEventContextType
+                            != NVML_GPU_OPERATIONAL_EVENT_CONTEXT_TYPE_LEGACY_XID)
+                        {
+                            continue;
+                        }
+
+                        auto const xidCode = GetGoeLegacyXid(contextInfo, *gpuId);
+                        if (!xidCode)
+                        {
+                            continue;
+                        }
+                        log_debug("Got GOE legacy XID {} for gpuId {}", *xidCode, *gpuId);
+                        if (ShouldRecordXidEvent(*gpuId, *xidCode, XidEventSource::Goe, observedAt))
+                        {
+                            RecordXidForGpu(*gpuId, threadCtx, *xidCode, NVML_SUCCESS, eventTimestamp);
+                        }
+                    }
+                    break;
+                }
+                default:
+                    log_warning("Unhandled NVML event data type {}", eventData.dataType);
+                    break;
+            }
+
+            if (threadCtx.fvBuffer)
+            {
+                UpdateFvSubscribers(threadCtx);
+            }
+
+            if (updatedMigGpuId != DCGM_MAX_NUM_DEVICES)
+            {
+                NotifyMigUpdateSubscribers(updatedMigGpuId);
+            }
+        }
+        else
+        {
+            eventThread->Sleep(eventLoopSleepIntervalUsec);
+        }
     }
 }
 
@@ -9387,7 +9920,7 @@ void DcgmCacheManager::RecordBindUnbindEvent(dcgmBindUnbindEventState_t state)
     {
         expireTime = now - watchInfo->maxAgeUsec;
     }
-    AppendEntityInt64(threadCtx, state, 0, now, expireTime);
+    AppendEntityInt64(threadCtx, state, 0, now, expireTime, true);
 }
 
 /*****************************************************************************/
@@ -11003,9 +11536,9 @@ dcgmReturn_t DcgmCacheManager::ReadAndCacheNvLinkFields(dcgmcm_update_thread_t &
     }
 
     // COUNT fields are FE_GPU (aggregate) but also support FE_LINK; do not reject here.
-    bool const isNvLinkCountField = DcgmFieldIsNvLinkCountField(fieldMeta->fieldId);
-    bool const isOverloadedGpmField
-        = fieldMeta->fieldId == DCGM_FI_PROF_NVLINK_TX_BYTES || fieldMeta->fieldId == DCGM_FI_PROF_NVLINK_RX_BYTES;
+    bool const isNvLinkCountField   = DcgmFieldIsNvLinkCountField(fieldMeta->fieldId);
+    bool const isOverloadedGpmField = fieldMeta->fieldId == DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND
+                                      || fieldMeta->fieldId == DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND;
     if (fieldMeta->entityLevel != DCGM_FE_LINK && !isOverloadedGpmField && !isNvLinkCountField)
     {
         log_debug("Field {} with entity level {} does not support LINK entity reads",
@@ -11022,15 +11555,18 @@ dcgmReturn_t DcgmCacheManager::ReadAndCacheNvLinkFields(dcgmcm_update_thread_t &
     switch (fieldMeta->fieldId)
     {
         case DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK:
+        case DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND:
         case DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK:
+        case DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND:
         case DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK:
+        case DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND:
         case DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_PER_LINK_TOTAL:
         case DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_PER_LINK_TOTAL:
         case DCGM_FI_DEV_NVLINK_REPLAY_ERROR_PER_LINK_TOTAL:
         case DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_PER_LINK_TOTAL:
             return ReadAndCacheNvLinkPerLinkMetric(threadCtx, fieldMeta);
-        case DCGM_FI_PROF_NVLINK_TX_BYTES:
-        case DCGM_FI_PROF_NVLINK_RX_BYTES:
+        case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
         case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID:
         case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID:
             return ReadAndCacheNvLinkGpmBytes(threadCtx, fieldMeta);
@@ -11135,31 +11671,29 @@ dcgmReturn_t DcgmCacheManager::ReadAndCacheNvLinkPerLinkMetric(dcgmcm_update_thr
 
     size_t const elementCountBefore = getBufferedElementCount();
 
-    switch (fieldMeta->fieldId)
+    if (auto const direction = DcgmNs::Cache::GetNvLinkPerLinkBandwidthDirection(fieldMeta->fieldId))
     {
-        case DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK:
-            ReadAndCacheNvLinkBandwidth(threadCtx, safeNvmlDevice, linkIndex, DcgmcmDirectionAll, expireTime);
-            break;
-        case DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK:
-            ReadAndCacheNvLinkBandwidth(threadCtx, safeNvmlDevice, linkIndex, DcgmcmDirectionTx, expireTime);
-            break;
-        case DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK:
-            ReadAndCacheNvLinkBandwidth(threadCtx, safeNvmlDevice, linkIndex, DcgmcmDirectionRx, expireTime);
-            break;
-        case DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_PER_LINK_TOTAL:
-            ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_CRC_FLIT, safeNvmlDevice, linkIndex, expireTime);
-            break;
-        case DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_PER_LINK_TOTAL:
-            ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_CRC_DATA, safeNvmlDevice, linkIndex, expireTime);
-            break;
-        case DCGM_FI_DEV_NVLINK_REPLAY_ERROR_PER_LINK_TOTAL:
-            ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_REPLAY, safeNvmlDevice, linkIndex, expireTime);
-            break;
-        case DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_PER_LINK_TOTAL:
-            ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_RECOVERY, safeNvmlDevice, linkIndex, expireTime);
-            break;
-        default:
-            return DCGM_ST_NOT_SUPPORTED;
+        ReadAndCacheNvLinkBandwidth(threadCtx, safeNvmlDevice, linkIndex, *direction, expireTime);
+    }
+    else
+    {
+        switch (fieldMeta->fieldId)
+        {
+            case DCGM_FI_DEV_NVLINK_CRC_FLIT_ERROR_PER_LINK_TOTAL:
+                ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_CRC_FLIT, safeNvmlDevice, linkIndex, expireTime);
+                break;
+            case DCGM_FI_DEV_NVLINK_CRC_DATA_ERROR_PER_LINK_TOTAL:
+                ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_CRC_DATA, safeNvmlDevice, linkIndex, expireTime);
+                break;
+            case DCGM_FI_DEV_NVLINK_REPLAY_ERROR_PER_LINK_TOTAL:
+                ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_REPLAY, safeNvmlDevice, linkIndex, expireTime);
+                break;
+            case DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_PER_LINK_TOTAL:
+                ReadAndCacheNvLinkData(threadCtx, NVML_NVLINK_ERROR_DL_RECOVERY, safeNvmlDevice, linkIndex, expireTime);
+                break;
+            default:
+                return DCGM_ST_NOT_SUPPORTED;
+        }
     }
 
     cacheBlankIfLiveReadDidNotAppend(elementCountBefore);
@@ -12041,10 +12575,10 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
     // Legacy IDs use the shared GPM dispatch case only; watchInfo->watchKey retains the original field ID for metric
     // selection.
     unsigned short fieldIdForDispatch = fieldMeta->fieldId;
-    if (fieldMeta->fieldId >= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST
-        && fieldMeta->fieldId <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST)
+    if (fieldMeta->fieldId >= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID
+        && fieldMeta->fieldId <= DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_LAST_ID)
     {
-        fieldIdForDispatch = DCGM_FI_PROF_NVLINK_TX_BYTES;
+        fieldIdForDispatch = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
         if (watchInfo == nullptr)
         {
             DCGM_LOG_ERROR << "WatchInfo is unexpectedly null";
@@ -12726,7 +13260,7 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
 
         case DCGM_FI_DEV_VGPU_LICENSE_STATUS:
         {
-            nvmlGridLicensableFeatures_t licFeat;
+            nvmlGridLicensableFeatures_t licFeat {};
 
             nvmlReturn = m_nvmlDriver->NvmlDeviceGetGridLicensableFeatures(safeNvmlDevice, &licFeat);
 
@@ -12736,26 +13270,7 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
                 return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlReturn);
             }
 
-            if (!licFeat.isGridLicenseSupported)
-            {
-                AppendEntityInt64(threadCtx, (long long)0, 0, now, expireTime);
-                return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlReturn);
-            }
-
-            for (unsigned int i = 0; i < licFeat.licensableFeaturesCount; ++i)
-            {
-                if (licFeat.gridLicensableFeatures[i].featureCode == NVML_GRID_LICENSE_FEATURE_CODE_VGPU)
-                {
-                    AppendEntityInt64(threadCtx,
-                                      (long long)(licFeat.gridLicensableFeatures[i].featureState > 0) ? 1 : 0,
-                                      0,
-                                      now,
-                                      expireTime);
-
-                    break;
-                }
-            }
-
+            AppendEntityInt64(threadCtx, VgpuLicenseStatusFromGridFeatures(licFeat), 0, now, expireTime);
             break;
         }
 
@@ -14594,7 +15109,7 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
             break;
         }
 
-        case DCGM_FI_DEV_COMPUTE_PIDS:
+        case DCGM_FI_DEV_GPU_COMPUTE_PIDS:
         {
             int i;
             unsigned int infoCount      = 0;
@@ -15092,7 +15607,13 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
 
         case DCGM_FI_DEV_GPU_UTIL_SAMPLES:
         case DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES:
+        case DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO:
+        case DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO:
         {
+            double const divisor = (fieldMeta->fieldId == DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO
+                                    || fieldMeta->fieldId == DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO)
+                                       ? 100.0
+                                       : 1.0;
             unsigned int i;
             unsigned int sampleCount = 0;
 
@@ -15144,20 +15665,22 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
 
                 if (nvmlReturn == NVML_SUCCESS)
                 {
-                    if (fieldMeta->fieldId == DCGM_FI_DEV_GPU_UTIL_SAMPLES)
+                    if (fieldMeta->fieldId == DCGM_FI_DEV_GPU_UTIL_SAMPLES
+                        || fieldMeta->fieldId == DCGM_FI_DEV_SM_PROCESS_UTIL_RATIO)
                     {
                         for (i = 0; i < sampleCount; i++)
                         {
                             AppendEntityDouble(
-                                threadCtx, (double)utilization[i].smUtil, utilization[i].pid, now, expireTime);
+                                threadCtx, utilization[i].smUtil / divisor, utilization[i].pid, now, expireTime);
                         }
                     }
-                    else if (fieldMeta->fieldId == DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES)
+                    else if (fieldMeta->fieldId == DCGM_FI_DEV_MEM_COPY_UTIL_SAMPLES
+                             || fieldMeta->fieldId == DCGM_FI_DEV_MEMORY_PROCESS_UTIL_RATIO)
                     {
                         for (i = 0; i < sampleCount; i++)
                         {
                             AppendEntityDouble(
-                                threadCtx, (double)utilization[i].memUtil, utilization[i].pid, now, expireTime);
+                                threadCtx, utilization[i].memUtil / divisor, utilization[i].pid, now, expireTime);
                         }
                     }
 
@@ -15916,12 +16439,14 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
             break;
 
         case DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL:
+        case DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND:
             // std::numeric_limits<unsigned>::max() represents all NvLinks of the GPU and is passed verbatim to nvml
             ReadAndCacheNvLinkBandwidth(
                 threadCtx, safeNvmlDevice, std::numeric_limits<unsigned>::max(), DcgmcmDirectionTx, expireTime);
             break;
 
         case DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL:
+        case DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND:
             // std::numeric_limits<unsigned>::max() represents all NvLinks of the GPU and is passed verbatim to nvml
             ReadAndCacheNvLinkBandwidth(
                 threadCtx, safeNvmlDevice, std::numeric_limits<unsigned>::max(), DcgmcmDirectionRx, expireTime);
@@ -15935,10 +16460,10 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
         case DCGM_FI_PROF_FP64_UTIL_RATIO:
         case DCGM_FI_PROF_FP32_UTIL_RATIO:
         case DCGM_FI_PROF_FP16_UTIL_RATIO:
-        case DCGM_FI_PROF_PCIE_TX_BYTES:
-        case DCGM_FI_PROF_PCIE_RX_BYTES:
-        case DCGM_FI_PROF_NVLINK_TX_BYTES:
-        case DCGM_FI_PROF_NVLINK_RX_BYTES:
+        case DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
         case DCGM_FI_PROF_IMMA_UTIL_RATIO:
         case DCGM_FI_PROF_HMMA_UTIL_RATIO:
         case DCGM_FI_PROF_DFMA_UTIL_RATIO:
@@ -15961,14 +16486,18 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
         case DCGM_FI_PROF_NVJPG_UTIL_7_RATIO:
         case DCGM_FI_PROF_NVOFA_UTIL_0_RATIO:
         case DCGM_FI_PROF_NVOFA_UTIL_1_RATIO:
-        case DCGM_FI_PROF_C2C_TX_ALL_BYTES:
-        case DCGM_FI_PROF_C2C_TX_DATA_BYTES:
-        case DCGM_FI_PROF_C2C_RX_ALL_BYTES:
-        case DCGM_FI_PROF_C2C_RX_DATA_BYTES:
+        case DCGM_FI_PROF_C2C_TX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_C2C_TX_DATA_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_C2C_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_C2C_RX_DATA_BYTES_PER_SECOND:
         case DCGM_FI_PROF_HOSTMEM_CACHE_HIT:
         case DCGM_FI_PROF_HOSTMEM_CACHE_MISS:
         case DCGM_FI_PROF_PEERMEM_CACHE_HIT:
         case DCGM_FI_PROF_PEERMEM_CACHE_MISS:
+        case DCGM_FI_PROF_HOSTMEM_CACHE_HIT_RATIO:
+        case DCGM_FI_PROF_HOSTMEM_CACHE_MISS_RATIO:
+        case DCGM_FI_PROF_PEERMEM_CACHE_HIT_RATIO:
+        case DCGM_FI_PROF_PEERMEM_CACHE_MISS_RATIO:
         case DCGM_FI_PROF_SM_CYCLES_ELAPSED_TOTAL:
         case DCGM_FI_PROF_SM_CYCLES_ACTIVE_TOTAL:
         case DCGM_FI_PROF_MMA_CYCLES_ACTIVE_TOTAL:
@@ -15988,7 +16517,7 @@ dcgmReturn_t DcgmCacheManager::BufferOrCacheLatestGpuValue(dcgmcm_update_thread_
             DcgmLockGuard dlg(m_mutex);
 
             /* Need to add new prof fields to this case */
-            static_assert(DCGM_FI_PROF_LAST_ID == DCGM_FI_PROF_FP16_CYCLES_ACTIVE_TOTAL);
+            static_assert(DCGM_FI_PROF_FIELD_LAST_ID == DCGM_FI_PROF_FP16_CYCLES_ACTIVE_TOTAL);
 
             /* Set lastQueriedUsec unconditionally so we don't wake up instantly again */
             if (watchInfo == nullptr)
@@ -16447,9 +16976,9 @@ void DcgmCacheManager::ReadAndCacheNvLinkBandwidth(dcgmcm_update_thread_t &threa
 
     double valueDbl = (double)(currentSum - prevValue->val2.i64);
     valueDbl /= timeDiffSec; /* Convert to KiB/sec */
-    valueDbl = DcgmNs::Cache::ScaleNvLinkCombinedThroughputKiBPerSec(valueDbl, threadCtx.entityKey.fieldId);
+    auto const value = DcgmNs::Cache::ScaleNvLinkThroughputKiBPerSec(valueDbl, threadCtx.entityKey.fieldId);
 
-    AppendEntityInt64(threadCtx, (long long)valueDbl, currentSum, fvTimestamp, expireTime);
+    AppendEntityInt64(threadCtx, value, currentSum, fvTimestamp, expireTime);
 }
 
 /*****************************************************************************/
@@ -16810,7 +17339,7 @@ dcgmReturn_t DcgmCacheManager::AppendDeviceSupportedClocks(dcgmcm_update_thread_
                 break;
             }
 
-            supClocks.clockSet[supClocks.count].version  = dcgmClockSet_version;
+            supClocks.clockSet[supClocks.count].version  = dcgmClockSet_version1;
             supClocks.clockSet[supClocks.count].memClock = memClocks[i];
             supClocks.clockSet[supClocks.count].smClock  = smClocks[j];
             supClocks.count++;
@@ -18040,6 +18569,100 @@ dcgmReturn_t DcgmCacheManager::GetMigComputeInstancePopulation(
     return DCGM_ST_NO_DATA;
 }
 
+dcgmReturn_t DcgmCacheManager::GetFullGpuMigProfileNames(unsigned int gpuId,
+                                                         unsigned int fullGpuSliceCount,
+                                                         dcgmMigProfileNameList_v1 &profiles)
+{
+    static_assert(DCGM_MIG_PROFILE_NAME_LENGTH == NVML_DEVICE_NAME_V2_BUFFER_SIZE);
+
+    if (profiles.version != dcgmMigProfileNameList_version1)
+    {
+        return DCGM_ST_VER_MISMATCH;
+    }
+    profiles.count             = 0;
+    profiles.fullGpuSliceCount = 0;
+    std::memset(profiles.names, 0, sizeof(profiles.names));
+
+    if (!m_nvmlLoaded.load(std::memory_order_acquire) || m_nvmlDriver == nullptr)
+    {
+        return DCGM_ST_NVML_NOT_LOADED;
+    }
+    if (m_skipDriverCalls.load(std::memory_order_acquire))
+    {
+        return DCGM_ST_NVML_DRIVER_TIMEOUT;
+    }
+
+    auto safeNvmlHandle = GetSafeNvmlHandle(gpuId);
+    if (!safeNvmlHandle)
+    {
+        return safeNvmlHandle.error();
+    }
+
+    std::array<std::optional<nvmlGpuInstanceProfileInfo_t>, NVML_GPU_INSTANCE_PROFILE_COUNT> profileInfos {};
+    unsigned int maxSliceCount = 0;
+    for (unsigned int profileIndex = 0; profileIndex < NVML_GPU_INSTANCE_PROFILE_COUNT; ++profileIndex)
+    {
+        nvmlGpuInstanceProfileInfo_t profileInfo {};
+        nvmlReturn_t const nvmlReturn
+            = m_nvmlDriver->NvmlDeviceGetGpuInstanceProfileInfo(*safeNvmlHandle, profileIndex, &profileInfo);
+        if (nvmlReturn == NVML_ERROR_NOT_SUPPORTED || nvmlReturn == NVML_ERROR_INVALID_ARGUMENT)
+        {
+            continue;
+        }
+        if (nvmlReturn != NVML_SUCCESS)
+        {
+            return DcgmNs::Utils::NvmlReturnToDcgmReturn(nvmlReturn);
+        }
+        profileInfos[profileIndex] = profileInfo;
+        maxSliceCount              = std::max(maxSliceCount, profileInfo.sliceCount);
+    }
+
+    if (maxSliceCount == 0)
+    {
+        return DCGM_ST_NO_DATA;
+    }
+    if (fullGpuSliceCount != 0 && fullGpuSliceCount != maxSliceCount)
+    {
+        return DCGM_ST_BADPARAM;
+    }
+    profiles.fullGpuSliceCount = maxSliceCount;
+
+    for (unsigned int profileIndex = 0; profileIndex < NVML_GPU_INSTANCE_PROFILE_COUNT; ++profileIndex)
+    {
+        auto const &profileInfo = profileInfos[profileIndex];
+        if (!profileInfo || profileInfo->sliceCount != maxSliceCount)
+        {
+            continue;
+        }
+        if (profiles.count == DCGM_MAX_MIG_PROFILE_NAMES)
+        {
+            return DCGM_ST_INSUFFICIENT_SIZE;
+        }
+
+        nvmlGpuInstanceProfileInfo_v2_t namedProfile {};
+        namedProfile.version = nvmlGpuInstanceProfileInfo_v2;
+        nvmlReturn_t const nameReturn
+            = m_nvmlDriver->NvmlDeviceGetGpuInstanceProfileInfoV(*safeNvmlHandle, profileIndex, &namedProfile);
+        if (nameReturn != NVML_SUCCESS)
+        {
+            return DcgmNs::Utils::NvmlReturnToDcgmReturn(nameReturn);
+        }
+        char const *name    = namedProfile.name;
+        char const *nameEnd = static_cast<char const *>(std::memchr(name, '\0', sizeof(namedProfile.name)));
+        if (namedProfile.id != profileInfo->id || namedProfile.sliceCount != profileInfo->sliceCount
+            || nameEnd == nullptr || nameEnd == name
+            || !std::all_of(name, nameEnd, [](unsigned char c) { return c >= ' ' && c <= '~'; }))
+        {
+            return DCGM_ST_NO_DATA;
+        }
+
+        std::memcpy(profiles.names[profiles.count], namedProfile.name, sizeof(namedProfile.name));
+        ++profiles.count;
+    }
+
+    return profiles.count == 0 ? DCGM_ST_NO_DATA : DCGM_ST_OK;
+}
+
 dcgmReturn_t DcgmCacheManager::PopulateMigHierarchy(dcgmMigHierarchy_v2 &migHierarchy)
 {
     memset(&migHierarchy, 0, sizeof(migHierarchy));
@@ -18354,17 +18977,6 @@ dcgmReturn_t DcgmCacheManager::ResetNvmlInjectFuncCallCount()
     return m_nvmlInjectionManager.ResetFuncCallCount();
 }
 #endif
-
-dcgmReturn_t DcgmCacheManager::CreateNvmlInjectionDevice(unsigned int index)
-{
-    dcgmReturn_t ret = m_nvmlInjectionManager.CreateDevice(index);
-    if (ret == DCGM_ST_OK)
-    {
-        AttachGpus(m_nvmlLoaded.load(std::memory_order_acquire));
-    }
-
-    return ret;
-}
 
 dcgmReturn_t DcgmCacheManager::InjectNvmlFieldValue(dcgm_field_eid_t gpuId,
                                                     const dcgmFieldValue_v1 &value,

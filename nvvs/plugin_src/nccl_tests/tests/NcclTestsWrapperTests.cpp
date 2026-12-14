@@ -160,21 +160,21 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
         auto param      = MakeBoolParameter(NCCL_TESTS_STR_IS_ALLOWED, "False");
 
         // Register the test in m_tests so later RetrieveResults calls are valid.
-        RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, entityList.get(), userData);
+        CHECK(RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, entityList.get(), userData) == DCGM_ST_OK);
 
         auto baseline = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-        RetrieveResults(NCCL_TESTS_PLUGIN_NAME, baseline.get(), userData);
+        CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, baseline.get(), userData) == DCGM_ST_OK);
         REQUIRE(baseline->numResults == 1);
         CHECK(baseline->results[0].result == DCGM_DIAG_RESULT_SKIP);
 
         WHEN("RunTest is called without a test name")
         {
-            RunTest(nullptr, 0, 1, &param, entityList.get(), userData);
+            CHECK(RunTest(nullptr, 0, 1, &param, entityList.get(), userData) == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-                RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData);
+                CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData) == DCGM_ST_OK);
                 CHECK(results->numErrors == baseline->numErrors);
                 CHECK(results->numResults == baseline->numResults);
                 CHECK(results->numInfo == baseline->numInfo);
@@ -184,12 +184,12 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
 
         WHEN("RunTest is called without test parameters")
         {
-            RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, nullptr, entityList.get(), userData);
+            CHECK(RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, nullptr, entityList.get(), userData) == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-                RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData);
+                CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData) == DCGM_ST_OK);
                 CHECK(results->numErrors == baseline->numErrors);
                 CHECK(results->numResults == baseline->numResults);
                 CHECK(results->numInfo == baseline->numInfo);
@@ -199,12 +199,12 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
 
         WHEN("RunTest is called without entity info")
         {
-            RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, nullptr, userData);
+            CHECK(RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, nullptr, userData) == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-                RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData);
+                CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData) == DCGM_ST_OK);
                 CHECK(results->numErrors == baseline->numErrors);
                 CHECK(results->numResults == baseline->numResults);
                 CHECK(results->numInfo == baseline->numInfo);
@@ -214,12 +214,12 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
 
         WHEN("RunTest is called without user data")
         {
-            RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, entityList.get(), nullptr);
+            CHECK(RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, entityList.get(), nullptr) == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-                RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData);
+                CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData) == DCGM_ST_OK);
                 CHECK(results->numErrors == baseline->numErrors);
                 CHECK(results->numResults == baseline->numResults);
                 CHECK(results->numInfo == baseline->numInfo);
@@ -232,7 +232,7 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
             auto results       = MakeUniqueZero<dcgmDiagEntityResults_v2>();
             results->numErrors = c_unchangedErrorCountSentinel;
 
-            RetrieveResults(nullptr, results.get(), userData);
+            CHECK(RetrieveResults(nullptr, results.get(), userData) == DCGM_ST_BADPARAM);
 
             THEN("the existing result buffer is left unchanged")
             {
@@ -245,7 +245,7 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
             auto results       = MakeUniqueZero<dcgmDiagEntityResults_v2>();
             results->numErrors = c_unchangedErrorCountSentinel;
 
-            RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), nullptr);
+            CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), nullptr) == DCGM_ST_BADPARAM);
 
             THEN("the existing result buffer is left unchanged")
             {
@@ -255,12 +255,12 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
 
         WHEN("RetrieveResults is called without an entity results buffer")
         {
-            RetrieveResults(NCCL_TESTS_PLUGIN_NAME, nullptr, userData);
+            CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, nullptr, userData) == DCGM_ST_BADPARAM);
 
             THEN("plugin results are left unchanged")
             {
                 auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-                RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData);
+                CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData) == DCGM_ST_OK);
                 CHECK(results->numErrors == baseline->numErrors);
                 CHECK(results->numResults == baseline->numResults);
                 CHECK(results->numInfo == baseline->numInfo);
@@ -275,7 +275,7 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
             customStats->numStats  = c_unchangedCustomStatsSentinel;
             customStats->moreStats = 1;
 
-            RetrieveCustomStats(NCCL_TESTS_PLUGIN_NAME, customStats.get(), userData);
+            CHECK(RetrieveCustomStats(NCCL_TESTS_PLUGIN_NAME, customStats.get(), userData) == DCGM_ST_OK);
 
             THEN("the custom stats buffer and plugin results are left unchanged")
             {
@@ -283,7 +283,7 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: validates guarde
                 CHECK(customStats->moreStats == 1);
 
                 auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-                RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData);
+                CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData) == DCGM_ST_OK);
                 CHECK(results->numErrors == baseline->numErrors);
                 CHECK(results->numResults == baseline->numResults);
                 CHECK(results->numInfo == baseline->numInfo);
@@ -306,12 +306,12 @@ SCENARIO_METHOD(NcclTestsWrapperTestFixture, "NcclTestsWrapper: disabled paramet
         {
             auto entityList = MakeEntityList();
             auto param      = MakeBoolParameter(NCCL_TESTS_STR_IS_ALLOWED, "False");
-            RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, entityList.get(), userData);
+            CHECK(RunTest(NCCL_TESTS_PLUGIN_NAME, 0, 1, &param, entityList.get(), userData) == DCGM_ST_OK);
 
             THEN("results are retrievable from the wrapper-owned plugin")
             {
                 auto results = MakeUniqueZero<dcgmDiagEntityResults_v2>();
-                RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData);
+                CHECK(RetrieveResults(NCCL_TESTS_PLUGIN_NAME, results.get(), userData) == DCGM_ST_OK);
                 REQUIRE(results->numResults == 1);
                 CHECK(results->results[0].entity.entityGroupId == DCGM_FE_GPU);
                 CHECK(results->results[0].entity.entityId == 0);

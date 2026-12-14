@@ -15,56 +15,15 @@
  */
 
 #include <DcgmDiagCommon.h>
+#include <DcgmStringHelpers.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <string>
 #include <string_view>
-
-SCENARIO("DcgmDiagCommon: diagnostic log filenames obey the basename and length contract")
-{
-    CHECK(dcgm_diag_common_is_valid_log_filename("nvvs.log"));
-    CHECK(dcgm_diag_common_is_valid_log_filename("a-b_9.txt"));
-    CHECK(dcgm_diag_common_is_valid_log_filename(std::string(DCGM_PATH_LEN - 1, 'a')));
-
-    for (auto const &filename : { std::string {},
-                                  std::string(DCGM_PATH_LEN, 'a'),
-                                  std::string(".hidden"),
-                                  std::string("-bad.log"),
-                                  std::string("a..b"),
-                                  std::string("a/b"),
-                                  std::string("a\\b"),
-                                  std::string("a b"),
-                                  std::string("a|b") })
-    {
-        DYNAMIC_SECTION("filename '" << filename << "'")
-        {
-            CHECK_FALSE(dcgm_diag_common_is_valid_log_filename(filename));
-        }
-    }
-}
-
-SCENARIO("DcgmDiagCommon: resolve a diagnostic filename beside the configured hostengine log")
-{
-    constexpr std::string_view c_hostengineLog = "/tmp/hostengine.log";
-    constexpr char const *c_nvvsLog            = "/tmp/nvvs/nvvs.log";
-
-    CHECK(dcgm_diag_common_resolve_log_filename(c_hostengineLog, "nvvs.log")
-          == std::optional<std::string> { c_nvvsLog });
-    CHECK(dcgm_diag_common_resolve_log_filename("/var/log/dcgm/engine.log", "diag_01.log")
-          == std::optional<std::string> { "/var/log/dcgm/nvvs/diag_01.log" });
-
-    CHECK_FALSE(dcgm_diag_common_resolve_log_filename(c_hostengineLog, "../outside.log"));
-    CHECK_FALSE(dcgm_diag_common_resolve_log_filename(c_hostengineLog, "/tmp/outside.log"));
-    CHECK_FALSE(dcgm_diag_common_resolve_log_filename("hostengine.log", "nvvs.log"));
-    CHECK_FALSE(dcgm_diag_common_resolve_log_filename("", "nvvs.log"));
-    CHECK_FALSE(dcgm_diag_common_resolve_log_filename("-", "nvvs.log"));
-    CHECK_FALSE(dcgm_diag_common_resolve_log_filename("/", "nvvs.log"));
-    CHECK(dcgm_diag_common_resolve_log_filename(c_hostengineLog, std::string(DCGM_PATH_LEN - 1, 'a'))
-          == std::optional<std::string> { "/tmp/nvvs/" + std::string(DCGM_PATH_LEN - 1, 'a') });
-    CHECK_FALSE(dcgm_diag_common_resolve_log_filename(c_hostengineLog, std::string(DCGM_PATH_LEN, 'a')));
-}
 
 namespace detail
 {
@@ -81,7 +40,7 @@ struct PopulateOptions
     bool verbose                    = false;
     bool statsOnFail                = false;
     std::string debugLogFile        = {};
-    std::string statsPath           = {};
+    std::string statsPrefix         = {};
     unsigned int debugLevel         = 0;
     std::string clocksEventMask     = {};
     unsigned int groupId            = DCGM_GROUP_NULL;
@@ -98,7 +57,7 @@ struct PopulateOptions
 /**
  * Populate a run diag structure from test-friendly option defaults.
  */
-inline dcgmReturn_t Populate(dcgmRunDiag_v10 &drd, PopulateOptions const &options, std::string &error)
+inline dcgmReturn_t Populate(dcgmRunDiag_v12 &drd, PopulateOptions const &options, std::string &error)
 {
     return dcgm_diag_common_populate_run_diag(drd,
                                               options.testNames,
@@ -109,7 +68,7 @@ inline dcgmReturn_t Populate(dcgmRunDiag_v10 &drd, PopulateOptions const &option
                                               options.verbose,
                                               options.statsOnFail,
                                               options.debugLogFile,
-                                              options.statsPath,
+                                              options.statsPrefix,
                                               options.debugLevel,
                                               options.clocksEventMask,
                                               options.groupId,
@@ -124,9 +83,64 @@ inline dcgmReturn_t Populate(dcgmRunDiag_v10 &drd, PopulateOptions const &option
                                               error);
 }
 
+/**
+ * Populate fields shared by legacy run diag structure versions.
+ */
+template <typename T>
+inline void PopulateLegacyRunDiagCommonFields(T &runDiag, unsigned int version)
+{
+    runDiag.version           = version;
+    runDiag.flags             = 0xA5A5;
+    runDiag.debugLevel        = 4;
+    runDiag.groupId           = static_cast<dcgmGpuGrp_t>(77);
+    runDiag.validate          = DCGM_POLICY_VALID_SV_SHORT;
+    runDiag.currentIteration  = 2;
+    runDiag.totalIterations   = 5;
+    runDiag.timeoutSeconds    = 99;
+    runDiag.failCheckInterval = 7;
+
+    SafeCopyTo(runDiag.testNames[0], "diagnostic");
+    SafeCopyTo(runDiag.testNames[1], "pcie");
+    SafeCopyTo(runDiag.testParms[0], "diagnostic.test_duration=5");
+    SafeCopyTo(runDiag.testParms[1], "pcie.test_pinned=false");
+    SafeCopyTo(runDiag.fakeGpuList, "fake0");
+    SafeCopyTo(runDiag.debugLogFile, "/tmp/nvvs-debug.log");
+    runDiag.statsPath[0] = '\0';
+    SafeCopyTo(runDiag.configFileContents, "config: value");
+    SafeCopyTo(runDiag.clocksEventMask, "hw_slowdown");
+    SafeCopyTo(runDiag.pluginPath, "/tmp/plugins");
+}
+
+/**
+ * Check fields common to every converted legacy run diag structure.
+ */
+template <typename T>
+inline void CheckCommonConvertedRunDiagFields(T const &legacyRunDiag, dcgmRunDiag_v12 const &convertedRunDiag)
+{
+    CHECK(convertedRunDiag.version == dcgmRunDiag_version12);
+    CHECK(convertedRunDiag.flags == legacyRunDiag.flags);
+    CHECK(convertedRunDiag.debugLevel == legacyRunDiag.debugLevel);
+    CHECK(convertedRunDiag.validate == legacyRunDiag.validate);
+    CHECK(std::string_view(convertedRunDiag.testNames[0]) == legacyRunDiag.testNames[0]);
+    CHECK(std::string_view(convertedRunDiag.testNames[1]) == legacyRunDiag.testNames[1]);
+    CHECK(std::string_view(convertedRunDiag.testParms[0]) == legacyRunDiag.testParms[0]);
+    CHECK(std::string_view(convertedRunDiag.testParms[1]) == legacyRunDiag.testParms[1]);
+    CHECK(std::string_view(convertedRunDiag.fakeGpuList) == legacyRunDiag.fakeGpuList);
+    CHECK(std::string_view(convertedRunDiag.debugLogFile) == legacyRunDiag.debugLogFile);
+    CHECK(std::string_view(convertedRunDiag.statsPrefix).empty());
+    CHECK(std::string_view(convertedRunDiag.configFileContents) == legacyRunDiag.configFileContents);
+    CHECK(std::string_view(convertedRunDiag.clocksEventMask) == legacyRunDiag.clocksEventMask);
+    CHECK(std::string_view(convertedRunDiag.pluginPath) == legacyRunDiag.pluginPath);
+    CHECK(convertedRunDiag.currentIteration == legacyRunDiag.currentIteration);
+    CHECK(convertedRunDiag.totalIterations == legacyRunDiag.totalIterations);
+    CHECK(convertedRunDiag.timeoutSeconds == legacyRunDiag.timeoutSeconds);
+    CHECK(convertedRunDiag.failCheckInterval == legacyRunDiag.failCheckInterval);
+}
 } // namespace detail
 
+using detail::CheckCommonConvertedRunDiagFields;
 using detail::Populate;
+using detail::PopulateLegacyRunDiagCommonFields;
 using detail::PopulateOptions;
 
 TEST_CASE("dcgm_diag_common_populate_run_diag maps validation shortcuts")
@@ -145,7 +159,7 @@ TEST_CASE("dcgm_diag_common_populate_run_diag maps validation shortcuts")
     {
         DYNAMIC_SECTION("shortcut " << option)
         {
-            dcgmRunDiag_v10 drd {};
+            dcgmRunDiag_v12 drd {};
             std::string error;
 
             options.testNames = option;
@@ -159,7 +173,7 @@ TEST_CASE("dcgm_diag_common_populate_run_diag maps validation shortcuts")
 
 TEST_CASE("dcgm_diag_common_populate_run_diag copies options and sets flags")
 {
-    dcgmRunDiag_v10 drd {};
+    dcgmRunDiag_v12 drd {};
     std::string error;
 
     GIVEN("a populated set of diagnostic options")
@@ -171,7 +185,7 @@ TEST_CASE("dcgm_diag_common_populate_run_diag copies options and sets flags")
                                   .verbose             = true,
                                   .statsOnFail         = true,
                                   .debugLogFile        = "/tmp/diag.log",
-                                  .statsPath           = "/tmp/stats",
+                                  .statsPrefix         = "stats",
                                   .debugLevel          = 4,
                                   .clocksEventMask     = "hw_slowdown",
                                   .groupId             = DCGM_GROUP_ALL_GPUS,
@@ -196,7 +210,7 @@ TEST_CASE("dcgm_diag_common_populate_run_diag copies options and sets flags")
                 CHECK(std::string_view(drd.configFileContents) == options.configFileContents);
                 CHECK(std::string_view(drd.fakeGpuList) == options.fakeGpuList);
                 CHECK(std::string_view(drd.debugLogFile) == options.debugLogFile);
-                CHECK(std::string_view(drd.statsPath) == options.statsPath);
+                CHECK(std::string_view(drd.statsPrefix) == options.statsPrefix);
                 CHECK(std::string_view(drd.clocksEventMask) == options.clocksEventMask);
                 CHECK(std::string_view(drd.expectedNumEntities) == options.expectedNumEntities);
                 CHECK(std::string_view(drd.ignoreErrorCodes) == options.ignoreErrorCodes);
@@ -221,7 +235,7 @@ TEST_CASE("dcgm_diag_common_populate_run_diag copies options and sets flags")
 
 TEST_CASE("dcgm_diag_common_populate_run_diag validates input")
 {
-    dcgmRunDiag_v10 drd {};
+    dcgmRunDiag_v12 drd {};
     std::string error;
 
     WHEN("an invalid test name is populated")
@@ -300,7 +314,7 @@ TEST_CASE("dcgm_diag_common_populate_run_diag validates input")
 
 TEST_CASE("dcgm_diag_common_set_config_file_contents copies config text")
 {
-    dcgmRunDiag_v10 drd {};
+    dcgmRunDiag_v12 drd {};
 
     WHEN("config file contents are set")
     {
@@ -310,5 +324,258 @@ TEST_CASE("dcgm_diag_common_set_config_file_contents copies config text")
         {
             CHECK(std::string_view(drd.configFileContents) == "custom: true");
         }
+    }
+}
+
+TEST_CASE("dcgm_diag_common_convert_to_latest_run_diag preserves shared fields")
+{
+    GIVEN("a dcgmRunDiag_v10 request with its version-specific fields populated")
+    {
+        auto const version = GENERATE(dcgmRunDiag_version10, dcgmRunDiag_version11);
+        dcgmRunDiag_v10 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, version);
+        SafeCopyTo(runDiag.entityIds, "gpu:0,cpu:1");
+        SafeCopyTo(runDiag.expectedNumEntities, "gpu:1,cpu:1");
+        SafeCopyTo(runDiag.ignoreErrorCodes, "12,34");
+        runDiag.watchFrequency = 123456;
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("shared fields, entity selection, and error-code settings are preserved")
+            {
+                CheckCommonConvertedRunDiagFields(runDiag, convertedRunDiag);
+                CHECK(convertedRunDiag.groupId == runDiag.groupId);
+                CHECK(std::string_view(convertedRunDiag.entityIds) == runDiag.entityIds);
+                CHECK(std::string_view(convertedRunDiag.expectedNumEntities) == runDiag.expectedNumEntities);
+                CHECK(std::string_view(convertedRunDiag.ignoreErrorCodes) == runDiag.ignoreErrorCodes);
+                CHECK(convertedRunDiag.watchFrequency == runDiag.watchFrequency);
+            }
+        }
+    }
+
+    GIVEN("a dcgmRunDiag_v9 request with common fields populated")
+    {
+        dcgmRunDiag_v9 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version9);
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("shared fields and groupId are preserved")
+            {
+                CheckCommonConvertedRunDiagFields(runDiag, convertedRunDiag);
+                CHECK(convertedRunDiag.groupId == runDiag.groupId);
+            }
+        }
+    }
+
+    GIVEN("a dcgmRunDiag_v8 request with common fields populated")
+    {
+        dcgmRunDiag_v8 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version8);
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("shared fields are preserved")
+            {
+                CheckCommonConvertedRunDiagFields(runDiag, convertedRunDiag);
+            }
+        }
+    }
+
+    GIVEN("a dcgmRunDiag_v7 request with common fields populated")
+    {
+        dcgmRunDiag_v7 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version7);
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("shared fields are preserved")
+            {
+                CheckCommonConvertedRunDiagFields(runDiag, convertedRunDiag);
+            }
+        }
+    }
+}
+
+TEST_CASE("dcgm_diag_common_convert_to_latest_run_diag preserves version-specific fields")
+{
+    GIVEN("a dcgmRunDiag_v7 request with gpuList populated")
+    {
+        dcgmRunDiag_v7 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version7);
+        SafeCopyTo(runDiag.gpuList, "0,1");
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("gpuList takes precedence over groupId")
+            {
+                CHECK(convertedRunDiag.groupId == DCGM_GROUP_NULL);
+                CHECK(std::string_view(convertedRunDiag.entityIds) == runDiag.gpuList);
+            }
+        }
+    }
+
+    GIVEN("a dcgmRunDiag_v7 request with empty gpuList")
+    {
+        dcgmRunDiag_v7 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version7);
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("groupId is preserved and entityIds stays empty")
+            {
+                CHECK(convertedRunDiag.groupId == runDiag.groupId);
+                CHECK(std::string_view(convertedRunDiag.entityIds).empty());
+            }
+        }
+    }
+
+    GIVEN("a dcgmRunDiag_v8 request with expected entity counts")
+    {
+        dcgmRunDiag_v8 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version8);
+        SafeCopyTo(runDiag.expectedNumEntities, "gpu:2");
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("groupId and expected entity counts are preserved")
+            {
+                CHECK(convertedRunDiag.groupId == runDiag.groupId);
+                CHECK(std::string_view(convertedRunDiag.expectedNumEntities) == runDiag.expectedNumEntities);
+            }
+        }
+    }
+
+    GIVEN("a dcgmRunDiag_v8 request with gpuList populated")
+    {
+        dcgmRunDiag_v8 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version8);
+        SafeCopyTo(runDiag.gpuList, "2,3");
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("gpuList takes precedence over groupId")
+            {
+                CHECK(convertedRunDiag.groupId == DCGM_GROUP_NULL);
+                CHECK(std::string_view(convertedRunDiag.entityIds) == runDiag.gpuList);
+            }
+        }
+    }
+
+    GIVEN("a dcgmRunDiag_v9 request with entity and watch settings")
+    {
+        dcgmRunDiag_v9 runDiag {};
+        PopulateLegacyRunDiagCommonFields(runDiag, dcgmRunDiag_version9);
+        SafeCopyTo(runDiag.entityIds, "gpu:0,cpu:1");
+        SafeCopyTo(runDiag.expectedNumEntities, "gpu:1,cpu:1");
+        runDiag.watchFrequency = 123456;
+
+        WHEN("the request is converted to dcgmRunDiag_v12")
+        {
+            auto const convertedRunDiag = dcgm_diag_common_convert_to_latest_run_diag(runDiag);
+
+            THEN("entity and watch settings are preserved")
+            {
+                CHECK(convertedRunDiag.groupId == runDiag.groupId);
+                CHECK(std::string_view(convertedRunDiag.entityIds) == runDiag.entityIds);
+                CHECK(std::string_view(convertedRunDiag.expectedNumEntities) == runDiag.expectedNumEntities);
+                CHECK(convertedRunDiag.watchFrequency == runDiag.watchFrequency);
+            }
+        }
+    }
+}
+
+SCENARIO("DcgmDiagCommon: diagnostic log filenames resolve beside the configured hostengine log",
+         "[diag][log-filename]")
+{
+    auto const filename
+        = GENERATE(std::string { "diag.log" }, std::string { "diag-name_1.log" }, std::string(DCGM_PATH_LEN - 1, 'a'));
+    std::string const hostLog = "/var/log/nvidia-dcgm/" + std::string(150, 'h') + ".log";
+    CAPTURE(filename, hostLog);
+
+    auto const result = dcgm_diag_common_resolve_log_filename(hostLog, filename);
+
+    REQUIRE(result.has_value());
+    CHECK(*result == "/var/log/nvidia-dcgm/nvvs/" + filename);
+}
+
+SCENARIO("DcgmDiagCommon: diagnostic filenames retain the established basename restrictions", "[diag][log-filename]")
+{
+    auto const filename = GENERATE(".diag.log", "-diag.log", "diag..log", "diag log");
+    CAPTURE(filename);
+
+    CHECK_FALSE(dcgm_diag_common_is_valid_log_filename(filename));
+}
+
+SCENARIO("DcgmDiagCommon: diagnostic filenames reject control bytes", "[diag][log-filename]")
+{
+    auto const byte = GENERATE(Catch::Generators::range(0, 32), 127);
+    CAPTURE(byte);
+    std::string filename = "diag";
+    filename.push_back(static_cast<char>(byte));
+    filename += ".log";
+
+    CHECK_FALSE(dcgm_diag_common_is_valid_log_filename(std::string_view(filename)));
+}
+
+SCENARIO("DcgmDiagCommon: empty diagnostic log filename resolves to the server default", "[diag][log-filename]")
+{
+    auto const result = dcgm_diag_common_resolve_log_filename("/var/log/hostengine.log", "");
+
+    REQUIRE(result.has_value());
+    CHECK(*result == "/var/log/nvvs/nvvs.log");
+}
+
+SCENARIO("DcgmDiagCommon: log destination preserves symlink-sensitive parent components", "[diag][log-filename]")
+{
+    auto const result = dcgm_diag_common_resolve_log_filename("/var/log/link/../hostengine.log", "diag.log");
+
+    REQUIRE(result.has_value());
+    CHECK(*result == "/var/log/link/../nvvs/diag.log");
+}
+
+SCENARIO("DcgmDiagCommon: diagnostic log resolution rejects paths and missing file anchors", "[diag][log-filename]")
+{
+    SECTION("path-bearing or invalid diagnostic names")
+    {
+        auto const filename
+            = GENERATE("/tmp/diag.log", "../diag.log", "./diag.log", "subdir/diag.log", "subdir\\diag.log", ".", "..");
+        CAPTURE(filename);
+
+        auto const result = dcgm_diag_common_resolve_log_filename("/var/log/hostengine.log", filename);
+
+        CHECK_FALSE(result.has_value());
+    }
+    SECTION("a filename exceeding the API field capacity")
+    {
+        auto const result
+            = dcgm_diag_common_resolve_log_filename("/var/log/hostengine.log", std::string(DCGM_PATH_LEN, 'a'));
+
+        CHECK_FALSE(result.has_value());
+    }
+    SECTION("no configured hostengine file directory")
+    {
+        auto const hostLog = GENERATE("", "-", "relative.log", "/var/log/");
+        CAPTURE(hostLog);
+
+        auto const result = dcgm_diag_common_resolve_log_filename(hostLog, "diag.log");
+
+        CHECK_FALSE(result.has_value());
     }
 }

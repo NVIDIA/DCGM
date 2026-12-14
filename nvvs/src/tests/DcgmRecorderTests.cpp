@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 #include <DcgmRecorder.h>
+#include <TempDir.hpp>
+#include <TempFile.hpp>
 #include <dcgm_test_apis.h>
 
 #include <Defer.hpp>
@@ -85,6 +87,37 @@ void InjectGpuInt64Fields(DcgmNs::MockDcgmOps &mockOps,
     }
     mockOps.AddMockedEntity(gpu);
 }
+
+/**
+ * Loads the default DCGM error-threshold YAML file into the nvvs global, overriding the value of
+ * each named threshold so the recorder reads the given values.
+ */
+void LoadTestThresholds(NvvsCommon &nvvsCommon, std::initializer_list<std::pair<std::string_view, double>> thresholds)
+{
+    auto const defaultPath
+        = std::string(DEFAULT_THRESHOLDS_YAML_DIR) + "/" + std::string(DcgmNs::ErrorThresholds::c_defaultFileName);
+    std::ifstream defaultFile { defaultPath };
+    REQUIRE(defaultFile.is_open());
+    std::string yaml { std::istreambuf_iterator<char> { defaultFile }, std::istreambuf_iterator<char> {} };
+
+    for (auto const &[name, value] : thresholds)
+    {
+        auto const entry   = fmt::format("  {}:\n", name);
+        auto const entryAt = yaml.find(entry);
+        REQUIRE(entryAt != std::string::npos);
+
+        auto const valueAt = yaml.find("      value:", entryAt);
+        REQUIRE(valueAt != std::string::npos);
+        auto const valueEnd = yaml.find('\n', valueAt);
+        REQUIRE(valueEnd != std::string::npos);
+
+        yaml.replace(valueAt, valueEnd - valueAt, fmt::format("      value: {}", value));
+    }
+
+    TempDir const tempDir { TempDir::Random("dcgm-recorder-thresholds-") };
+    auto const file = TempFile::Fixed(tempDir.Path() / "error_thresholds.yaml", yaml);
+    REQUIRE(nvvsCommon.errorThresholds.Load(file.Path().string()) == DCGM_ST_OK);
+}
 } // namespace
 
 static long long g_timestamp = 0;
@@ -92,7 +125,7 @@ static long long g_timestamp = 0;
 class WrapperDcgmRecorder : protected DcgmRecorder
 {
 public:
-    WrapperDcgmRecorder(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyPtr dcgmOps, NvvsCommon *nvvsCommon)
+    WrapperDcgmRecorder(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyRef dcgmOps, NvvsCommon &nvvsCommon)
         : DcgmRecorder(handle, dcgmOps, nvvsCommon)
     {}
     void WrapperFormatFieldViolationError(DcgmError &d,
@@ -163,7 +196,7 @@ void fillSingleGroupStats(DcgmRecorder &dr)
 SCENARIO_METHOD(DcgmRecorderTestFixture,
                 "void DcgmRecorder::GetTagFromFieldId(unsigned short fieldId, std::string &tag)")
 {
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     std::string str;
     dr.GetTagFromFieldId(0, str);
     CHECK(str == "0");
@@ -176,7 +209,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
 // void DcgmRecorder::SetGpuStat(unsigned int gpuId, const std::string &name, long long value)
 SCENARIO_METHOD(DcgmRecorderTestFixture, "void DcgmRecorder::ClearCustomData()")
 {
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     fillGpuStats(dr);
     auto i64Res = dr.GetCustomGpuStat(gpuId, "i64");
     auto dblRes = dr.GetCustomGpuStat(gpuId, "dbl");
@@ -207,7 +240,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
                 "void DcgmRecorder::InsertGroupedData(const std::string &groupName, const std::string &name, "
                 "dcgmTimeseriesInfo_t &data)")
 {
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
 
     fillGroupStats(dr);
 
@@ -237,7 +270,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
 SCENARIO_METHOD(DcgmRecorderTestFixture,
                 "int DcgmRecorder::WriteToFile(const std::string &filename, int logFileType, long long testStart)")
 {
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     Json::Value json;
 
     auto jsonFile = TempFile::Random("", "dcgm-recorder-json-");
@@ -271,7 +304,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
 
 SCENARIO_METHOD(DcgmRecorderTestFixture, "int DcgmRecorder::GetValueIndex(unsigned short fieldId)")
 {
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     CHECK(dr.GetValueIndex(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL) == 2);
     CHECK(dr.GetValueIndex(256) == 0);
     CHECK(dr.GetValueIndex(DCGM_FI_DEV_THERMAL_VIOLATION) == 1);
@@ -290,7 +323,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorderBase returns unsupported d
 
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder ignore-error handling separates fatal and ignored errors")
 {
-    DcgmRecorder recorder(static_cast<dcgmHandle_t>(0), &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder recorder(static_cast<dcgmHandle_t>(0), mockDcgmOps, nvvsCommon);
     dcgmGroupEntityPair_t entity { DCGM_FE_GPU, 3 };
     DcgmError ignored { entity.entityId };
     ignored.SetCode(DCGM_FR_INTERNAL);
@@ -318,7 +351,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder ignore-error handling sep
 SCENARIO_METHOD(DcgmRecorderTestFixture, "AddWatches")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     std::vector<unsigned short> fieldIds;
     std::vector<unsigned int> gpuIds;
 
@@ -336,7 +369,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "AddWatches")
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder::WriteToFile with field watch errors")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     std::vector<unsigned short> fieldIds = { DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_FI_DEV_BOARD_POWER_WATTS };
     std::vector<unsigned int> gpuIds     = { 0 };
 
@@ -378,7 +411,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder::WriteToFile with field w
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder::WriteToFile omits empty JSON stats")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     std::vector<unsigned short> fieldIds = { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
     std::vector<unsigned int> gpuIds     = { 0 };
     auto jsonDir                         = TempDir::Random("dcgm-recorder-empty-json-");
@@ -396,7 +429,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder::WriteToFile omits empty 
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder::WriteToFile omits skeleton-only JSON stats")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     std::vector<unsigned short> fieldIds = { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
     std::vector<unsigned int> gpuIds     = { 0 };
     auto jsonDir                         = TempDir::Random("dcgm-recorder-skeleton-json-");
@@ -424,7 +457,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder::WriteToFile omits skelet
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder::WriteToFile preserves watched JSON stats")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     std::vector<unsigned short> fieldIds = { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
     std::vector<unsigned int> gpuIds     = { 0 };
     auto jsonFile                        = TempFile::Random("", "dcgm-recorder-watched-json-");
@@ -475,7 +508,7 @@ void WrapperDcgmRecorder::WrapperFormatFieldViolationError(DcgmError &d,
 
 SCENARIO_METHOD(DcgmRecorderTestFixture, "FormatFieldViolationError")
 {
-    WrapperDcgmRecorder dr((dcgmHandle_t)1, &mockDcgmOps, &nvvsCommon);
+    WrapperDcgmRecorder dr((dcgmHandle_t)1, mockDcgmOps, nvvsCommon);
     unsigned int gpuId = 2;
     std::string fieldName("bob");
 
@@ -513,7 +546,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder field violation formattin
 {
     GIVEN("a recorder wrapper and a target GPU")
     {
-        WrapperDcgmRecorder recorder(static_cast<dcgmHandle_t>(1), &mockDcgmOps, &nvvsCommon);
+        WrapperDcgmRecorder recorder(static_cast<dcgmHandle_t>(1), mockDcgmOps, nvvsCommon);
         unsigned int const gpuId = 2;
         std::string const fieldName("field-name");
 
@@ -571,7 +604,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder move construction preserv
 {
     GIVEN("an empty recorder")
     {
-        DcgmRecorder source(static_cast<dcgmHandle_t>(0), &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder source(static_cast<dcgmHandle_t>(0), mockDcgmOps, nvvsCommon);
 
         WHEN("the recorder is move-constructed")
         {
@@ -591,7 +624,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder move construction preserv
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_FR_CLOCKS_EVENT_VIOLATION")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     unsigned int targetGpuId = 1;
     timelib64_t startTime    = 1000000;
     std::vector<DcgmError> fatalErrors;
@@ -630,7 +663,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_FR_THERMAL_VIOLATIONS_TS")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    WrapperDcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    WrapperDcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     constexpr unsigned int targetGpuId = 1;
     constexpr timelib64_t startTime    = 1000000;
 
@@ -667,7 +700,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_FR_UNSUPPORTED_FIELD_TYPE")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     constexpr unsigned int targetGpuId = 1;
     constexpr timelib64_t startTime    = 1000000;
     std::vector<DcgmError> fatalErrors;
@@ -682,7 +715,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
 
 
     // maxTemp is set above the zeroed response highTemp=0 so the bundled CheckGpuTemperature stays silent
-    int ret = dr.CheckErrorFields(fieldIds, nullptr, targetGpuId, 1000, fatalErrors, ignoredErrors, startTime);
+    int ret = dr.CheckErrorFields(fieldIds, nullptr, targetGpuId, 1000, fatalErrors, ignoredErrors, startTime, false);
     CHECK(ret == DR_VIOLATION);
     REQUIRE(fatalErrors.size() == 1);
 
@@ -697,7 +730,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
 TEST_CASE_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_FR_CANNOT_GET_FIELD_TAG")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     constexpr unsigned int targetGpuId      = 1;
     constexpr unsigned short invalidFieldId = 65535;
     constexpr timelib64_t startTime         = 1000000;
@@ -709,7 +742,8 @@ TEST_CASE_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_
 
     ScopedDcgmFields dcgmFields;
 
-    int ret = dr.CheckErrorFields(fieldIds, nullptr, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+    int ret
+        = dr.CheckErrorFields(fieldIds, nullptr, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, false);
 
     CHECK(ret == DR_COMM_ERROR);
     REQUIRE(fatalErrors.size() == 1);
@@ -725,7 +759,7 @@ TEST_CASE_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_
 SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_FR_FIELD_THRESHOLD")
 {
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     constexpr unsigned int targetGpuId = 1;
     constexpr timelib64_t startTime    = 1000000;
     constexpr int64_t thresholdValue   = 50;
@@ -753,8 +787,8 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
     {
         injectedValue = thresholdValue + 1;
 
-        int ret
-            = dr.CheckErrorFields(fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        int ret = dr.CheckErrorFields(
+            fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, true);
 
         CHECK(ret == DR_VIOLATION);
         REQUIRE(fatalErrors.size() == 1);
@@ -770,8 +804,8 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
     {
         injectedValue = thresholdValue * 1000;
 
-        int ret
-            = dr.CheckErrorFields(fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        int ret = dr.CheckErrorFields(
+            fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, true);
 
         CHECK(ret == DR_VIOLATION);
         REQUIRE(fatalErrors.size() == 1);
@@ -783,8 +817,8 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
     {
         injectedValue = thresholdValue;
 
-        int ret
-            = dr.CheckErrorFields(fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        int ret = dr.CheckErrorFields(
+            fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, true);
 
         CHECK(ret == DR_SUCCESS);
         CHECK(fatalErrors.empty());
@@ -795,8 +829,8 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
     {
         injectedValue = thresholdValue - 1;
 
-        int ret
-            = dr.CheckErrorFields(fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        int ret = dr.CheckErrorFields(
+            fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, true);
 
         CHECK(ret == DR_SUCCESS);
         CHECK(fatalErrors.empty());
@@ -807,8 +841,8 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
     {
         injectedValue = DCGM_INT64_BLANK;
 
-        int ret
-            = dr.CheckErrorFields(fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        int ret = dr.CheckErrorFields(
+            fieldIds, &thresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, true);
 
         CHECK(ret == DR_SUCCESS);
         CHECK(fatalErrors.empty());
@@ -819,7 +853,8 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
     {
         injectedValue = thresholdValue + 1;
 
-        int ret = dr.CheckErrorFields(fieldIds, nullptr, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        int ret = dr.CheckErrorFields(
+            fieldIds, nullptr, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, false);
 
         CHECK(ret == DR_VIOLATION);
         REQUIRE_FALSE(fatalErrors.empty());
@@ -832,7 +867,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
     SECTION(
         "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL over threshold routes to DCGM_FR_DBE_THRESHOLD_VIOLATION, not DCGM_FR_FIELD_THRESHOLD")
     {
-        DcgmRecorder drSpecial(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder drSpecial(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         std::vector<unsigned short> specialIds = { DCGM_FI_DEV_ECC_DBE_VOL_TOTAL };
         std::vector<dcgmTimeseriesInfo_t> specialThresholds(1);
         specialThresholds[0].isInt   = true;
@@ -845,7 +880,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_F
                 == DCGM_ST_OK);
 
         int ret = drSpecial.CheckErrorFields(
-            specialIds, &specialThresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+            specialIds, &specialThresholds, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, true);
 
         CHECK(ret == DR_VIOLATION);
         REQUIRE(fatalErrors.size() == 1);
@@ -863,7 +898,7 @@ TEST_CASE_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_
     constexpr long long maxTemp        = 1000;
 
     mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-    DcgmRecorder dr(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+    DcgmRecorder dr(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
     std::vector<DcgmError> fatalErrors;
     std::vector<DcgmError> ignoredErrors;
 
@@ -885,7 +920,8 @@ TEST_CASE_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_
         std::vector<unsigned short> fieldIds                                         = { DCGM_FI_DEV_POWER_VIOLATION };
         mockDcgmOps.m_fieldSummaryState.returnByFieldId[DCGM_FI_DEV_POWER_VIOLATION] = DCGM_ST_GENERIC_ERROR;
 
-        int ret = dr.CheckErrorFields(fieldIds, nullptr, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime);
+        int ret = dr.CheckErrorFields(
+            fieldIds, nullptr, targetGpuId, maxTemp, fatalErrors, ignoredErrors, startTime, false);
 
         CHECK(ret == DR_COMM_ERROR);
         requireFieldQueryError(DCGM_FE_GPU, targetGpuId, "power_violation");
@@ -937,7 +973,7 @@ TEST_CASE_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: negative test for DCGM_
         // Use a fresh recorder because AddWatches mutates recorder watch state for this section only
         DcgmNs::MockDcgmOps watchedDcgmLibMock;
         watchedDcgmLibMock.m_groupManagementState.addReturn = DCGM_ST_OK;
-        DcgmRecorder watchedDr(watchedDcgmLibMock.m_handleId, &watchedDcgmLibMock, &nvvsCommon);
+        DcgmRecorder watchedDr(watchedDcgmLibMock.m_handleId, watchedDcgmLibMock, nvvsCommon);
         std::vector<unsigned short> fieldIds = { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
         std::vector<unsigned int> gpuIds     = { targetGpuId };
 
@@ -971,7 +1007,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
 {
     GIVEN("custom GPU and group statistics across multiple keys")
     {
-        DcgmRecorder dr(static_cast<dcgmHandle_t>(0), &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder dr(static_cast<dcgmHandle_t>(0), mockDcgmOps, nvvsCommon);
         dr.SetGpuStat(0, "temperature", 70LL);
         dr.SetGpuStat(1, "temperature", 80LL);
         dr.SetGpuStat(1, "power", 250.5);
@@ -1006,7 +1042,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
 
     GIVEN("a recorder asked to write to an invalid file target")
     {
-        DcgmRecorder dr(static_cast<dcgmHandle_t>(0), &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder dr(static_cast<dcgmHandle_t>(0), mockDcgmOps, nvvsCommon);
         dr.SetGpuStat(0, "samples", 11LL);
 
         THEN("the write fails with the documented error code")
@@ -1017,7 +1053,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
 
     GIVEN("a recorder with custom data and an unknown log file type")
     {
-        DcgmRecorder dr(static_cast<dcgmHandle_t>(0), &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder dr(static_cast<dcgmHandle_t>(0), mockDcgmOps, nvvsCommon);
         dr.SetGpuStat(0, "samples", 11LL);
         auto jsonFile           = TempFile::Random("", "recorder-default-json-");
         auto const jsonFileName = jsonFile.Path().string();
@@ -1043,7 +1079,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder reports summary-derived t
 {
     GIVEN("a recorder with an injected field-summary response")
     {
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         std::vector<DcgmError> errors;
         std::string infoMsg;
         long long highTemp = 0;
@@ -1109,7 +1145,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder per-second error checks v
 {
     GIVEN("one watched field and no matching threshold")
     {
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         std::vector<unsigned short> fieldIds { DCGM_FI_DEV_PCIE_REPLAY_TOTAL };
         std::vector<dcgmFieldValue_v1> thresholds;
         std::vector<DcgmError> errors;
@@ -1133,7 +1169,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
     GIVEN("a recorder with successful group and field creation")
     {
         mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         std::vector<unsigned short> fieldIds { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
         std::vector<unsigned int> gpuIds { 2 };
 
@@ -1171,7 +1207,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder summary checks report thr
     GIVEN("field summaries above configured integer and double thresholds")
     {
         mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         constexpr unsigned int targetGpuId = 2;
         constexpr timelib64_t startTime    = 1000000;
         std::vector<DcgmError> fatalErrors;
@@ -1186,7 +1222,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder summary checks report thr
             mockDcgmOps.m_fieldSummaryState.response.values[2].i64 = 9;
 
             int const ret = recorder.CheckErrorFields(
-                fieldIds, &thresholds, targetGpuId, 1000, fatalErrors, ignoredErrors, startTime);
+                fieldIds, &thresholds, targetGpuId, 1000, fatalErrors, ignoredErrors, startTime, true);
 
             THEN("the recorder emits the field-specific threshold error")
             {
@@ -1207,7 +1243,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder summary checks report thr
             mockDcgmOps.m_fieldSummaryState.response.values[0].fp64 = 275.5;
 
             int const ret = recorder.CheckErrorFields(
-                fieldIds, &thresholds, targetGpuId, 1000, fatalErrors, ignoredErrors, startTime);
+                fieldIds, &thresholds, targetGpuId, 1000, fatalErrors, ignoredErrors, startTime, true);
 
             THEN("the recorder emits a double threshold violation")
             {
@@ -1221,11 +1257,32 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder summary checks report thr
                 CHECK(ignoredErrors.empty());
             }
         }
+
+        WHEN("a double-valued field exceeds a threshold reported as a plain violation")
+        {
+            std::vector<unsigned short> fieldIds { DCGM_FI_DEV_BOARD_POWER_WATTS };
+            std::vector<dcgmTimeseriesInfo_t> thresholds(1);
+            thresholds[0].isInt                                     = false;
+            thresholds[0].val.fp64                                  = 250.0;
+            mockDcgmOps.m_fieldSummaryState.response.values[0].fp64 = 275.5;
+
+            int const ret = recorder.CheckErrorFields(
+                fieldIds, &thresholds, targetGpuId, 1000, fatalErrors, ignoredErrors, startTime, false);
+
+            THEN("the recorder emits the field violation without naming the threshold")
+            {
+                CHECK(ret == DR_VIOLATION);
+                CHECK(std::any_of(fatalErrors.begin(), fatalErrors.end(), [](DcgmError const &error) {
+                    return error.GetCode() == DCGM_FR_FIELD_VIOLATION_DBL;
+                }));
+                CHECK(ignoredErrors.empty());
+            }
+        }
     }
 
     GIVEN("HBM temperature summaries")
     {
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         constexpr unsigned int targetGpuId = 3;
         std::vector<DcgmError> errors;
 
@@ -1263,7 +1320,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder HBM error checks use publ
 {
     GIVEN("a recorder and GPU entity metadata")
     {
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         dcgmDiagPluginEntityInfo_v1 entityInfo {};
         entityInfo.entity.entityGroupId = DCGM_FE_GPU;
         entityInfo.entity.entityId      = 7;
@@ -1336,7 +1393,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder common-error checks use u
             mockDcgmOps,
             2,
             { { DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, 95 }, { DCGM_FI_DEV_MEMORY_MAX_OP_TEMP_CELSIUS, 95 } });
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         TestParameters tp;
         tp.AddDouble(PCIE_STR_MAX_PCIE_REPLAYS, 1000.0);
         nvvsPluginResult_t result = NVVS_RESULT_PASS;
@@ -1385,7 +1442,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture,
 {
     GIVEN("a field summary request")
     {
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         dcgmFieldSummaryRequest_t request {};
         request.fieldId       = DCGM_FI_DEV_GPU_UTIL;
         request.entityGroupId = DCGM_FE_GPU;
@@ -1423,7 +1480,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder latest-value collection r
     {
         mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
         InjectGpuInt64Field(mockDcgmOps, 0, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 72);
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         std::vector<unsigned short> fieldIds { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
         std::vector<unsigned int> gpuIds { 0 };
         REQUIRE(recorder.AddWatches(fieldIds, gpuIds, false, "latest_fields", "latest_gpus", 5.0) == DCGM_ST_OK);
@@ -1464,7 +1521,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder watch lifecycle preserves
 {
     GIVEN("a recorder without a connected DCGM handle")
     {
-        WrapperDcgmRecorder recorder(static_cast<dcgmHandle_t>(0), &mockDcgmOps, &nvvsCommon);
+        WrapperDcgmRecorder recorder(static_cast<dcgmHandle_t>(0), mockDcgmOps, nvvsCommon);
         std::vector<unsigned short> fieldIds { DCGM_FI_DEV_GPU_TEMP_CELSIUS };
         std::vector<unsigned int> gpuIds { 0, 1 };
 
@@ -1482,7 +1539,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder watch lifecycle preserves
     GIVEN("a recorder with successful group and field shims")
     {
         mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
-        WrapperDcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        WrapperDcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         std::vector<unsigned int> gpuIds { 3, 4 };
 
         WHEN("watches are added and then shut down")
@@ -1507,7 +1564,7 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder current-field wrappers su
 {
     GIVEN("a recorder and caller-owned output buffers")
     {
-        DcgmRecorder recorder(mockDcgmOps.m_handleId, &mockDcgmOps, &nvvsCommon);
+        DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
         dcgmFieldValue_v2 currentValue {};
         WHEN("current field retrieval fails through the DCGM entity-value shim")
         {
@@ -1519,6 +1576,153 @@ SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder current-field wrappers su
             {
                 CHECK(result == DCGM_ST_GENERIC_ERROR);
                 CHECK(currentValue.status == 0);
+            }
+        }
+    }
+}
+
+
+SCENARIO_METHOD(DcgmRecorderTestFixture, "DcgmRecorder: CheckCommonErrors reads its thresholds from the loader")
+{
+    namespace Thresholds = DcgmNs::ErrorThresholds;
+
+    constexpr unsigned int c_gpuId             = 2;
+    constexpr double c_tunedVolatileDbe        = 50;
+    constexpr double c_tunedPendingRowRemap    = 10;
+    constexpr double c_tunedRowRemapFailure    = 20;
+    constexpr double c_tunedNvSwitchFatalError = 30;
+    constexpr double c_unreachableSbeThreshold = 1000;
+    constexpr double c_tunedThermalViolation   = 60;
+    constexpr timelib64_t c_startTime          = 1234;
+    constexpr long long c_maxOpTemp            = 95;
+    // GetValueIndex maps DCGM_FI_DEV_ECC_DBE_VOL_TOTAL to DCGM_SUMMARY_DIFF.
+    constexpr size_t c_diffSummaryIndex = 2;
+    // The row-remap and nvswitch fields are not in GetValueIndex's switch, so they read the default.
+    constexpr size_t c_maxSummaryIndex = 0;
+    // GetValueIndex maps DCGM_FI_DEV_THERMAL_VIOLATION to DCGM_SUMMARY_SUM.
+    constexpr size_t c_sumSummaryIndex = 1;
+
+    ScopedDcgmFields dcgmFields;
+
+    mockDcgmOps.m_groupManagementState.addReturn = DCGM_ST_OK;
+    InjectGpuInt64Fields(mockDcgmOps,
+                         c_gpuId,
+                         { { DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, c_maxOpTemp },
+                           { DCGM_FI_DEV_MEMORY_MAX_OP_TEMP_CELSIUS, c_maxOpTemp } });
+
+    // Distinct values so a lookup that resolves the wrong name shows up as the wrong number.
+    LoadTestThresholds(nvvsCommon,
+                       { { Thresholds::c_volatileDbe, c_tunedVolatileDbe },
+                         { Thresholds::c_pendingRowRemap, c_tunedPendingRowRemap },
+                         { Thresholds::c_rowRemapFailure, c_tunedRowRemapFailure },
+                         { Thresholds::c_nvSwitchFatalError, c_tunedNvSwitchFatalError },
+                         { Thresholds::c_thermalViolation, c_tunedThermalViolation } });
+
+    DcgmRecorder recorder(mockDcgmOps.m_handleId, mockDcgmOps, nvvsCommon);
+
+    TestParameters tp;
+    tp.AddDouble(TS_STR_SBE_ERROR_THRESHOLD, c_unreachableSbeThreshold);
+    nvvsPluginResult_t result = NVVS_RESULT_PASS;
+    dcgmDiagPluginEntityInfo_v1 entityInfo {};
+    entityInfo.entity.entityGroupId = DCGM_FE_GPU;
+    entityInfo.entity.entityId      = c_gpuId;
+    entityInfo.auxField.gpu.status  = DcgmEntityStatusFake;
+    std::vector<dcgmDiagPluginEntityInfo_v1> entityInfos { entityInfo };
+    std::vector<DcgmError> fatalErrors;
+    std::vector<DcgmError> ignoredErrors;
+
+    auto checkCommonErrors = [&] {
+        recorder.CheckCommonErrors(tp, c_startTime, result, entityInfos, fatalErrors, ignoredErrors);
+    };
+
+    auto reported = [&fatalErrors](unsigned short fieldId) {
+        auto const *meta = DcgmFieldGetById(fieldId);
+        REQUIRE(meta != nullptr);
+        return std::ranges::any_of(fatalErrors, [meta](DcgmError const &error) {
+            return error.GetCode() == DCGM_FR_FIELD_THRESHOLD
+                   && error.GetMessage().find(meta->tag) != std::string::npos;
+        });
+    };
+
+    GIVEN("a volatile DBE reading")
+    {
+        auto const [caseName, dbeValue, expectBreach] = GENERATE_REF(table<char const *, long long, bool>({
+            { "well inside the threshold", 1, false },
+            { "at the threshold", static_cast<long long>(c_tunedVolatileDbe), false },
+            { "one above the threshold", static_cast<long long>(c_tunedVolatileDbe) + 1, true },
+            { "blank", DCGM_INT64_BLANK, false },
+        }));
+
+        CAPTURE(caseName);
+        mockDcgmOps.m_fieldSummaryState.response.values[c_diffSummaryIndex].i64 = dbeValue;
+
+        WHEN("common errors are checked")
+        {
+            checkCommonErrors();
+
+            THEN("the threshold decides whether the DBE error is reported")
+            {
+                auto const breached = std::ranges::any_of(fatalErrors, [](DcgmError const &error) {
+                    return error.GetCode() == DCGM_FR_DBE_THRESHOLD_VIOLATION;
+                });
+
+                CHECK(breached == expectBreach);
+                CHECK(result == (expectBreach ? NVVS_RESULT_FAIL : NVVS_RESULT_PASS));
+            }
+        }
+    }
+
+    GIVEN("a value that clears the lowest thresholds but not the highest")
+    {
+        // These fields share DCGM_SUMMARY_MAX, so one value exercises all three of their thresholds:
+        // above pending row remap (10) and row remap failure (20), below nvswitch fatal error (30).
+        constexpr long long c_betweenThresholds = 25;
+
+        mockDcgmOps.m_fieldSummaryState.response.values[c_maxSummaryIndex].i64 = c_betweenThresholds;
+
+        WHEN("common errors are checked")
+        {
+            checkCommonErrors();
+
+            THEN("only the fields whose threshold was cleared are reported")
+            {
+                CHECK(reported(DCGM_FI_DEV_ROW_REMAP_PENDING));
+                CHECK(reported(DCGM_FI_DEV_ROW_REMAP_FAILED));
+                CHECK_FALSE(reported(DCGM_FI_DEV_SXID_FATAL_ERROR));
+            }
+        }
+    }
+    GIVEN("a thermal violation reading on a run that has already failed")
+    {
+        auto const [caseName, violation, expectBreach] = GENERATE_REF(table<char const *, long long, bool>({
+            { "well inside the threshold", 1, false },
+            { "at the threshold", static_cast<long long>(c_tunedThermalViolation), false },
+            { "one above the threshold", static_cast<long long>(c_tunedThermalViolation) + 1, true },
+            { "blank", DCGM_INT64_BLANK, false },
+        }));
+
+        CAPTURE(caseName);
+        mockDcgmOps.m_fieldSummaryState.response.values[c_sumSummaryIndex].i64 = violation;
+
+        // The non-fatal checks are only reached once the run has failed.
+        result = NVVS_RESULT_FAIL;
+
+        WHEN("common errors are checked")
+        {
+            checkCommonErrors();
+
+            THEN("the threshold decides whether the thermal error is reported")
+            {
+                auto const *meta = DcgmFieldGetById(DCGM_FI_DEV_THERMAL_VIOLATION);
+                REQUIRE(meta != nullptr);
+
+                auto const breached = std::ranges::any_of(fatalErrors, [meta](DcgmError const &error) {
+                    return (error.GetCode() == DCGM_FR_THERMAL_VIOLATIONS
+                            || error.GetCode() == DCGM_FR_THERMAL_VIOLATIONS_TS)
+                           && error.GetMessage().find("thermal") != std::string::npos;
+                });
+
+                CHECK(breached == expectBreach);
             }
         }
     }

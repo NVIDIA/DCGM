@@ -167,8 +167,10 @@ public:
      * @param[in] userName         Optional user name for the child process.
      * @param[in] channelFd        Optional legacy framed data-channel descriptor.
      * @param[in] environmentMode  Environment composition mode.
-     * @param[in] allowedFds       std::nullopt preserves existing descriptor inheritance. A value enables
-     *                             child-side close-all-except after channel FD setup and before exec.
+     * @param[in] allowedFds       std::nullopt preserves existing descriptor inheritance. A value prevents other
+     *                             descriptors from surviving exec, by marking them close-on-exec or closing them
+     *                             after channel FD setup in the child.
+     * @param[in] commandLineLoggingEnabled  Whether to emit the executable and argument vector when launching.
      */
     virtual void Create(IoContext &ioContext,
                         boost::filesystem::path const &executable,
@@ -177,7 +179,8 @@ public:
                         std::optional<std::string> const &userName                             = std::nullopt,
                         std::optional<int> channelFd                                           = std::nullopt,
                         ChildProcessEnvironmentMode environmentMode      = ChildProcessEnvironmentMode::Inherit,
-                        std::optional<ChildProcessFds> const &allowedFds = std::nullopt) = 0;
+                        std::optional<ChildProcessFds> const &allowedFds = std::nullopt,
+                        bool commandLineLoggingEnabled                   = false) = 0;
     /**
      * Launch the configured child process.
      *
@@ -286,8 +289,20 @@ public:
     [[nodiscard]] virtual std::expected<void, ChannelTimeoutError> OnChannelTimeout(int fd,
                                                                                     std::chrono::milliseconds duration,
                                                                                     std::function<void()> handler) = 0;
-    virtual std::optional<pid_t> GetPid() const                                                                    = 0;
-    virtual bool IsAlive() const                                                                                   = 0;
+    /**
+     * Get the process ID assigned by a successful launch.
+     *
+     * The ID remains available after the process exits. Use IsAlive() to determine liveness.
+     *
+     * @return The launched process ID, or std::nullopt if no process was successfully launched.
+     */
+    virtual std::optional<pid_t> GetPid() const = 0;
+    /**
+     * Check whether the launched process is currently running.
+     *
+     * @return true while the process is running; false before a successful launch or after the process exits.
+     */
+    virtual bool IsAlive() const = 0;
     /**
      * Check whether process launch failed before a child pid was available.
      *
@@ -396,7 +411,13 @@ public:
                                                                             std::chrono::milliseconds duration,
                                                                             std::function<void()> handler) override;
     void Run() override;
+    /**
+     * @copydoc ChildProcessBase::GetPid()
+     */
     std::optional<pid_t> GetPid() const override;
+    /**
+     * @copydoc ChildProcessBase::IsAlive()
+     */
     bool IsAlive() const override;
     bool FailedToLaunch() const override;
     std::optional<int> GetExitCode() const override;
@@ -439,8 +460,10 @@ public:
      * @param[in] userName         Optional user name for the child process.
      * @param[in] channelFd        Optional legacy framed data-channel descriptor.
      * @param[in] environmentMode  Environment composition mode.
-     * @param[in] allowedFds       std::nullopt preserves existing descriptor inheritance. A value enables
-     *                             child-side close-all-except after channel FD setup and before exec.
+     * @param[in] allowedFds       std::nullopt preserves existing descriptor inheritance. A value prevents other
+     *                             descriptors from surviving exec, by marking them close-on-exec or closing them
+     *                             after channel FD setup in the child.
+     * @param[in] commandLineLoggingEnabled  Whether to emit the executable and argument vector when launching.
      */
     void Create(IoContext &ioContext,
                 boost::filesystem::path const &executable,
@@ -449,7 +472,8 @@ public:
                 std::optional<std::string> const &userName                             = std::nullopt,
                 std::optional<int> channelFd                                           = std::nullopt,
                 ChildProcessEnvironmentMode environmentMode      = ChildProcessEnvironmentMode::Inherit,
-                std::optional<ChildProcessFds> const &allowedFds = std::nullopt) override;
+                std::optional<ChildProcessFds> const &allowedFds = std::nullopt,
+                bool commandLineLoggingEnabled                   = false) override;
     ChildProcess();
     ~ChildProcess();
     ChildProcess(ChildProcess const &)            = delete;

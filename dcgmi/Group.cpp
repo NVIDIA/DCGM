@@ -45,7 +45,7 @@ static char const GROUP_INFO_HEADER[] = "GROUP INFO";
 
 
 /*****************************************************************************/
-Group::Group(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Group::Group(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -63,7 +63,7 @@ dcgmReturn_t Group::RunGroupList(dcgmHandle_t mDcgmHandle, bool json)
 
     groupId = 0;
 
-    result = m_dcgmOps->dcgmGroupGetAllIds(mDcgmHandle, groupIdList, &count);
+    result = m_dcgmOps.dcgmGroupGetAllIds(mDcgmHandle, groupIdList, &count);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Cannot retrieve group list. Return: " << errorString(result) << std::endl;
@@ -111,7 +111,7 @@ dcgmReturn_t Group::RunGroupCreate(dcgmHandle_t mDcgmHandle, dcgmGroupType_t gro
     dcgmReturn_t result     = DCGM_ST_OK;
     dcgmGpuGrp_t newGroupId = 0;
 
-    result = m_dcgmOps->dcgmGroupCreate(mDcgmHandle, groupType, (char *)groupName.c_str(), &newGroupId);
+    result = m_dcgmOps.dcgmGroupCreate(mDcgmHandle, groupType, (char *)groupName.c_str(), &newGroupId);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Cannot create group " << groupName << ". Return: " << errorString(result) << std::endl;
@@ -137,7 +137,7 @@ dcgmReturn_t Group::RunGroupDestroy(dcgmHandle_t mDcgmHandle)
 {
     dcgmReturn_t result = DCGM_ST_OK;
 
-    result = m_dcgmOps->dcgmGroupDestroy(mDcgmHandle, groupId);
+    result = m_dcgmOps.dcgmGroupDestroy(mDcgmHandle, groupId);
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -181,7 +181,7 @@ dcgmReturn_t Group::RunGroupInfo(dcgmHandle_t dcgmHandle, DcgmiOutputBoxer &outG
     std::stringstream ss;
 
     stDcgmGroupInfo->version = dcgmGroupInfo_version;
-    result                   = m_dcgmOps->dcgmGroupGetInfo(dcgmHandle, groupId, stDcgmGroupInfo.get());
+    result                   = m_dcgmOps.dcgmGroupGetInfo(dcgmHandle, groupId, stDcgmGroupInfo.get());
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -263,12 +263,12 @@ dcgmReturn_t Group::RunGroupManageDevice(dcgmHandle_t dcgmHandle, bool add)
     {
         if (add)
         {
-            result = m_dcgmOps->dcgmGroupAddEntity(
+            result = m_dcgmOps.dcgmGroupAddEntity(
                 dcgmHandle, groupId, entityList[i].entityGroupId, entityList[i].entityId);
         }
         else
         {
-            result = m_dcgmOps->dcgmGroupRemoveEntity(
+            result = m_dcgmOps.dcgmGroupRemoveEntity(
                 dcgmHandle, groupId, entityList[i].entityGroupId, entityList[i].entityId);
         }
         if (DCGM_ST_OK != result)
@@ -333,7 +333,7 @@ std::string Group::getGroupInfo()
  *****************************************************************************/
 
 /*****************************************************************************/
-GroupList::GroupList(std::string hostname, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GroupList::GroupList(std::string hostname, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , groupObj(dcgmOps)
 {
@@ -357,7 +357,7 @@ dcgmReturn_t GroupList::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GroupCreate::GroupCreate(std::string hostname, Group &obj, dcgmGroupType_t groupType, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GroupCreate::GroupCreate(std::string hostname, Group &obj, dcgmGroupType_t groupType, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , groupObj(obj)
     , groupType(groupType)
@@ -382,7 +382,7 @@ dcgmReturn_t GroupCreate::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GroupDestroy::GroupDestroy(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GroupDestroy::GroupDestroy(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , groupObj(obj)
 {
@@ -405,7 +405,7 @@ dcgmReturn_t GroupDestroy::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GroupInfo::GroupInfo(std::string hostname, Group &obj, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GroupInfo::GroupInfo(std::string hostname, Group &obj, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , groupObj(obj)
 {
@@ -430,7 +430,7 @@ dcgmReturn_t GroupInfo::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GroupAddTo::GroupAddTo(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GroupAddTo::GroupAddTo(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , groupObj(obj)
 {
@@ -453,7 +453,7 @@ dcgmReturn_t GroupAddTo::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-GroupDeleteFrom::GroupDeleteFrom(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GroupDeleteFrom::GroupDeleteFrom(std::string hostname, Group &obj, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , groupObj(obj)
 {

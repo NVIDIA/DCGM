@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -127,4 +127,12 @@ def test_get_nvlink_status_api_with_detached_gpu():
 
 
 def test_nvlink_errors_on_detached_gpu():
+    trampoline()
+
+
+def test_dcgm_config_cannot_set_on_detached_gpu():
+    trampoline()
+
+
+def test_dcgm_config_cannot_acquire_on_detached_gpu():
     trampoline()

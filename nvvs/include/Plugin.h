@@ -27,7 +27,8 @@
 #include "DcgmMutex.h"
 #include "PluginTest.h"
 #include "TestParameters.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
+#include <DcgmRecorder.h>
 #include <NvvsStructs.h>
 
 // This is a base class for all test plugins
@@ -54,7 +55,7 @@ class Plugin
 {
     /***************************PUBLIC***********************************/
 public:
-    explicit Plugin(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Plugin(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Plugin();
 
     /* Interface methods for running the plugin */
@@ -132,6 +133,36 @@ public:
      *
      */
     void SetResultForGpu(std::string const &testName, unsigned int gpuId, nvvsPluginResult_t res);
+
+    /**
+     * Record an interrupted test result, preserving failures, failing overheated GPUs, and skipping the others.
+     *
+     * @param[in] testName Name of the interrupted test.
+     * @note Thread-safe with other methods that lock the plugin data mutex.
+     */
+    void SetResultForStop(std::string const &testName);
+
+    /** Record a GPU temperature violation and request a diagnostic stop.
+     * @param[in] testName Test receiving the error.
+     * @param[in] recorder Recorder used to query the current temperature and limit.
+     * @param[in] gpuId GPU to check.
+     * @return True when the GPU exceeds its operating temperature limit.
+     */
+    [[nodiscard]] bool CheckGpuTemperature(std::string const &testName, DcgmRecorderBase &recorder, unsigned int gpuId)
+    {
+        DcgmError error { gpuId };
+        if (!recorder.IsGpuTemperatureAboveMaxOperatingTemperature(gpuId, error))
+        {
+            return false;
+        }
+
+        error.AddDetail(fmt::format("The test will exit early to protect GPU {} because its temperature exceeded the "
+                                    "maximum operating temperature.",
+                                    gpuId));
+        AddError(testName, error);
+        DcgmNs::Nvvs::RequestStop(DcgmNs::Nvvs::StopReason::GpuTemperature);
+        return true;
+    }
 
     /*************************************************************************/
     /*
@@ -374,10 +405,13 @@ public:
                                                        unsigned int gpuId,
                                                        std::string const &name);
 
-    /*
+    /**
      * Populate the struct with statistics from where we've left off in iteration. It could be from the beginning.
+     * @param[in] testName Registered test name.
+     * @param[out] customStats Destination for the next page of stats.
+     * @return Status returned by PluginTest::PopulateCustomStats.
      */
-    void PopulateCustomStats(std::string const &testName, dcgmDiagCustomStats_t &customStats);
+    dcgmReturn_t PopulateCustomStats(std::string const &testName, dcgmDiagCustomStats_t &customStats);
 
     /*
      * Initialize logging from within this plugin with the given severity and logging callback.
@@ -503,7 +537,7 @@ protected:
     /* Variables */
     infoStruct_t m_infoStruct;
     std::unordered_map<std::string, PluginTest> m_tests; /* Map test name to its PluginTest object */
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;                     /* DCGM API interface */
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;                     /* DCGM API interface */
 
     /* Mutexes */
     mutable DcgmMutex m_dataMutex; /* Mutex for plugin data */

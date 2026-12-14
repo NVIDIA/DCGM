@@ -65,7 +65,7 @@ class DcgmFieldValue():
                 ctypes.memmove(ctypes.addressof(accStats),
                                rawValue.value.blob, accStats.FieldsSizeof())
             if self.fieldId in [
-                    dcgm_fields_internal.DCGM_FI_DEV_COMPUTE_PIDS,
+                    dcgm_fields_internal.DCGM_FI_DEV_GPU_COMPUTE_PIDS,
                     dcgm_fields_internal.DCGM_FI_DEV_GRAPHICS_PIDS]:
                 processStats = dcgm_structs.c_dcgmRunningProcess_t()
                 ctypes.memmove(

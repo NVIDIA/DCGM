@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from optparse import OptionParser, OptionGroup
+from optparse import OptionParser, OptionGroup, SUPPRESS_HELP
 import apps
 import utils
 import sys
+import test_globals
 import test_utils
 import logger
 import os
@@ -138,7 +139,9 @@ def parse_options():
         default=False,
         help="Can be used to run the test framework against a remote host engine that is already running on the system." +
         "This option is useful for debugging the stand-alone host engine, which can be started separately inside of" +
-        "valgrind or gdb. This will skip embedded-only tests due to the host engine already being running.")
+        "valgrind or gdb. This will skip embedded-only tests due to the host engine already being running. " +
+        "The host engine must be started with DCGM_ENABLE_INJECTION_APIS=1 and DCGM_ENABLE_TEST_FUNCTIONALITY=1 " +
+        "in its environment, as it is when the test framework starts it, or tests that use them will fail.")
     parser.add_option(
         "--coverage",
         dest="coverage",
@@ -273,6 +276,31 @@ def parse_options():
     )
 
     parser.add_option(
+        "--procs",
+        dest="procs",
+        type="int",
+        default=1,
+        help="Runs the --fast-run groups of tests sharing decorators, or with --slow-run the tests, in up to this many " +
+        "parallel worker processes, starting the next group as each one finishes. " +
+        "0 uses all available CPUs, and a negative value all available CPUs less that many. " +
+        "Requires --no-hw, as workers run on injected GPUs. [default = 1]"
+    )
+    # Set by the parent process on the workers it starts.
+    parser.add_option(
+        "--worker-slot",
+        dest="worker_slot",
+        type="int",
+        default=None,
+        help=SUPPRESS_HELP
+    )
+    parser.add_option(
+        "--worker-shared-dir",
+        dest="worker_shared_dir",
+        default=None,
+        help=SUPPRESS_HELP
+    )
+
+    parser.add_option(
         "--ignore-init-diag",
         dest="ignore_init_diag",
         action="store_true",
@@ -334,6 +362,9 @@ class OptionParserStub():
         self.ignore_loadavg_checks = False
         self.ignore_mem_checks = False
         self.ignore_init_diag = False
+        self.procs = 1
+        self.worker_slot = None
+        self.worker_shared_dir = None
         self.cuda_gpus = None
 
         self.test_dir_list = ["tests"]
@@ -396,6 +427,37 @@ def validate():
         if not os.path.isdir(normalized_path):
             logger.fatal(
                 f"--test-dirs {test_dir} does not exist or is not a directory")
+
+    if options.procs <= 0:
+        requested = options.procs
+
+        # Only some platforms can tell which CPUs this process may run on.
+        if hasattr(os, "sched_getaffinity"):
+            options.procs += len(os.sched_getaffinity(0))
+        else:
+            cpu_count = os.cpu_count()
+
+            if cpu_count == None:
+                logger.warning("CPU count not available, assuming 1.")
+                cpu_count = 1
+
+            options.procs += cpu_count
+
+        if options.procs < 1:
+            logger.fatal(
+                f"--procs {requested} leaves no CPUs of the {options.procs - requested} available")
+
+    if options.procs > 1:
+        if options.procs > test_globals.MAX_PARALLEL_WORKERS:
+            logger.fatal(
+                f"--procs {options.procs} exceeds the {test_globals.MAX_PARALLEL_WORKERS} workers "
+                "that the TCP port space allows, as each worker's ports are offset by "
+                f"{test_globals.DCGM_TEST_PORT_STRIDE}")
+        if not options.no_hw:
+            logger.fatal("--procs requires --no-hw")
+        if options.use_running_hostengine or options.break_at_failure or options.profile:
+            logger.fatal(
+                "--procs cannot be used with --use-running-hostengine, --break-at-failure or --profile")
 
     if options.break_at_failure:
         options.debug = True

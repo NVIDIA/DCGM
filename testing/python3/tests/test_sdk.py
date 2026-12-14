@@ -70,7 +70,8 @@ def helper_sdk_configuration_sample_standalone(handle, gpuIds):
 
     sdk_subprocess = initialize_sdk("configuration_sample")
 
-    sdk_stdout = sdk_subprocess.communicate(input=b'1\n127.0.0.1')[0]
+    sdk_stdout = sdk_subprocess.communicate(
+        input=('1\n' + test_utils.hostengine_address('127.0.0.1')).encode())[0]
 
     ss = ""
 
@@ -104,7 +105,8 @@ def helper_sdk_health_sample_standalone(handle, gpuIds):
 
     sdk_subprocess = initialize_sdk("health_sample")
 
-    sdk_stdout = sdk_subprocess.communicate(input=b'1\n127.0.0.1')[0]
+    sdk_stdout = sdk_subprocess.communicate(
+        input=('1\n' + test_utils.hostengine_address('127.0.0.1')).encode())[0]
 
     ss = ""
 
@@ -128,7 +130,8 @@ def helper_sdk_policy_sample_standalone(handle, gpuIds):
     """
     sdk_subprocess = initialize_sdk("policy_sample")
 
-    sdk_stdout = sdk_subprocess.communicate(input=b'1\n127.0.0.1')[0]
+    sdk_stdout = sdk_subprocess.communicate(
+        input=('1\n' + test_utils.hostengine_address('127.0.0.1')).encode())[0]
 
     ss = ""
 
@@ -153,7 +156,8 @@ def helper_sdk_field_value_sample_standalone(handle, gpuIds):
     """
     sdk_subprocess = initialize_sdk("field_value_sample")
 
-    sdk_stdout = sdk_subprocess.communicate(input=b'1\n127.0.0.1')[0]
+    sdk_stdout = sdk_subprocess.communicate(
+        input=('1\n' + test_utils.hostengine_address('127.0.0.1')).encode())[0]
 
     ss = ""
 
@@ -182,7 +186,8 @@ def helper_sdk_example_script_smoke_standalone_auto(handle):
     script = os.path.join(sdk_sample_scripts_path, 'dcgm_example.py')
     example = AppRunner(
         sys.executable, [
-            script, '--opmode=auto', '--type=standalone'], env=env)
+            script, '--opmode=auto', '--type=standalone',
+            f'--address={test_utils.hostengine_address()}'], env=env)
     example.run(timeout=SAMPLE_SCRIPT_TIMEOUT)
 
 
@@ -272,7 +277,8 @@ def test_sdk_process_stats_sample_standalone(handle, gpuIds):
 
     sdk_subprocess = initialize_sdk("process_stats_sample")
 
-    sdk_stdout = sdk_subprocess.communicate(input= b"1\n127.0.0.1\n" + str(cuda_pid) )[0]
+    sdk_stdout = sdk_subprocess.communicate(input=('1\n' + test_utils.hostengine_address('127.0.0.1') + '\n' +
+                                            str(cuda_pid)).encode() )[0]
 
     ss = ""
 

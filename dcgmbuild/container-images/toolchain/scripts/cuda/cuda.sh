@@ -15,13 +15,13 @@
 # limitations under the License.
 #
 
-set -ex
+set -eux
 
 SYSROOT=/opt/cross/$ARCHITECTURE-linux-gnu/sysroot
 
 for CUDA in cuda11 cuda12 cuda13
 do
-    CUDA_DEB="/tmp/downloads/$CUDA-x86_64.deb"
+    CUDA_DEB="/downloads/$CUDA-x86_64.deb"
 
     VERSION="$(
         dpkg --field $CUDA_DEB Version \
@@ -141,7 +141,7 @@ do
 
         apt purge --assume-yes $HOST_REPO_PACKAGE
 
-        CUDA_CROSS_DEB="/tmp/downloads/$CUDA-cross-$ARCHITECTURE.deb"
+        CUDA_CROSS_DEB="/downloads/$CUDA-cross-$ARCHITECTURE.deb"
 
         HOST_CROSS_REPO_PACKAGE="$(dpkg --field $CUDA_CROSS_DEB Package)"
         CROSS_SUFFIX="$(sed -E 's/cuda-repo-(cross-[^-]+)-.*/\1/' <<< $HOST_CROSS_REPO_PACKAGE)"
@@ -193,7 +193,7 @@ do
 
         apt purge --assume-yes $HOST_CROSS_REPO_PACKAGE
 
-        CUDA_TARGET_DEB="/tmp/downloads/$CUDA-$ARCHITECTURE.deb"
+        CUDA_TARGET_DEB="/downloads/$CUDA-$ARCHITECTURE.deb"
 
         TARGET_REPO_PACKAGE="$(dpkg --field $CUDA_TARGET_DEB Package)"
         DEB_ARCHITECTURE="$(dpkg --field $CUDA_TARGET_DEB Architecture)"

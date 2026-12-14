@@ -92,6 +92,14 @@ public:
      */
     void ClearFieldState(unsigned short fieldId);
 
+    /**
+     * Clears tracking state for one entity and field.
+     *
+     * @param[in] fieldId Field ID to clear state for.
+     * @param[in] entity Entity whose state should be cleared.
+     */
+    void ClearEntityState(unsigned short fieldId, dcgmGroupEntityPair_t entity);
+
 private:
     /**
      * Checks if a value violates a policy threshold.

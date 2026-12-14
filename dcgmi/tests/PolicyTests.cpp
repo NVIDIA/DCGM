@@ -71,7 +71,7 @@ TEST_CASE("Policy::SetCurrentViolationPolicy")
     GIVEN("a policy manager with mocked status and policy APIs")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Policy policyManager(&mockDcgmOps);
+        Policy policyManager(mockDcgmOps);
         dcgmPolicy_t policy  = MakePolicy();
         auto handle          = static_cast<dcgmHandle_t>(0x11);
         unsigned int groupId = 7;
@@ -132,7 +132,7 @@ TEST_CASE("Policy::SetCurrentViolationPolicy")
 TEST_CASE("Policy::RunFieldPolicyCommand uses DcgmOps for field policies")
 {
     DcgmNs::MockDcgmOps mockDcgmOps;
-    Policy policyManager(&mockDcgmOps);
+    Policy policyManager(mockDcgmOps);
     auto const handle = static_cast<dcgmHandle_t>(0x21);
 
     FieldPolicyOptions options;
@@ -156,7 +156,7 @@ TEST_CASE("Policy::DisplayCurrentViolationPolicy")
     GIVEN("a group with current policies")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Policy policyManager(&mockDcgmOps);
+        Policy policyManager(mockDcgmOps);
         auto handle          = static_cast<dcgmHandle_t>(0x18);
         unsigned int groupId = 5;
         auto policy          = MakePolicy();
@@ -290,7 +290,7 @@ TEST_CASE("SetPolicy::DoExecuteConnected")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
         dcgmPolicy_t policy = MakePolicy();
-        TestSetPolicy command("localhost", policy, 12, &mockDcgmOps);
+        TestSetPolicy command("localhost", policy, 12, mockDcgmOps);
         auto handle = static_cast<dcgmHandle_t>(0x22);
 
         WHEN("the command executes")
@@ -315,7 +315,7 @@ TEST_CASE("Policy::UnregisterPolicyUpdates")
     GIVEN("a policy manager with a mocked unregister API")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Policy policyManager(&mockDcgmOps);
+        Policy policyManager(mockDcgmOps);
         auto handle            = static_cast<dcgmHandle_t>(0x33);
         unsigned int groupId   = 13;
         unsigned int condition = DCGM_POLICY_COND_DBE | DCGM_POLICY_COND_XID;
@@ -360,7 +360,7 @@ TEST_CASE("RegPolicy::~RegPolicy")
         WHEN("the command is destroyed")
         {
             {
-                TestRegPolicy command("localhost", 4, DCGM_POLICY_COND_THERMAL, &mockDcgmOps);
+                TestRegPolicy command("localhost", 4, DCGM_POLICY_COND_THERMAL, mockDcgmOps);
                 command.SetHandle(handle);
             }
 
@@ -380,7 +380,7 @@ TEST_CASE("Policy::RegisterForPolicyUpdates reports registration failures")
     GIVEN("a policy manager with a mocked register API")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Policy policyManager(&mockDcgmOps);
+        Policy policyManager(mockDcgmOps);
         auto handle          = static_cast<dcgmHandle_t>(0x55);
         unsigned int groupId = 14;
 
@@ -415,7 +415,7 @@ TEST_CASE("Captured policy registration callback formats each policy condition")
     GIVEN("a captured production callback without entering the listen loop")
     {
         DcgmNs::MockDcgmOps mockDcgmOps;
-        Policy policyManager(&mockDcgmOps);
+        Policy policyManager(mockDcgmOps);
         mockDcgmOps.m_policyState.registerReturn = DCGM_ST_NOT_SUPPORTED;
         auto handle                              = static_cast<dcgmHandle_t>(0x66);
 

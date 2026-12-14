@@ -74,6 +74,8 @@ typedef enum
     DcgmCoreReqIdGetCudaVersion                   = 62, // DcgmCoreProxy::GetCudaVersion()
     DcgmCoreReqIdGetGpuStatus                     = 63, // DcgmCacheManager::GetGpuStatus()
     DcgmCoreReqIdGetConfiguredLogFilePath         = 64, // DcgmCoreProxy::GetConfiguredLogFilePath()
+    DcgmCoreReqIdGetErrorThresholds               = 65, // DcgmHostEngineHandler::GetErrorThresholds()
+    DcgmCoreReqIdGetErrorThresholdsChecksum       = 66, // DcgmHostEngineHandler::GetErrorThresholds()
     DcgmCoreReqIdCount                                  // Always keep this one last
 } dcgmCoreReqCmd_t;
 
@@ -140,9 +142,9 @@ typedef struct
 
 typedef struct
 {
-    dcgmReturn_t ret;                            // !< The status of the function call
-    unsigned short fieldIds[DCGM_FI_MAX_FIELDS]; // !< List of the field ids we want samples for
-    size_t numFieldIds;                          // !< The number of field ids specified
+    dcgmReturn_t ret;                                      // !< The status of the function call
+    unsigned short fieldIds[DCGM_FI_SYSTEM_FIELD_MAX_IDS]; // !< List of the field ids we want samples for
+    size_t numFieldIds;                                    // !< The number of field ids specified
 } dcgmCoreGetFieldGroupFieldsResponse_t;
 
 /*
@@ -772,6 +774,57 @@ typedef struct
 #define dcgmCoreGetMigIndicesForEntity_version  dcgmCoreGetMigIndicesForEntity_version1
 typedef dcgmCoreGetMigIndicesForEntity_v1 dcgmCoreGetMigIndicesForEntity_t;
 
+#define DCGM_CORE_THRESHOLD_NAME_LEN      64  /* Longest threshold name carried to modules */
+#define DCGM_CORE_THRESHOLD_MAX_FIELD_IDS 10  /* Most field ids a single threshold may reference */
+#define DCGM_CORE_MAX_THRESHOLDS          128 /* Most thresholds carried in one response */
+
+/**
+ * A single error threshold as carried across the module boundary.
+ */
+typedef struct
+{
+    char name[DCGM_CORE_THRESHOLD_NAME_LEN];                    //!< Entry name, NUL terminated.
+    double value;                                               //!< Numeric threshold value.
+    unsigned short fieldIds[DCGM_CORE_THRESHOLD_MAX_FIELD_IDS]; //!< DCGM_FI_* identifiers.
+    unsigned int fieldIdCount;                                  //!< Entries used in fieldIds.
+    unsigned int comparison;                                    //!< DcgmNs::ErrorThresholds::Comparison.
+    unsigned int system;                                        //!< dcgmErrorCategory_t.
+    unsigned int severity;                                      //!< dcgmErrorSeverity_t.
+} dcgmCoreErrorThreshold_t;
+
+typedef struct
+{
+    unsigned int count;                                            //!< Entries used in thresholds.
+    dcgmCoreErrorThreshold_t thresholds[DCGM_CORE_MAX_THRESHOLDS]; //!< Loaded thresholds.
+} dcgmCoreGetErrorThresholdsResponse_t;
+
+typedef struct
+{
+    dcgm_module_command_header_t header;
+    dcgmCoreGetErrorThresholdsResponse_t response;
+} dcgmCoreGetErrorThresholds_v1;
+
+#define dcgmCoreGetErrorThresholds_version1 MAKE_DCGM_VERSION(dcgmCoreGetErrorThresholds_v1, 1)
+#define dcgmCoreGetErrorThresholds_version  dcgmCoreGetErrorThresholds_version1
+typedef dcgmCoreGetErrorThresholds_v1 dcgmCoreGetErrorThresholds_t;
+
+#define DCGM_CORE_THRESHOLD_CHECKSUM_LEN 33 /* 32 hexadecimal characters plus the NUL terminator */
+
+typedef struct
+{
+    char checksum[DCGM_CORE_THRESHOLD_CHECKSUM_LEN]; //!< Checksum of the loaded YAML file, NUL terminated.
+} dcgmCoreGetErrorThresholdsChecksumResponse_t;
+
+typedef struct
+{
+    dcgm_module_command_header_t header;
+    dcgmCoreGetErrorThresholdsChecksumResponse_t response;
+} dcgmCoreGetErrorThresholdsChecksum_v1;
+
+#define dcgmCoreGetErrorThresholdsChecksum_version1 MAKE_DCGM_VERSION(dcgmCoreGetErrorThresholdsChecksum_v1, 1)
+#define dcgmCoreGetErrorThresholdsChecksum_version  dcgmCoreGetErrorThresholdsChecksum_version1
+typedef dcgmCoreGetErrorThresholdsChecksum_v1 dcgmCoreGetErrorThresholdsChecksum_t;
+
 typedef struct
 {
     char serviceAccount[256];
@@ -786,14 +839,6 @@ typedef struct
 #define dcgmCoreGetServiceAccount_version1 MAKE_DCGM_VERSION(dcgmCoreGetServiceAccount_v1, 1)
 #define dcgmCoreGetServiceAccount_version  dcgmCoreGetServiceAccount_version1
 typedef dcgmCoreGetServiceAccount_v1 dcgmCoreGetServiceAccount_t;
-
-typedef struct
-{
-    dcgm_module_command_header_t header;
-    char logFile[DCGM_PATH_LEN_V2];
-} dcgmCoreGetConfiguredLogFilePath_v1;
-
-#define dcgmCoreGetConfiguredLogFilePath_version1 MAKE_DCGM_VERSION(dcgmCoreGetConfiguredLogFilePath_v1, 1)
 
 typedef struct
 {
@@ -979,3 +1024,11 @@ typedef struct
 } dcgmCoreGetCudaVersion_v1;
 
 #define dcgmCoreGetCudaVersion_version1 MAKE_DCGM_VERSION(dcgmCoreGetCudaVersion_v1, 1)
+
+typedef struct
+{
+    dcgm_module_command_header_t header;
+    char logFile[DCGM_PATH_LEN_V2];
+} dcgmCoreGetConfiguredLogFilePath_v1;
+
+#define dcgmCoreGetConfiguredLogFilePath_version1 MAKE_DCGM_VERSION(dcgmCoreGetConfiguredLogFilePath_v1, 1)

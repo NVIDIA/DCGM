@@ -95,6 +95,11 @@ namespace
         return res;
     }
 
+    bool ShouldRunWithEmptyEntityInfo(std::string const &testName, EntitySet const &entitySet)
+    {
+        return testName == NIC_EUD_PLUGIN_NAME && entitySet.GetEntityGroup() == DCGM_FE_CONNECTX;
+    }
+
     void AppendSkippedEntityInfos(std::unordered_map<dcgm_field_eid_t, std::string> const &skippedEntities,
                                   dcgm_field_entity_group_t entityGroupId,
                                   dcgmDiagEntityResults_v2 &entityResults)
@@ -148,10 +153,10 @@ template <typename PluginLibT,
           typename FileSystemOperatorT>
 TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, FileSystemOperatorT>::TestFramework(
     std::vector<std::unique_ptr<EntitySet>> &entitySets,
-    DcgmNs::DcgmOpsAnyPtr dcgmOps,
-    NvvsCommon *nvvsCommon,
-    DcgmHandle *dcgmHandle,
-    DcgmSystemBase *dcgmSystem)
+    DcgmNs::DcgmOpsAnyRef dcgmOps,
+    NvvsCommon &nvvsCommon,
+    DcgmHandle &dcgmHandle,
+    DcgmSystemBase &dcgmSystem)
     : m_completedTests(0)
     , m_monitor(nullptr)
     , m_numTestsToRun(0)
@@ -266,7 +271,7 @@ std::string TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrame
     m_nvvsOwnerUid = statBuf.st_uid;
     m_nvvsOwnerGid = statBuf.st_gid;
 
-    if (m_nvvsCommon->pluginPath.size() == 0)
+    if (m_nvvsCommon.pluginPath.size() == 0)
     {
         binaryPath = binaryPath.substr(0, binaryPath.find_last_of("/"));
 
@@ -293,7 +298,7 @@ std::string TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrame
     }
     else
     {
-        pluginsPath = m_nvvsCommon->pluginPath;
+        pluginsPath = m_nvvsCommon.pluginPath;
         if (!m_fileSystem.IsDirectory(pluginsPath))
         {
             throw std::runtime_error("Plugins directory was not found.  Please check paths or use -p to set it.");
@@ -312,8 +317,8 @@ std::optional<std::string> TestFramework<PluginLibT,
                                          SoftwarePluginFrameworkT,
                                          FileSystemOperatorT>::GetPluginCudaDirExtension() const
 {
-    unsigned int cudaMajorVersion = m_dcgmSystem->GetCudaMajorVersion();
-    unsigned int cudaMinorVersion = m_dcgmSystem->GetCudaMinorVersion();
+    unsigned int cudaMajorVersion = m_dcgmSystem.GetCudaMajorVersion();
+    unsigned int cudaMinorVersion = m_dcgmSystem.GetCudaMinorVersion();
     if (cudaMajorVersion == 0)
     {
         log_error("Unable to detect Cuda version.");
@@ -327,7 +332,7 @@ std::optional<std::string> TestFramework<PluginLibT,
     if (m_validGpuId.has_value())
     {
         cudaMajorVersion = GetCompatibleCudaMajorVersionForGpu(
-            m_dcgmOps, m_dcgmHandle->GetHandle(), *m_validGpuId, cudaMajorVersion, cudaMinorVersion);
+            m_dcgmOps, m_dcgmHandle.GetHandle(), *m_validGpuId, cudaMajorVersion, cudaMinorVersion);
     }
 
     log_debug("The following Cuda version will be used for plugins: {}.{}", cudaMajorVersion, cudaMinorVersion);
@@ -403,7 +408,7 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
         if (ret == DCGM_ST_OK)
         {
             int pluginId = m_plugins.size();
-            ret          = pl->InitializePlugin(m_dcgmHandle->GetHandle(), pluginId);
+            ret          = pl->InitializePlugin(m_dcgmHandle.GetHandle(), pluginId);
             if (ret == DCGM_ST_OK)
             {
                 ret = pl->GetPluginInfo();
@@ -707,6 +712,19 @@ template <typename PluginLibT,
 void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, FileSystemOperatorT>::Go(
     std::vector<std::unique_ptr<EntitySet>> &entitySets)
 {
+    FdChannelClient channel(m_nvvsCommon.channelFd);
+    Go(entitySets, channel);
+}
+
+template <typename PluginLibT,
+          typename DynamicLibraryLoaderT,
+          typename SoftwarePluginFrameworkT,
+          typename FileSystemOperatorT>
+template <typename ChannelClientT>
+void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, FileSystemOperatorT>::Go(
+    std::vector<std::unique_ptr<EntitySet>> &entitySets,
+    ChannelClientT &channel)
+{
     bool pulseTestWillExecute = false;
     m_numTestsToRun           = 0;
     m_completedTests          = 0;
@@ -746,11 +764,16 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
     }
     // Iterate over all the entitySets and get the total number of tests
     // that will be run.
+    bool hasGpuEntitySet = false;
     for (auto const &entitySet : entitySets)
     {
         m_numTestsToRun += entitySet->GetNumTests();
+        hasGpuEntitySet |= entitySet->GetEntityGroup() == DCGM_FE_GPU;
     }
-    m_numTestsToRun++; // include the software test in the test count
+    if (hasGpuEntitySet)
+    {
+        m_numTestsToRun++; // include the software test in the test count
+    }
 
     // software is a special plugin, which is not included in the m_plugins.
     // we use the size of m_plugins to represent its index.
@@ -777,13 +800,23 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
         }
     }
 
-    if (m_nvvsCommon->channelFd == -1)
+    if (m_nvvsCommon.channelFd == -1)
     {
         m_diagResponse.Print();
     }
     else
     {
-        if (!FdChannelClient(m_nvvsCommon->channelFd).Write(m_diagResponse.RawBinaryBlob()))
+        if (DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature))
+        {
+            DcgmNs::Nvvs::RunStatus_v1 const status { DcgmNs::Nvvs::c_runStatusVersion1, 1 };
+            std::span<char const> statusBytes(reinterpret_cast<char const *>(&status), sizeof(status));
+            if (!channel.Write(statusBytes))
+            {
+                log_error("failed to write diagnostic run status to caller.");
+                return;
+            }
+        }
+        if (!channel.Write(m_diagResponse.RawBinaryBlob()))
         {
             log_error("failed to write diag response to caller.");
         }
@@ -885,7 +918,7 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
     diagInfo.errorCode = errorCode;
     std::span<char const> infoBinary(reinterpret_cast<char const *>(&diagInfo), sizeof(diagInfo));
     log_debug("Writing diag info for test {}", testName);
-    if (!FdChannelClient(m_nvvsCommon->channelFd).Write(infoBinary))
+    if (!FdChannelClient(m_nvvsCommon.channelFd).Write(infoBinary))
     {
         log_error("Failed to write diag info to caller.");
     }
@@ -936,19 +969,25 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
                 continue;
             }
 
+            if (testName == DIAGNOSTIC_PLUGIN_NAME && !tp->HasKey(DIAGNOSTIC_STR_MATRIX_SEED))
+            {
+                tp->AddString(DIAGNOSTIC_STR_MATRIX_SEED, std::to_string(m_nvvsCommon.matrixSeed));
+            }
+
             if (testName == PULSE_TEST_PLUGIN_NAME)
             {
                 // Add the iterations parameters
-                tp->AddDouble(PULSE_TEST_STR_CURRENT_ITERATION, m_nvvsCommon->currentIteration);
-                tp->AddDouble(PULSE_TEST_STR_TOTAL_ITERATIONS, m_nvvsCommon->totalIterations);
+                tp->AddDouble(PULSE_TEST_STR_CURRENT_ITERATION, m_nvvsCommon.currentIteration);
+                tp->AddDouble(PULSE_TEST_STR_TOTAL_ITERATIONS, m_nvvsCommon.totalIterations);
             }
 
             std::chrono::milliseconds testDuration { 0 };
-            bool testWasRun = false;
-            if (!skipRest && !main_should_stop)
+            bool testWasRun           = false;
+            bool const hadThermalStop = DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature);
+            if (!skipRest && !DcgmNs::Nvvs::ShouldStopTest(testName))
             {
                 std::unordered_map<dcgm_field_eid_t, std::string> savedSkips;
-                if (m_nvvsCommon->isEudOnly)
+                if (m_nvvsCommon.isEudOnly)
                 {
                     savedSkips = entitySet->SaveAndClearRowRemapSkips();
                     if (!savedSkips.empty())
@@ -970,9 +1009,13 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
                 auto const testStart = std::chrono::steady_clock::now();
 
                 m_plugins[pluginIndex]->SetTestRunningState(testName, TestRuningState::Running);
-                if (!entityInfos.empty())
+                if (!entityInfos.empty() || ShouldRunWithEmptyEntityInfo(testName, *entitySet))
                 {
-                    m_plugins[pluginIndex]->RunTest(testName, entityInfos, 600, tp);
+                    if (auto const runRet = m_plugins[pluginIndex]->RunTest(testName, entityInfos, 600, tp);
+                        runRet != DCGM_ST_OK)
+                    {
+                        log_error("failed to run test [{}], ret: [{}].", testName, runRet);
+                    }
                     testWasRun = true;
                 }
                 m_plugins[pluginIndex]->SetTestRunningState(testName, TestRuningState::Done);
@@ -998,7 +1041,7 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
                 }
                 entitySet->UpdateSkippedEntities(entityResults);
 
-                if (m_nvvsCommon->isEudOnly && !savedSkips.empty())
+                if (m_nvvsCommon.isEudOnly && !savedSkips.empty())
                 {
                     restoreSkips.Trigger();
                     log_debug("Restored {} row-remapping skip(s) after EUD", savedSkips.size());
@@ -1015,22 +1058,29 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
 
             m_diagResponse.AddTestCategory(testName, test->GetCategory());
 
-            log_info(
-                "{}",
-                FormatTestEndMessage(
-                    testName, m_plugins[pluginIndex]->GetResult(testName), testDuration, m_nvvsCommon->configless));
+            log_info("{}",
+                     FormatTestEndMessage(
+                         testName, m_plugins[pluginIndex]->GetResult(testName), testDuration, m_nvvsCommon.configless));
 
             if (m_plugins[pluginIndex]->GetResult(testName) == NVVS_RESULT_FAIL
-                && ((!m_nvvsCommon->configless) || m_nvvsCommon->failEarly))
+                && ((!m_nvvsCommon.configless) || m_nvvsCommon.failEarly))
 
             {
-                skipRest = true;
+                // The stop reason already suppresses GPU tests after a new thermal failure.
+                skipRest = skipRest || hadThermalStop
+                           || !DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature);
             }
 
             unsigned int firstError = DCGM_FR_TEST_SKIPPED;
             if (!testSkipped && !(m_plugins[pluginIndex]->GetResult(testName) == NVVS_RESULT_SKIP))
             {
                 firstError = GetFirstError(m_plugins[pluginIndex]->GetErrors(testName));
+                // NIC EUD-only failures can be reported solely through auxiliary data.
+                if (testName == NIC_EUD_PLUGIN_NAME && firstError == DCGM_FR_OK
+                    && m_plugins[pluginIndex]->GetResult(testName) == NVVS_RESULT_FAIL)
+                {
+                    firstError = DCGM_FR_EUD_TEST_FAILED;
+                }
             }
             m_completedTests++;
             WriteDiagStatusToChannel(testName, firstError);
@@ -1111,6 +1161,11 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
         }
     }
 
+    if (numGpuEntitySets == 0)
+    {
+        return;
+    }
+
     assert(m_softwarePluginFrameworks.size() == numGpuEntitySets);
     if (m_softwarePluginFrameworks.size() != numGpuEntitySets)
     {
@@ -1121,35 +1176,27 @@ void TestFramework<PluginLibT, DynamicLibraryLoaderT, SoftwarePluginFrameworkT, 
         WriteDiagStatusToChannel(SW_PLUGIN_NAME, DCGM_FR_TEST_SKIPPED);
         return;
     }
-    bool const gpuSetFound = numGpuEntitySets > 0;
-    auto const testStart   = std::chrono::steady_clock::now();
-    size_t gpuIdx          = 0;
+    auto const testStart = std::chrono::steady_clock::now();
+    size_t gpuIdx        = 0;
     for (const auto &entitySet : entitySets)
     {
         if (entitySet->GetEntityGroup() != DCGM_FE_GPU)
         {
             continue;
         }
-        m_softwarePluginFrameworks[gpuIdx++]->Run(m_diagResponse, pluginAttr, m_nvvsCommon->parms);
+        m_softwarePluginFrameworks[gpuIdx++]->Run(m_diagResponse, pluginAttr, m_nvvsCommon.parms);
     }
 
-    if (gpuSetFound)
+    auto const testDuration
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - testStart);
+    auto const ret = m_diagResponse.AddTestRuntime(SW_PLUGIN_NAME, testDuration);
+    if (ret != DCGM_ST_OK && ret != DCGM_ST_NOT_SUPPORTED)
     {
-        auto const testDuration
-            = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - testStart);
-        auto const ret = m_diagResponse.AddTestRuntime(SW_PLUGIN_NAME, testDuration);
-        if (ret != DCGM_ST_OK && ret != DCGM_ST_NOT_SUPPORTED)
-        {
-            log_debug("failed to add runtime to test [{}], ret: [{}].", SW_PLUGIN_NAME, ret);
-        }
+        log_debug("failed to add runtime to test [{}], ret: [{}].", SW_PLUGIN_NAME, ret);
     }
 
-    unsigned int firstError = DCGM_FR_TEST_SKIPPED;
-    if (gpuSetFound)
-    {
-        m_diagResponse.AddTestCategory(SW_PLUGIN_NAME, SW_PLUGIN_CATEGORY);
-        firstError = GetFirstError(m_softwarePluginFrameworks.back()->GetErrors());
-    }
+    m_diagResponse.AddTestCategory(SW_PLUGIN_NAME, SW_PLUGIN_CATEGORY);
+    unsigned int const firstError = GetFirstError(m_softwarePluginFrameworks.back()->GetErrors());
     m_completedTests++;
     WriteDiagStatusToChannel(SW_PLUGIN_NAME, firstError);
 }

@@ -270,6 +270,11 @@ public:
                     auto *pT      = pUnique->get();
                     return pT->PopulateMigHierarchy(std::forward<decltype(migHierarchy)>(migHierarchy));
                 },
+                [](void  *pStorage, unsigned int gpuId, unsigned int fullGpuSliceCount, dcgmMigProfileNameList_v1 & profiles) -> dcgmReturn_t {
+                    auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
+                    auto *pT      = pUnique->get();
+                    return pT->GetFullGpuMigProfileNames(std::forward<decltype(gpuId)>(gpuId), std::forward<decltype(fullGpuSliceCount)>(fullGpuSliceCount), std::forward<decltype(profiles)>(profiles));
+                },
                 [](void  *pStorage, const dcgmCreateMigEntity_v1 & cme) -> dcgmReturn_t {
                     auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
                     auto *pT      = pUnique->get();
@@ -415,25 +420,25 @@ public:
                     auto *pT      = pUnique->get();
                     return pT->EntityKeySupportsGpm(std::forward<decltype(entityKey)>(entityKey));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, const char * value, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, const char * value, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityString(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityString(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, double value1, double value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, double value1, double value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityDouble(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityDouble(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, long long value1, long long value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, long long value1, long long value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityInt64(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityInt64(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, void * value, int valueSize, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, void * value, int valueSize, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityBlob(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(valueSize)>(valueSize), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityBlob(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(valueSize)>(valueSize), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
                 [](void const *pStorage, const std::vector<dcgmGroupEntityPair_t> & entities) -> std::vector<dcgmGroupEntityPair_t> {
                     auto *pUnique = std::launder(reinterpret_cast<const std::unique_ptr<T, Deleter> *>(pStorage));
@@ -474,11 +479,6 @@ public:
                     auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
                     auto *pT      = pUnique->get();
                     return pT->RestoreNvmlInjectedGpu(std::forward<decltype(uuid)>(uuid));
-                },
-                [](void  *pStorage, unsigned int index) -> dcgmReturn_t {
-                    auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
-                    auto *pT      = pUnique->get();
-                    return pT->CreateNvmlInjectionDevice(std::forward<decltype(index)>(index));
                 },
                 [](void  *pStorage, dcgm_field_eid_t gpuId, const dcgmFieldValue_v1 & value, dcgm_field_meta_p fieldMeta) -> dcgmReturn_t {
                     auto *pUnique = std::launder(reinterpret_cast< std::unique_ptr<T, Deleter> *>(pStorage));
@@ -871,6 +871,11 @@ public:
                     auto *pT      = pUnique->get();
                     return pT->PopulateMigHierarchy(std::forward<decltype(migHierarchy)>(migHierarchy));
                 },
+                [](void  *pStorage, unsigned int gpuId, unsigned int fullGpuSliceCount, dcgmMigProfileNameList_v1 & profiles) -> dcgmReturn_t {
+                    auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
+                    auto *pT      = pUnique->get();
+                    return pT->GetFullGpuMigProfileNames(std::forward<decltype(gpuId)>(gpuId), std::forward<decltype(fullGpuSliceCount)>(fullGpuSliceCount), std::forward<decltype(profiles)>(profiles));
+                },
                 [](void  *pStorage, const dcgmCreateMigEntity_v1 & cme) -> dcgmReturn_t {
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
                     auto *pT      = pUnique->get();
@@ -1016,25 +1021,25 @@ public:
                     auto *pT      = pUnique->get();
                     return pT->EntityKeySupportsGpm(std::forward<decltype(entityKey)>(entityKey));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, const char * value, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, const char * value, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityString(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityString(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, double value1, double value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, double value1, double value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityDouble(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityDouble(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, long long value1, long long value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, long long value1, long long value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityInt64(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityInt64(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
-                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, void * value, int valueSize, timelib64_t timestamp, timelib64_t oldestKeepTimestamp) -> dcgmReturn_t {
+                [](void  *pStorage, dcgmcm_update_thread_t & threadCtx, void * value, int valueSize, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite) -> dcgmReturn_t {
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
                     auto *pT      = pUnique->get();
-                    return pT->AppendEntityBlob(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(valueSize)>(valueSize), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+                    return pT->AppendEntityBlob(std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(valueSize)>(valueSize), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
                 },
                 [](void const *pStorage, const std::vector<dcgmGroupEntityPair_t> & entities) -> std::vector<dcgmGroupEntityPair_t> {
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const*>(pStorage));
@@ -1075,11 +1080,6 @@ public:
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
                     auto *pT      = pUnique->get();
                     return pT->RestoreNvmlInjectedGpu(std::forward<decltype(uuid)>(uuid));
-                },
-                [](void  *pStorage, unsigned int index) -> dcgmReturn_t {
-                    auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
-                    auto *pT      = pUnique->get();
-                    return pT->CreateNvmlInjectionDevice(std::forward<decltype(index)>(index));
                 },
                 [](void  *pStorage, dcgm_field_eid_t gpuId, const dcgmFieldValue_v1 & value, dcgm_field_meta_p fieldMeta) -> dcgmReturn_t {
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> **>(pStorage));
@@ -1492,6 +1492,10 @@ public:
     {
         return m_pVTable->PopulateMigHierarchy0(m_storage, std::forward<decltype(migHierarchy)>(migHierarchy));
     }
+    dcgmReturn_t GetFullGpuMigProfileNames(unsigned int gpuId, unsigned int fullGpuSliceCount, dcgmMigProfileNameList_v1 & profiles)
+    {
+        return m_pVTable->GetFullGpuMigProfileNames0(m_storage, std::forward<decltype(gpuId)>(gpuId), std::forward<decltype(fullGpuSliceCount)>(fullGpuSliceCount), std::forward<decltype(profiles)>(profiles));
+    }
     dcgmReturn_t CreateMigEntity(const dcgmCreateMigEntity_v1 & cme)
     {
         return m_pVTable->CreateMigEntity0(m_storage, std::forward<decltype(cme)>(cme));
@@ -1608,21 +1612,21 @@ public:
     {
         return m_pVTable->EntityKeySupportsGpm0(m_storage, std::forward<decltype(entityKey)>(entityKey));
     }
-    dcgmReturn_t AppendEntityString(dcgmcm_update_thread_t & threadCtx, const char * value, timelib64_t timestamp, timelib64_t oldestKeepTimestamp)
+    dcgmReturn_t AppendEntityString(dcgmcm_update_thread_t & threadCtx, const char * value, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite = false)
     {
-        return m_pVTable->AppendEntityString0(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+        return m_pVTable->AppendEntityString0(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
     }
-    dcgmReturn_t AppendEntityDouble(dcgmcm_update_thread_t & threadCtx, double value1, double value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp)
+    dcgmReturn_t AppendEntityDouble(dcgmcm_update_thread_t & threadCtx, double value1, double value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite = false)
     {
-        return m_pVTable->AppendEntityDouble0(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+        return m_pVTable->AppendEntityDouble0(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
     }
-    dcgmReturn_t AppendEntityInt64(dcgmcm_update_thread_t & threadCtx, long long value1, long long value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp)
+    dcgmReturn_t AppendEntityInt64(dcgmcm_update_thread_t & threadCtx, long long value1, long long value2, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite = false)
     {
-        return m_pVTable->AppendEntityInt640(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+        return m_pVTable->AppendEntityInt640(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value1)>(value1), std::forward<decltype(value2)>(value2), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
     }
-    dcgmReturn_t AppendEntityBlob(dcgmcm_update_thread_t & threadCtx, void * value, int valueSize, timelib64_t timestamp, timelib64_t oldestKeepTimestamp)
+    dcgmReturn_t AppendEntityBlob(dcgmcm_update_thread_t & threadCtx, void * value, int valueSize, timelib64_t timestamp, timelib64_t oldestKeepTimestamp, bool allowUnwatchedCacheWrite = false)
     {
-        return m_pVTable->AppendEntityBlob0(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(valueSize)>(valueSize), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp));
+        return m_pVTable->AppendEntityBlob0(m_storage, std::forward<decltype(threadCtx)>(threadCtx), std::forward<decltype(value)>(value), std::forward<decltype(valueSize)>(valueSize), std::forward<decltype(timestamp)>(timestamp), std::forward<decltype(oldestKeepTimestamp)>(oldestKeepTimestamp), std::forward<decltype(allowUnwatchedCacheWrite)>(allowUnwatchedCacheWrite));
     }
     std::vector<dcgmGroupEntityPair_t> FilterActiveEntities(const std::vector<dcgmGroupEntityPair_t> & entities) const
     {
@@ -1655,10 +1659,6 @@ public:
     dcgmReturn_t RestoreNvmlInjectedGpu(const char * uuid)
     {
         return m_pVTable->RestoreNvmlInjectedGpu0(m_storage, std::forward<decltype(uuid)>(uuid));
-    }
-    dcgmReturn_t CreateNvmlInjectionDevice(unsigned int index)
-    {
-        return m_pVTable->CreateNvmlInjectionDevice0(m_storage, std::forward<decltype(index)>(index));
     }
     dcgmReturn_t InjectNvmlFieldValue(dcgm_field_eid_t gpuId, const dcgmFieldValue_v1 & value, dcgm_field_meta_p fieldMeta)
     {
@@ -1815,6 +1815,7 @@ private:
         dcgmReturn_t (*PopulateNvLinkLinkStatus0)(void  *, dcgmNvLinkStatus_v4 &);
         dcgmReturn_t (*PopulateNvLinkLinkStatus1)(void  *, dcgmNvLinkStatus_v5 &);
         dcgmReturn_t (*PopulateMigHierarchy0)(void  *, dcgmMigHierarchy_v2 &);
+        dcgmReturn_t (*GetFullGpuMigProfileNames0)(void  *, unsigned int, unsigned int, dcgmMigProfileNameList_v1 &);
         dcgmReturn_t (*CreateMigEntity0)(void  *, const dcgmCreateMigEntity_v1 &);
         dcgmReturn_t (*DeleteMigEntity0)(void  *, const dcgmDeleteMigEntity_v1 &);
         dcgmReturn_t (*GetEntityNvLinkLinkStatus0)(void  *, dcgm_field_entity_group_t, dcgm_field_eid_t, dcgmNvLinkLinkState_t *);
@@ -1844,10 +1845,10 @@ private:
         void (*GetProfModuleServicedEntities0)(void  *, std::vector<dcgmGroupEntityPair_t> &);
         bool (*EntityPairSupportsGpm0)(void  *, const dcgmGroupEntityPair_t &);
         bool (*EntityKeySupportsGpm0)(void  *, const dcgm_entity_key_t &);
-        dcgmReturn_t (*AppendEntityString0)(void  *, dcgmcm_update_thread_t &, const char *, timelib64_t, timelib64_t);
-        dcgmReturn_t (*AppendEntityDouble0)(void  *, dcgmcm_update_thread_t &, double, double, timelib64_t, timelib64_t);
-        dcgmReturn_t (*AppendEntityInt640)(void  *, dcgmcm_update_thread_t &, long long, long long, timelib64_t, timelib64_t);
-        dcgmReturn_t (*AppendEntityBlob0)(void  *, dcgmcm_update_thread_t &, void *, int, timelib64_t, timelib64_t);
+        dcgmReturn_t (*AppendEntityString0)(void  *, dcgmcm_update_thread_t &, const char *, timelib64_t, timelib64_t, bool);
+        dcgmReturn_t (*AppendEntityDouble0)(void  *, dcgmcm_update_thread_t &, double, double, timelib64_t, timelib64_t, bool);
+        dcgmReturn_t (*AppendEntityInt640)(void  *, dcgmcm_update_thread_t &, long long, long long, timelib64_t, timelib64_t, bool);
+        dcgmReturn_t (*AppendEntityBlob0)(void  *, dcgmcm_update_thread_t &, void *, int, timelib64_t, timelib64_t, bool);
         std::vector<dcgmGroupEntityPair_t> (*FilterActiveEntities0)(void const *, const std::vector<dcgmGroupEntityPair_t> &);
         dcgmReturn_t (*InjectNvmlGpu0)(void  *, dcgm_field_eid_t, const char *, const injectNvmlVal_t *, unsigned int, const injectNvmlRet_t &);
         dcgmReturn_t (*InjectNvmlGpuForFollowingCalls0)(void  *, dcgm_field_eid_t, const char *, const injectNvmlVal_t *, unsigned int, const injectNvmlRet_t *, unsigned int);
@@ -1856,7 +1857,6 @@ private:
         dcgmReturn_t (*ResetNvmlInjectFuncCallCount0)(void  *);
         dcgmReturn_t (*RemoveNvmlInjectedGpu0)(void  *, const char *);
         dcgmReturn_t (*RestoreNvmlInjectedGpu0)(void  *, const char *);
-        dcgmReturn_t (*CreateNvmlInjectionDevice0)(void  *, unsigned int);
         dcgmReturn_t (*InjectNvmlFieldValue0)(void  *, dcgm_field_eid_t, const dcgmFieldValue_v1 &, dcgm_field_meta_p);
         dcgmReturn_t (*CreateAllNvlinksP2PStatus0)(void  *, dcgmNvLinkP2PStatus_t &);
         std::string (*GetDriverVersion0)(void  *);

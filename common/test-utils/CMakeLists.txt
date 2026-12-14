@@ -20,11 +20,32 @@ add_library(test-utils STATIC)
 
 target_sources(test-utils
     PRIVATE
-        MigHierarchyUtils.cpp
+        CerrCapture.hpp
         ChildProcessUtils.hpp
+        CommandLineArgUtils.hpp
+        CoutCapture.hpp
+        FileDescriptorCapture.hpp
+        FilePermissions.hpp
+        MigHierarchyUtils.cpp
+        MigHierarchyUtils.hpp
+        ScopedAtomic.hpp
+        ScopedDcgmFields.hpp
+        ScopedEnvVars.hpp
+        ScopedFd.hpp
+        ScopedFilePermissions.hpp
         ScopedSignalHandler.hpp
         ScopedSignalMask.hpp
+        ScopedValue.hpp
+        ScopedWorkingDirectory.hpp
         SignalUtils.hpp
+        SkipConditions.cpp
+        SkipConditions.hpp
+        StderrCapture.hpp
+        StdoutCapture.hpp
+        StreamCapture.hpp
+        TempDir.hpp
+        TempExecutable.hpp
+        TempFile.hpp
 )
 
 target_include_directories(test-utils

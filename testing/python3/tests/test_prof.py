@@ -276,7 +276,7 @@ def test_dcgm_prof_all_supported_fields_watchable(handle, gpuId):
     fieldIds = helper_get_supported_field_ids(dcgmGroup)
     assert fieldIds is not None
 
-    watchFreq = 1000  # 1 ms
+    watchFreq = 100000  # 100 ms
     maxKeepAge = 60.0
     maxKeepSamples = 0
     maxAgeUsec = int(maxKeepAge) * watchFreq
@@ -399,13 +399,15 @@ def test_dcgm_prof_watch_multipass(handle, gpuIds):
 @test_utils.for_all_same_sku_gpus()
 @test_utils.run_only_as_root()
 def test_dcgm_prof_watch_fields_multi_user(handle, gpuIds):
-    dcgmHandle = pydcgm.DcgmHandle(ipAddress="127.0.0.1")
+    dcgmHandle = pydcgm.DcgmHandle(
+        ipAddress=test_utils.hostengine_address("127.0.0.1"))
     dcgmSystem = dcgmHandle.GetSystem()
     dcgmGroup = dcgmSystem.GetGroupWithGpuIds('mygroup', gpuIds)
 
     helper_check_profiling_environment(dcgmGroup)
 
-    dcgmHandle2 = pydcgm.DcgmHandle(ipAddress="127.0.0.1")
+    dcgmHandle2 = pydcgm.DcgmHandle(
+        ipAddress=test_utils.hostengine_address("127.0.0.1"))
     dcgmSystem2 = dcgmHandle2.GetSystem()
     dcgmGroup2 = dcgmSystem2.GetGroupWithGpuIds('mygroup2', gpuIds)
 
@@ -627,9 +629,9 @@ def test_dcgm_prof_pause_resume_values(handle, gpuIds):
     fieldIds = helper_get_single_pass_field_ids(dcgmGroup)
     assert fieldIds is not None
 
-    # 10 ms watches so we can test quickly
-    watchIntervalUsec = 10000
-    sleepIntervalSec = 0.1 * len(gpuIds)  # 100 ms per GPU
+    # 100 ms watches so we can test quickly
+    watchIntervalUsec = 100000
+    sleepIntervalSec = 0.15 * len(gpuIds)  # 150 ms per GPU
     # Start paused. All the other tests start unpaused
     dcgmSystem.profiling.Pause()
 
@@ -1082,7 +1084,7 @@ def test_dcgmproftester_fp16_active(handle, gpuIds):
 @test_utils.run_only_as_root()
 def test_dcgmproftester_pcie_rx(handle, gpuIds):
     helper_test_dpt_field_fast_id(
-        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_PCIE_RX_BYTES, True, [
+        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND, True, [
             "--percent-tolerance", "20.0"])
 
 
@@ -1094,7 +1096,7 @@ def test_dcgmproftester_pcie_rx(handle, gpuIds):
 @test_utils.run_only_as_root()
 def test_dcgmproftester_pcie_tx(handle, gpuIds):
     helper_test_dpt_field_fast_id(
-        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES, True)
+        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND, True)
 
 
 def dont_test_slower_gpus(handle, gpuIds):
@@ -1118,7 +1120,7 @@ def dont_test_slower_gpus(handle, gpuIds):
 def test_dcgmproftester_nvlink_rx(handle, gpuIds):
     dont_test_slower_gpus(handle, gpuIds)
     helper_test_dpt_field_id(
-        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_NVLINK_RX_BYTES, True)
+        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, True)
 
 
 @test_utils.run_with_embedded_host_engine()
@@ -1131,7 +1133,7 @@ def test_dcgmproftester_nvlink_rx(handle, gpuIds):
 def test_dcgmproftester_nvlink_tx(handle, gpuIds):
     dont_test_slower_gpus(handle, gpuIds)
     helper_test_dpt_field_id(
-        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_NVLINK_TX_BYTES, True)
+        handle, gpuIds, dcgm_fields.DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND, True)
 
 
 @test_utils.run_with_embedded_host_engine()
@@ -1150,7 +1152,7 @@ def test_dcgmproftester_nvlink_and_other(handle, gpuIds):
     helper_test_dpt_field_ids(
         handle, gpuIds, str(
             dcgm_fields.DCGM_FI_PROF_FP16_UTIL_RATIO) + "," + str(
-            dcgm_fields.DCGM_FI_PROF_NVLINK_TX_BYTES), True)
+            dcgm_fields.DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND), True)
 
 
 @test_utils.run_with_embedded_host_engine()
@@ -1242,9 +1244,9 @@ def test_dcgm_prof_global_pause_resume_values(handle, gpuIds):
     fieldIds = helper_get_single_pass_field_ids(dcgmGroup)
     assert fieldIds is not None
 
-    # 10 ms watches so we can test quickly
-    watchIntervalUsec = 10000
-    sleepIntervalSec = 0.1 * len(gpuIds)  # 100 ms per GPU
+    # 100 ms watches so we can test quickly
+    watchIntervalUsec = 100000
+    sleepIntervalSec = 0.15 * len(gpuIds)  # 150 ms per GPU
     # Start paused. All the other tests start unpaused
     dcgmSystem.PauseTelemetryForDiag()
 
@@ -1320,7 +1322,17 @@ def test_gpm_metrics_supported(handle, gpuIds):
     fieldGroup = pydcgm.DcgmFieldGroup(
         dcgmHandle, "test_gpm_metrics_supported", [
             dcgm_fields.DCGM_FI_DEV_GPM_SUPPORT, dcgm_fields.DCGM_FI_PROF_PCIE_TX_BYTES_TOTAL])
-    group.samples.WatchFields(fieldGroup, 1000, 3600.0, 0)
+
+    watchFailed = False
+    try:
+        group.samples.WatchFields(fieldGroup, 1000, 3600.0, 0)
+    except dcgm_structs.DCGMError_WatchFrequency:
+        watchFailed = True
+
+    assert watchFailed, "Should have failed to watch GPM fields at 1 ms frequency"
+
+    group.samples.WatchFields(fieldGroup, 100000, 3600.0, 0)
+
     values = group.samples.GetLatest_v2(fieldGroup)
     assert not values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_DEV_GPM_SUPPORT][0].isBlank
     assert values.values[dcgm_fields.DCGM_FE_GPU][gpuId][dcgm_fields.DCGM_FI_DEV_GPM_SUPPORT][0].value == 1
@@ -1373,7 +1385,7 @@ def test_gpm_cumulative_metrics(handle, gpuIds):
 
     fieldGroup = pydcgm.DcgmFieldGroup(
         dcgmHandle, "test_gpm_cumulative_metrics", field_ids)
-    group.samples.WatchFields(fieldGroup, 1000, 3600.0, 0)
+    group.samples.WatchFields(fieldGroup, 100000, 3600.0, 0)
 
     for _ in range(10):
         dcgmSystem.UpdateAllFields(1)

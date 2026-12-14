@@ -257,6 +257,19 @@ private:
         std::chrono::steady_clock::time_point const &now);
 
     /**
+     * Sample one process or thread and append a watch update when the check interval has elapsed.
+     *
+     * @param[in] pid Process ID.
+     * @param[in] tid Thread ID, or empty for a process watch.
+     * @param[in] now Time of this check.
+     * @param[in,out] tasksToUpdate Watch snapshots to write back.
+     */
+    void UpdateOneMonitoredTask(pid_t pid,
+                                std::optional<pid_t> tid,
+                                std::chrono::steady_clock::time_point const &now,
+                                std::vector<std::pair<PidTidPair, TaskWatch>> &tasksToUpdate);
+
+    /**
      * Create a TaskWatch entry for the specified task with default monitoring parameters
      *
      * @param[in] pid     Process ID to create watch for

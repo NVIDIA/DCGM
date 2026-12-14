@@ -95,7 +95,7 @@ struct DcgmProfTesterFixture
         std::make_unique<MockDistributedCudaContextRuntimeFactory>(&workerRuntimeState),
         std::make_unique<MockCudaWorkerThreadFactory>(),
         std::move(dcgmOps),
-        &cudaOps);
+        cudaOps);
 };
 } // namespace
 
@@ -1175,7 +1175,7 @@ SCENARIO_METHOD(DcgmProfTesterFixture, "DcgmProfTester serializes bandwidth test
 
         auto arguments                                          = MakeArguments();
         arguments.m_parameters.m_noDcgmValidation               = true;
-        arguments.m_parameters.m_fieldId                        = DCGM_FI_PROF_PCIE_RX_BYTES;
+        arguments.m_parameters.m_fieldId                        = DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND;
         mockDcgmOps->m_discoveryState.allDevices                = { 1, 2 };
         mockDcgmOps->m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         mockDcgmOps->m_entitiesGetLatestValuesState.handler     = MakeValidGpuLatestValuesHandler();
@@ -1283,7 +1283,7 @@ SCENARIO_METHOD(DcgmProfTesterFixture, "DcgmProfTester serializes bandwidth test
                 }
             });
 
-            auto const result = tester->RunTests(0.2, 0.4, DCGM_FI_PROF_PCIE_RX_BYTES, 99);
+            auto const result = tester->RunTests(0.2, 0.4, DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND, 99);
             feeder.join();
             auto workers = waitForWorkers(2);
 
@@ -1654,7 +1654,7 @@ SCENARIO_METHOD(DcgmProfTesterFixture, "DcgmProfTester reports DCGM setup failur
 
         auto arguments                                          = MakeArguments({ 1 });
         arguments.m_parameters.m_noDcgmValidation               = false;
-        arguments.m_parameters.m_fieldId                        = DCGM_FI_PROF_NVLINK_RX_BYTES;
+        arguments.m_parameters.m_fieldId                        = DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND;
         mockDcgmOps->m_discoveryState.allDevices                = { 1 };
         mockDcgmOps->m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         mockDcgmOps->m_entitiesGetLatestValuesState.handler     = MakeValidGpuLatestValuesHandler();
@@ -1670,7 +1670,7 @@ SCENARIO_METHOD(DcgmProfTesterFixture, "DcgmProfTester reports DCGM setup failur
 
         WHEN("the run starts")
         {
-            auto const result  = tester->RunTests(0.1, 0.2, DCGM_FI_PROF_NVLINK_RX_BYTES, 0);
+            auto const result  = tester->RunTests(0.1, 0.2, DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, 0);
             auto const workers = workerRuntime.GetWorkers(1);
 
             THEN("the field-group setup failure is returned without watching fields or sending a run command")

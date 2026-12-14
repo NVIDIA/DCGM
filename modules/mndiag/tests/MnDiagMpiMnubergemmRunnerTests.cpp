@@ -1339,6 +1339,44 @@ TEST_CASE("MnDiagMpiRunner ParseMnUberGemmOutput_v1")
         REQUIRE(passCount == 4);
         REQUIRE(failCount == 2);
     }
+
+    SECTION("Host versions resolve when hostList uses IPs and MNUB output uses hostnames")
+    {
+        MnDiagMpiMnubergemmRunnerTests mpiRunner;
+        auto responseStruct = CreateTestResponseStruct();
+
+        auto dataFd = CreateMemFdFromString("MNUB [I] G: 0 compute-a L: 0  INFO hosthash=111 B0I=1\n"
+                                            "MNUB [I] G: 1 compute-a L: 1  INFO hosthash=111 B0I=2\n"
+                                            "MNUB [I] G: 2 compute-b L: 0  INFO hosthash=222 B0I=3\n"
+                                            "MNUB [I] G: 3 compute-b L: 1  INFO hosthash=222 B0I=4\n");
+
+        nodeInfoMap_t nodeInfo;
+        nodeInfo["10.0.0.1"] = { .dcgmVersion = "4.7.0", .driverVersion = "580.186", .reportedHostname = "compute-a" };
+        nodeInfo["10.0.0.2"] = { .dcgmVersion = "4.8.0", .driverVersion = "590.1", .reportedHostname = "compute-b" };
+
+        dcgmReturn_t result = mpiRunner.MnDiagOutputCallback(dataFd.Get(), responseStruct.get(), nodeInfo);
+
+        REQUIRE(result == DCGM_ST_OK);
+        REQUIRE(responseStruct->numTests == 1);
+        CHECK(std::string(responseStruct->tests[0].name) == "MNUBERGEMM");
+        REQUIRE(responseStruct->numHosts == 2);
+        CHECK(responseStruct->tests[0].result == DCGM_DIAG_RESULT_PASS);
+        CHECK(responseStruct->numErrors == 0);
+        CHECK(responseStruct->numResults == 4);
+
+        std::map<std::string, std::pair<std::string, std::string>> versionsByHost;
+        for (unsigned int i = 0; i < responseStruct->numHosts; i++)
+        {
+            dcgmMnDiagHosts_v1 const &host = responseStruct->hosts[i];
+            CAPTURE(i, host.hostname);
+            versionsByHost[host.hostname] = { host.dcgmVersion, host.driverVersion };
+        }
+
+        CHECK(versionsByHost.contains("compute-a"));
+        CHECK(versionsByHost.contains("compute-b"));
+        CHECK(versionsByHost["compute-a"] == std::pair<std::string, std::string> { "4.7.0", "580.186" });
+        CHECK(versionsByHost["compute-b"] == std::pair<std::string, std::string> { "4.8.0", "590.1" });
+    }
 }
 
 SCENARIO("MnDiagMpiRunner MPI version consistency check")

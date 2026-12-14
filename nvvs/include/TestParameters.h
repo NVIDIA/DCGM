@@ -51,8 +51,12 @@ public:
     int GetValueType();
 
     /*************************************************************************/
-    /* Setters. Use this from the configuration file reader. These return a
-     * TP_ST_? #define on error (!0)
+    /** Set a value, coercing types when needed.
+     * @param[in] value New value. Numeric strings must represent a complete finite double.
+     * @return TP_ST_OK on success.
+     * @throws std::invalid_argument For malformed or nonfinite numeric strings.
+     * @throws std::out_of_range For numeric strings outside the double range.
+     * @note Failed conversions leave the stored value unchanged.
      */
     int Set(std::string const &value);
     int Set(double value);
@@ -61,6 +65,7 @@ public:
     /* Getters. Note that the object also supports direct conversion to double
      * and std::string
      **/
+    /** @return The stored double or a string parsed with the same rules and exceptions as Set(). */
     double GetDouble();
     std::string GetString() const;
 

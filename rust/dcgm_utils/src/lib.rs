@@ -14,6 +14,13 @@
  * limitations under the License.
  */
 
+//! Shared utilities for DCGM Rust crates.
+//!
+//! This crate provides helpers for working with fixed-size C character buffers at the
+//! Rust FFI boundary, and for validating opened files.
+
+pub mod file_permission;
+
 use core::ffi::c_char;
 
 /// Errors returned while converting a fixed-size C character buffer to [`String`]

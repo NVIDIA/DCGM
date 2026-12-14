@@ -47,6 +47,7 @@ class TestDcgmUnittestsApp(app_runner.AppRunner):
         self.nv_hostengine = None
         self.output_filename = None
         super(TestDcgmUnittestsApp, self).__init__(path, args)
+        self.env[test_utils.INJECTION_APIS_ENV_VAR] = '1'
 
         if not test_utils.noLogging:
             self.trace_fname = os.path.join(

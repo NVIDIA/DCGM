@@ -19,13 +19,13 @@
 
 #include "dcgm_agent.h"
 #include "dcgm_structs.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 class DcgmHandle
 {
 public:
-    explicit DcgmHandle(DcgmNs::DcgmOpsAnyPtr dcgmOps);
-    DcgmHandle(DcgmNs::DcgmOpsAnyPtr dcgmOps, dcgmHandle_t handle);
+    explicit DcgmHandle(DcgmNs::DcgmOpsAnyRef dcgmOps);
+    DcgmHandle(DcgmNs::DcgmOpsAnyRef dcgmOps, dcgmHandle_t handle);
 
     DcgmHandle(DcgmHandle &&other) noexcept;
     DcgmHandle(const DcgmHandle &other)            = delete;
@@ -80,5 +80,5 @@ private:
     dcgmReturn_t m_lastReturn;       // The last return code from DCGM
     dcgmHandle_t m_handle;           // DCGM connection handle.
     bool m_ownHandle;                // True if we created the connection to DCGM, false otherwise
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
 };

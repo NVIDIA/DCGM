@@ -131,6 +131,52 @@ TEST_CASE("DcgmModuleMnDiag::ProcessMessage handles routing and pause branches")
     }
 }
 
+SCENARIO("DcgmModuleMnDiag validates client disconnect message envelopes", "[DCGM-8160]")
+{
+    GIVEN("an mndiag module and a valid client-disconnect message")
+    {
+        auto dcc = MakeCallbacks();
+        DcgmModuleMnDiag mnDiagModule(dcc);
+
+        dcgm_core_msg_client_disconnect_t msg {};
+        PopulateCoreHeader(msg.header, DCGM_CORE_SR_CLIENT_DISCONNECT, dcgm_core_msg_client_disconnect_version);
+        msg.header.length = sizeof(msg);
+        msg.connectionId  = 42;
+
+        WHEN("the valid message is processed")
+        {
+            auto const result = mnDiagModule.ProcessMessage(&msg.header);
+
+            THEN("the disconnect is accepted")
+            {
+                CHECK(result == DCGM_ST_OK);
+            }
+        }
+
+        WHEN("the message is smaller than the disconnect envelope")
+        {
+            msg.header.length = sizeof(dcgm_module_command_header_t);
+            auto const result = mnDiagModule.ProcessMessage(&msg.header);
+
+            THEN("the message is rejected before dispatch")
+            {
+                CHECK(result == DCGM_ST_BADPARAM);
+            }
+        }
+
+        WHEN("the message version does not match the disconnect envelope")
+        {
+            msg.header.version = dcgm_core_msg_client_disconnect_version - 1;
+            auto const result  = mnDiagModule.ProcessMessage(&msg.header);
+
+            THEN("the version mismatch is reported")
+            {
+                CHECK(result == DCGM_ST_VER_MISMATCH);
+            }
+        }
+    }
+}
+
 TEST_CASE("DcgmModuleMnDiag::ProcessMessage validates run message versions")
 {
     auto dcc = MakeCallbacks();
@@ -170,5 +216,50 @@ TEST_CASE("DcgmModuleMnDiag::ProcessMessage validates run message versions")
         msg.response.version = dcgmMnDiagResponse_version2 - 1;
 
         CHECK(mnDiagModule.ProcessMessage(&msg.header) == DCGM_ST_VER_MISMATCH);
+    }
+}
+
+SCENARIO("DcgmModuleMnDiag validates explicit stop messages", "[DCGM-8160][stop]")
+{
+    GIVEN("an idle mndiag module and a valid stop message")
+    {
+        auto dcc = MakeCallbacks();
+        DcgmModuleMnDiag mnDiagModule(dcc);
+
+        dcgm_mndiag_msg_stop_t msg {};
+        PopulateMnDiagHeader(msg.header, DCGM_MNDIAG_SR_STOP, dcgm_mndiag_msg_stop_version);
+        msg.header.length = sizeof(msg);
+
+        WHEN("the valid stop is processed while no run is active")
+        {
+            auto const result = mnDiagModule.ProcessMessage(&msg.header);
+
+            THEN("the idempotent stop succeeds")
+            {
+                CHECK(result == DCGM_ST_OK);
+            }
+        }
+
+        WHEN("the stop message is smaller than the stop envelope")
+        {
+            msg.header.length = sizeof(dcgm_module_command_header_t);
+            auto const result = mnDiagModule.ProcessMessage(&msg.header);
+
+            THEN("the message is rejected before dispatch")
+            {
+                CHECK(result == DCGM_ST_BADPARAM);
+            }
+        }
+
+        WHEN("the stop message version is unsupported")
+        {
+            msg.header.version = dcgm_mndiag_msg_stop_version - 1;
+            auto const result  = mnDiagModule.ProcessMessage(&msg.header);
+
+            THEN("the version mismatch is reported")
+            {
+                CHECK(result == DCGM_ST_VER_MISMATCH);
+            }
+        }
     }
 }

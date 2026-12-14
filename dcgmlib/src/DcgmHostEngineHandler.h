@@ -31,6 +31,7 @@
 #include "DcgmRequest.h"
 #include "DcgmResourceManager.h"
 #include "DcgmWatcher.h"
+#include <DcgmErrorThresholds.hpp>
 #include <DcgmTaskRunner.h>
 #include <HangDetect.h>
 #include <HangDetectHandler.h>
@@ -43,6 +44,7 @@
 #include <vector>
 
 #define INJECTION_MODE_ENV_VAR "NVML_INJECTION_MODE"
+#define INJECTION_APIS_ENV_VAR "DCGM_ENABLE_INJECTION_APIS"
 
 /* Module status structure */
 typedef struct dcgmhe_module_info_t
@@ -199,13 +201,16 @@ public:
     virtual dcgmReturn_t ProcessModuleCommand(dcgm_module_command_header_t *moduleCommand);
 
     /**
-     * @brief Some subcommands are required to be listed as public structs but
-     * are not actually available for public use. Check @p moduleCommand
+     * Determine whether a client module command is approved for public use.
+     *
+     * Private commands are always rejected. Injection API commands are approved
+     * only when DCGM_ENABLE_INJECTION_APIS has the exact value "1" at the time
+     * this function is called.
      *
      * @param[in] moduleCommand The command to check
-     * @return True if this command should be denied, false otherwise
+     * @return true if the command is approved; false otherwise.
      */
-    static bool IsCoreModuleSubcommandDenied(const dcgm_module_command_header_t *moduleCommand);
+    bool IsModuleCommandApproved(const dcgm_module_command_header_t *moduleCommand) const;
 
     /*****************************************************************************
      Get the status for an entity
@@ -572,7 +577,33 @@ public:
      */
     dcgmReturn_t DetachDriver();
 
+    /**
+     * Get the error thresholds.
+     * @return The error thresholds object loaded by the hostengine.
+     */
+    [[nodiscard]] DcgmNs::ErrorThresholds::Loader const &GetErrorThresholds() const
+    {
+        return m_errorThresholds;
+    }
+
 private:
+    enum class InjectionApiState
+    {
+        Disabled,
+        Enabled,
+        Invalid,
+    };
+
+    /**
+     * Read the current injection API configuration from the process environment.
+     *
+     * An unset variable disables the APIs, and the exact value "1" enables them.
+     * Any other defined value is invalid and causes a warning to be logged.
+     *
+     * @return The current injection API state.
+     */
+    static InjectionApiState GetInjectionApiState();
+
     DcgmMutex m_lock = DcgmMutex(0);
 
     /**************************************************************************
@@ -751,7 +782,7 @@ private:
     void InitializeHangDetection();
 
     /*****************************************************************************
-     Private Constructor and Destructor to achieve Singelton design
+     Private Constructor and Destructor to achieve Singleton design
     *****************************************************************************/
     DcgmHostEngineHandler()
         : mpCacheManager(std::unique_ptr<DcgmCacheManager> {})
@@ -817,6 +848,8 @@ private:
     DcgmChildProcessManager m_childProcessManager;
 
     std::unique_ptr<DcgmNvmlSystemEventThread> m_nvmlSystemEventThread;
+
+    DcgmNs::ErrorThresholds::Loader m_errorThresholds;
 
     friend class TestDcgmHostEngineHandler;
 };

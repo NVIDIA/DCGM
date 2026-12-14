@@ -18,7 +18,9 @@
 #include "DcgmStringHelpers.h"
 #include "HangDetectMonitor.h"
 
+#include <chrono>
 #include <unistd.h>
+#include <utility>
 
 using namespace DcgmNs::Common::Subprocess;
 
@@ -117,10 +119,83 @@ dcgmReturn_t DcgmChildProcessManager::CreateChannelPipe(auto &channelSource, aut
     return DCGM_ST_OK;
 }
 
-DcgmChildProcessManager::DcgmChildProcessManager(ChildProcessFactory processFactory)
+DcgmChildProcessManager::DcgmChildProcessManager(ChildProcessFactory processFactory, IoContextFactory ioContextFactory)
     : m_processFactory(std::move(processFactory))
-    , m_ioContext(std::make_unique<IoContext>())
+    , m_ioContextFactory(std::move(ioContextFactory))
+    , m_ioContext(m_ioContextFactory())
 {}
+
+DcgmChildProcessManager::ActiveOperationGuard::ActiveOperationGuard(DcgmChildProcessManager &manager,
+                                                                    bool isSpawn) noexcept
+    : m_manager(&manager)
+    , m_isSpawn(isSpawn)
+{}
+
+DcgmChildProcessManager::ActiveOperationGuard::ActiveOperationGuard(ActiveOperationGuard &&other) noexcept
+    : m_manager(std::exchange(other.m_manager, nullptr))
+    , m_isSpawn(std::exchange(other.m_isSpawn, false))
+{}
+
+DcgmChildProcessManager::ActiveOperationGuard::~ActiveOperationGuard()
+{
+    Reset();
+}
+
+DcgmChildProcessManager::ActiveOperationGuard::operator bool() const noexcept
+{
+    return m_manager != nullptr;
+}
+
+void DcgmChildProcessManager::ActiveOperationGuard::Reset() noexcept
+{
+    if (m_manager)
+    {
+        m_manager->EndActiveOperation(m_isSpawn);
+        m_manager = nullptr;
+        m_isSpawn = false;
+    }
+}
+
+DcgmChildProcessManager::ProcessInfoGuard::ProcessInfoGuard(ActiveOperationGuard guard,
+                                                            ProcessInfoPtr processInfo) noexcept
+    : m_guard(std::move(guard))
+    , m_processInfo(std::move(processInfo))
+{}
+
+DcgmChildProcessManager::ProcessInfoGuard::operator bool() const noexcept
+{
+    return static_cast<bool>(m_processInfo);
+}
+
+DcgmChildProcessManager::ProcessInfo *DcgmChildProcessManager::ProcessInfoGuard::operator->() const noexcept
+{
+    return m_processInfo.get();
+}
+
+DcgmChildProcessManager::ActiveOperationGuard DcgmChildProcessManager::BeginSpawnOperation()
+{
+    std::unique_lock<std::mutex> lock(m_resetMutex);
+    if (m_resetPendingOrRunning)
+    {
+        return {};
+    }
+
+    // From this point until spawnGuard destruction, Reset must not replace the IoContext used for process creation.
+    ++m_activeOperations;
+    ++m_activeSpawns;
+    return ActiveOperationGuard(*this, true);
+}
+
+void DcgmChildProcessManager::EndActiveOperation(bool isSpawn) noexcept
+{
+    std::lock_guard<std::mutex> lock(m_resetMutex);
+    if (isSpawn)
+    {
+        --m_activeSpawns;
+    }
+    --m_activeOperations;
+    m_resetCv.notify_all();
+}
 
 dcgmReturn_t DcgmChildProcessManager::Spawn(dcgmChildProcessParams_t const &params,
                                             ChildProcessHandle_t &handle,
@@ -181,8 +256,21 @@ dcgmReturn_t DcgmChildProcessManager::Spawn(dcgmChildProcessParams_t const &para
         dataChannelFd = params.dataChannelFd;
     }
 
-    auto &&process = m_processFactory();
-    process->Create(*m_ioContext,
+    auto spawnGuard = BeginSpawnOperation();
+    if (!spawnGuard)
+    {
+        log_debug("Spawn rejected because ChildProcessManager reset is pending or running");
+        return DCGM_ST_PENDING;
+    }
+
+    auto *ioContext = m_ioContext.get();
+    if (ioContext == nullptr)
+    {
+        log_warning("Spawn rejected because ChildProcessManager IoContext is not initialized");
+        return DCGM_ST_UNINITIALIZED;
+    }
+    auto process = m_processFactory();
+    process->Create(*ioContext,
                     params.executable,
                     std::move(args),
                     std::move(envMap),
@@ -241,12 +329,14 @@ dcgmReturn_t DcgmChildProcessManager::Spawn(dcgmChildProcessParams_t const &para
 
     handle = GetNextHandle();
 
-    AddProcessInfo(handle,
-                   ProcessInfo { .process         = std::move(process),
-                                 .stdErrPipe      = std::move(stdErrPipe),
-                                 .stdOutPipe      = std::move(stdOutPipe),
-                                 .dataChannelPipe = std::move(dataChannelPipe),
-                                 .hangDetectPid   = pid });
+    auto processInfo             = std::make_shared<ProcessInfo>();
+    processInfo->process         = std::move(process);
+    processInfo->stdErrPipe      = std::move(stdErrPipe);
+    processInfo->stdOutPipe      = std::move(stdOutPipe);
+    processInfo->dataChannelPipe = std::move(dataChannelPipe);
+    processInfo->hangDetectPid   = pid;
+
+    AddProcessInfo(handle, std::move(processInfo));
 
     // Note: A process that fails pipe creation could be created and unmonitored.
     StartHangDetection(pid);
@@ -255,13 +345,13 @@ dcgmReturn_t DcgmChildProcessManager::Spawn(dcgmChildProcessParams_t const &para
 }
 
 
-void DcgmChildProcessManager::AddProcessInfo(ChildProcessHandle_t handle, ProcessInfo &&processInfo)
+void DcgmChildProcessManager::AddProcessInfo(ChildProcessHandle_t handle, ProcessInfoPtr processInfo)
 {
     // The following creates a temporary map to allocate and extract a node that is used
     // to insert into m_processes. This ensures that the mutex is not held during map
     // node allocation.
     auto newNode = [&] {
-        std::unordered_map<ChildProcessHandle_t, ProcessInfo> temp;
+        ProcessInfoMap temp;
         auto [it, success] = temp.emplace(std::move(handle), std::move(processInfo));
         static_cast<void>(success); // We know it was successful. Suppress unused variable warnings
         return temp.extract(it);
@@ -274,25 +364,24 @@ void DcgmChildProcessManager::AddProcessInfo(ChildProcessHandle_t handle, Proces
 
 dcgmReturn_t DcgmChildProcessManager::Stop(ChildProcessHandle_t handle, bool force)
 {
-    auto processInfoRef = IsValidHandle(handle);
-    if (!processInfoRef.has_value())
+    auto processInfo = GetProcessInfo(handle);
+    if (!processInfo)
     {
         log_error("Invalid handle provided: {}", handle);
         return DCGM_ST_BADPARAM;
     }
 
-    auto &processInfo = (*processInfoRef).get();
-    auto const pid    = processInfo.hangDetectPid;
-    processInfo.process->Stop(force);
-    if (processInfo.process->IsAlive())
+    auto const pid = processInfo->hangDetectPid;
+    processInfo->process->Stop(force);
+    if (processInfo->process->IsAlive())
     {
         if (force)
         {
-            log_error("Process {} has not terminated yet after SIGKILL.", processInfo.process->GetPid().value());
+            log_error("Process {} has not terminated yet after SIGKILL.", pid);
         }
         else
         {
-            log_info("Process {} has not terminated yet after SIGTERM.", processInfo.process->GetPid().value());
+            log_info("Process {} has not terminated yet after SIGTERM.", pid);
         }
     }
 
@@ -306,8 +395,8 @@ dcgmReturn_t DcgmChildProcessManager::Stop(ChildProcessHandle_t handle, bool for
 
 dcgmReturn_t DcgmChildProcessManager::GetStatus(ChildProcessHandle_t handle, dcgmChildProcessStatus_t &status)
 {
-    auto processInfoRef = IsValidHandle(handle);
-    if (!processInfoRef.has_value())
+    auto processInfo = GetProcessInfo(handle);
+    if (!processInfo)
     {
         log_error("Invalid handle provided: {}", handle);
         return DCGM_ST_BADPARAM;
@@ -320,22 +409,21 @@ dcgmReturn_t DcgmChildProcessManager::GetStatus(ChildProcessHandle_t handle, dcg
     memset(&status, 0, sizeof(dcgmChildProcessStatus_v1));
     status.version = dcgmChildProcessStatus_version1;
 
-    auto &processInfo = (*processInfoRef).get();
-    if (processInfo.process->IsAlive())
+    if (processInfo->process->IsAlive())
     {
         status.running = true;
     }
     else
     {
         status.running = false;
-        if (!processInfo.process->GetExitCode().has_value())
+        if (!processInfo->process->GetExitCode().has_value())
         {
             // This is unexpected. This value should be available once the process has exited
-            log_error("Process {} exit code not available.", processInfo.process->GetPid().value());
+            log_error("Process {} exit code not available.", processInfo->process->GetPid().value());
             return DCGM_ST_GENERIC_ERROR;
         }
-        status.exitCode = processInfo.process->GetExitCode().value();
-        if (!processInfo.process->ReceivedSignal().has_value())
+        status.exitCode = processInfo->process->GetExitCode().value();
+        if (!processInfo->process->ReceivedSignal().has_value())
         {
             status.receivedSignal       = false;
             status.receivedSignalNumber = 0;
@@ -343,7 +431,7 @@ dcgmReturn_t DcgmChildProcessManager::GetStatus(ChildProcessHandle_t handle, dcg
         else
         {
             status.receivedSignal       = true;
-            status.receivedSignalNumber = *processInfo.process->ReceivedSignal();
+            status.receivedSignalNumber = *processInfo->process->ReceivedSignal();
         }
     }
     return DCGM_ST_OK;
@@ -352,8 +440,8 @@ dcgmReturn_t DcgmChildProcessManager::GetStatus(ChildProcessHandle_t handle, dcg
 
 dcgmReturn_t DcgmChildProcessManager::Wait(ChildProcessHandle_t handle, int timeoutSec)
 {
-    auto processInfoRef = IsValidHandle(handle);
-    if (!processInfoRef.has_value())
+    auto processInfo = GetProcessInfo(handle);
+    if (!processInfo)
     {
         log_error("Invalid handle provided: {}", handle);
         return DCGM_ST_BADPARAM;
@@ -361,11 +449,11 @@ dcgmReturn_t DcgmChildProcessManager::Wait(ChildProcessHandle_t handle, int time
 
     if (timeoutSec == -1)
     {
-        processInfoRef->get().process->Wait();
+        processInfo->process->Wait();
     }
     else
     {
-        processInfoRef->get().process->Wait(std::chrono::seconds(timeoutSec));
+        processInfo->process->Wait(std::chrono::seconds(timeoutSec));
     }
     return DCGM_ST_OK;
 }
@@ -373,28 +461,17 @@ dcgmReturn_t DcgmChildProcessManager::Wait(ChildProcessHandle_t handle, int time
 
 dcgmReturn_t DcgmChildProcessManager::Destroy(ChildProcessHandle_t handle, int sigTermTimeoutSec)
 {
-    // Remove the processInfo from the map holding the lock, and
-    // cleanup the processInfo after the lock is released.
-    auto const processInfoNode = [&] {
-        std::lock_guard<std::mutex> lg(m_processesMutex);
-        auto const it = m_processes.find(handle);
-        if (it != m_processes.end())
-        {
-            return m_processes.extract(handle);
-        }
-        return typename std::unordered_map<ChildProcessHandle_t, ProcessInfo>::node_type();
-    }();
-    if (processInfoNode.empty())
+    auto processInfo = ExtractProcessInfo(handle);
+    if (!processInfo)
     {
         return DCGM_ST_BADPARAM;
     }
-    auto const &mappedProcess = processInfoNode.mapped();
-    auto const pid            = mappedProcess.hangDetectPid;
-    mappedProcess.process->Kill(sigTermTimeoutSec);
-    if (mappedProcess.process->IsAlive())
+    auto const pid = processInfo->hangDetectPid;
+    processInfo->process->Kill(sigTermTimeoutSec);
+    bool const isAlive = processInfo->process->IsAlive();
+    if (isAlive)
     {
-        log_error("Process {} did not terminate in time after SIGKILL. Destroying ChildProcess instance anyway.",
-                  mappedProcess.process->GetPid().value());
+        log_error("Process {} did not terminate in time after SIGKILL. Destroying ChildProcess instance anyway.", pid);
         return DCGM_ST_CHILD_NOT_KILLED;
     }
     if (pid != 0)
@@ -407,13 +484,13 @@ dcgmReturn_t DcgmChildProcessManager::Destroy(ChildProcessHandle_t handle, int s
 
 dcgmReturn_t DcgmChildProcessManager::GetStdErrHandle(ChildProcessHandle_t handle, int &fd)
 {
-    auto processInfoRef = IsValidHandle(handle);
-    if (!processInfoRef.has_value())
+    auto processInfo = GetProcessInfo(handle);
+    if (!processInfo)
     {
         log_error("Invalid handle provided: {}", handle);
         return DCGM_ST_BADPARAM;
     }
-    fd = dup(processInfoRef->get().stdErrPipe.readFd.Get());
+    fd = dup(processInfo->stdErrPipe.readFd.Get());
     if (fd < 0)
     {
         log_error("Failed to duplicate stderr file descriptor: {}", strerror(errno));
@@ -425,13 +502,13 @@ dcgmReturn_t DcgmChildProcessManager::GetStdErrHandle(ChildProcessHandle_t handl
 
 dcgmReturn_t DcgmChildProcessManager::GetStdOutHandle(ChildProcessHandle_t handle, int &fd)
 {
-    auto processInfoRef = IsValidHandle(handle);
-    if (!processInfoRef.has_value())
+    auto processInfo = GetProcessInfo(handle);
+    if (!processInfo)
     {
         log_error("Invalid handle provided: {}", handle);
         return DCGM_ST_BADPARAM;
     }
-    fd = dup(processInfoRef->get().stdOutPipe.readFd.Get());
+    fd = dup(processInfo->stdOutPipe.readFd.Get());
     if (fd < 0)
     {
         log_error("Failed to duplicate stdout file descriptor: {}", strerror(errno));
@@ -443,22 +520,21 @@ dcgmReturn_t DcgmChildProcessManager::GetStdOutHandle(ChildProcessHandle_t handl
 
 dcgmReturn_t DcgmChildProcessManager::GetDataChannelHandle(ChildProcessHandle_t handle, int &fd)
 {
-    auto processInfoRef = IsValidHandle(handle);
-    if (!processInfoRef.has_value())
+    auto processInfo = GetProcessInfo(handle);
+    if (!processInfo)
     {
         log_error("Invalid handle provided: {}", handle);
         return DCGM_ST_BADPARAM;
     }
 
     // Check if the process has a data channel
-    auto &processInfo = processInfoRef->get();
-    auto dataChannel  = processInfo.process->GetFdChannel();
+    auto dataChannel = processInfo->process->GetFdChannel();
     if (!dataChannel.has_value())
     {
         log_error("Child process does not have a data channel");
         return DCGM_ST_BADPARAM;
     }
-    fd = dup(processInfo.dataChannelPipe.readFd.Get());
+    fd = dup(processInfo->dataChannelPipe.readFd.Get());
     if (fd < 0)
     {
         log_error("Failed to duplicate data channel file descriptor: {}", strerror(errno));
@@ -477,20 +553,70 @@ ChildProcessHandle_t DcgmChildProcessManager::GetNextHandle()
     return m_nextHandle.fetch_add(1);
 }
 
-std::optional<std::reference_wrapper<DcgmChildProcessManager::ProcessInfo>> DcgmChildProcessManager::IsValidHandle(
-    ChildProcessHandle_t handle)
+DcgmChildProcessManager::ProcessInfoGuard DcgmChildProcessManager::GetProcessInfo(ChildProcessHandle_t handle)
 {
     if (handle == INVALID_CHILD_PROCESS_HANDLE)
     {
-        return std::nullopt;
+        return {};
     }
-    std::lock_guard<std::mutex> lock(m_processesMutex);
-    auto it = m_processes.find(handle);
-    if (it == m_processes.end())
+
+    std::unique_lock<std::mutex> resetLock(m_resetMutex);
+    if (m_resetPendingOrRunning)
     {
-        return std::nullopt;
+        return {};
     }
-    return it->second;
+
+    /*
+     * Keep m_resetMutex held through the active-count increment and map lookup. This makes "entered before reset"
+     * atomic: Reset cannot mark pending and extract the map between the reset check and retaining ProcessInfo.
+     * Lock order is m_resetMutex -> m_processesMutex, and this nested section must remain a short map lookup only.
+     */
+    ++m_activeOperations;
+    {
+        std::lock_guard<std::mutex> processMapLock(m_processesMutex);
+        auto it = m_processes.find(handle);
+        if (it != m_processes.end())
+        {
+            return ProcessInfoGuard(ActiveOperationGuard(*this, false), it->second);
+        }
+    }
+
+    --m_activeOperations;
+    m_resetCv.notify_all();
+    return {};
+}
+
+DcgmChildProcessManager::ProcessInfoGuard DcgmChildProcessManager::ExtractProcessInfo(ChildProcessHandle_t handle)
+{
+    if (handle == INVALID_CHILD_PROCESS_HANDLE)
+    {
+        return {};
+    }
+
+    std::unique_lock<std::mutex> resetLock(m_resetMutex);
+    if (m_resetPendingOrRunning)
+    {
+        return {};
+    }
+
+    /*
+     * Same ordering as GetProcessInfo(): enter the reset gate first, then extract from the process map. Extraction
+     * makes Destroy winner-takes-handle with Reset while still keeping teardown outside both manager-level locks.
+     */
+    ++m_activeOperations;
+    {
+        std::lock_guard<std::mutex> processMapLock(m_processesMutex);
+        auto const it = m_processes.find(handle);
+        if (it != m_processes.end())
+        {
+            auto node = m_processes.extract(handle);
+            return ProcessInfoGuard(ActiveOperationGuard(*this, false), node.mapped());
+        }
+    }
+
+    --m_activeOperations;
+    m_resetCv.notify_all();
+    return {};
 }
 
 /**
@@ -525,85 +651,155 @@ dcgmReturn_t DcgmChildProcessManager::Reset()
 {
     log_debug("Resetting ChildProcessManager - destroying all child processes");
 
-    size_t processCount      = 0;
+    {
+        std::unique_lock<std::mutex> resetLock(m_resetMutex);
+        if (m_resetPendingOrRunning)
+        {
+            log_debug("Reset rejected because ChildProcessManager reset is already pending or running");
+            return DCGM_ST_IN_USE;
+        }
+        m_resetPendingOrRunning = true;
+    }
+
+    auto const cleanupResult = CleanupProcesses(3);
+
+    /*
+     * IoContext owns a process-level SubreaperGuard that save/restores PR_SET_CHILD_SUBREAPER,
+     * so only one IoContext may exist at a time. The old context must be destroyed before the
+     * new one is constructed; we cannot pre-allocate to make reinit exception-safe. Instead,
+     * always release the reset gate (clear m_resetPendingOrRunning and notify waiters) even if
+     * IoContext construction throws, so Reset() cannot wedge the manager.
+     */
+    m_ioContext.reset();
+    try
+    {
+        m_ioContext = m_ioContextFactory();
+    }
+    catch (std::exception const &e)
+    {
+        log_error("Failed to reinitialize IoContext during ChildProcessManager reset: {}", e.what());
+        {
+            std::lock_guard<std::mutex> resetLock(m_resetMutex);
+            m_resetPendingOrRunning = false;
+            m_resetCv.notify_all();
+        }
+        return DCGM_ST_GENERIC_ERROR;
+    }
+    catch (...)
+    {
+        log_error("Failed to reinitialize IoContext during ChildProcessManager reset: unknown exception");
+        {
+            std::lock_guard<std::mutex> resetLock(m_resetMutex);
+            m_resetPendingOrRunning = false;
+            m_resetCv.notify_all();
+        }
+        return DCGM_ST_GENERIC_ERROR;
+    }
+
+    {
+        std::lock_guard<std::mutex> resetLock(m_resetMutex);
+        m_resetPendingOrRunning = false;
+        m_resetCv.notify_all();
+    }
+
+    log_debug("ChildProcessManager reset completed. Destroyed {} processes", cleanupResult.processCount);
+    return cleanupResult.returnCode;
+}
+
+DcgmChildProcessManager::ProcessCleanupResult DcgmChildProcessManager::CleanupProcesses(int sigTermTimeoutSec)
+{
     dcgmReturn_t worstResult = DCGM_ST_OK;
 
-    // The declaration order of ioContextToDestroy and processesToDestroy is important.
-    // processInfo's member PipeInfo threads use the IoContext, so it must be destroyed before the IoContext is
-    // destroyed.
-    std::unique_ptr<IoContext> ioContextToDestroy = std::make_unique<IoContext>();
-    std::unordered_map<ChildProcessHandle_t, ProcessInfo> processesToDestroy;
+    /*
+     * Do not wait for all active operations here. An active Wait(-1) may be blocked until cleanup kills the process.
+     * Spawns are different: they are creating against the current IoContext, so they must finish before cleanup can
+     * invalidate handles and Reset() can replace m_ioContext.
+     */
+    {
+        std::unique_lock<std::mutex> resetLock(m_resetMutex);
+        while (m_activeSpawns != 0)
+        {
+            m_resetCv.wait_for(resetLock, std::chrono::milliseconds(100), [this] { return m_activeSpawns == 0; });
+        }
+    }
+
+    ProcessInfoMap processesToDestroy;
     {
         std::lock_guard<std::mutex> lock(m_processesMutex);
         std::swap(processesToDestroy, m_processes);
-        processCount = processesToDestroy.size();
         m_nextHandle.store(INVALID_CHILD_PROCESS_HANDLE);
-        std::swap(ioContextToDestroy, m_ioContext);
     }
 
-    // Kill processes
     for (auto &[handle, processInfo] : processesToDestroy)
     {
-        auto const pid = processInfo.hangDetectPid;
-        StopHangDetectGuard hangDetectionGuard(*this, pid);
-
         try
         {
-            processInfo.process->Kill(3);
-            if (processInfo.process->IsAlive())
-            {
-                if (worstResult == DCGM_ST_OK)
-                {
-                    worstResult = DCGM_ST_CHILD_NOT_KILLED;
-                }
-            }
-        }
-        catch (const std::exception &e)
-        {
-            log_error("Exception while killing process during reset: {}", e.what());
-            if (worstResult == DCGM_ST_OK)
+            StopHangDetectGuard hangDetectionGuard(*this, processInfo->hangDetectPid);
+            processInfo->process->Kill(sigTermTimeoutSec);
+            if (processInfo->process->IsAlive())
             {
                 worstResult = DCGM_ST_CHILD_NOT_KILLED;
             }
         }
+        catch (std::exception const &e)
+        {
+            log_error("Exception while tearing down child process handle {}: {}", handle, e.what());
+            worstResult = DCGM_ST_CHILD_NOT_KILLED;
+        }
+        catch (...)
+        {
+            log_error("Unknown exception while tearing down child process handle {}", handle);
+            worstResult = DCGM_ST_CHILD_NOT_KILLED;
+        }
     }
 
-    log_debug("ChildProcessManager reset completed. Destroyed {} processes", processCount);
-    return worstResult;
-    // 1. processesToDestroy destructor runs
-    // 2. ProcessInfo destructors run
-    // 3. PipeInfo thread.join() - threads using IoContext!
-    // 4. IoContext destructor runs
+    {
+        std::unique_lock<std::mutex> resetLock(m_resetMutex);
+        while (m_activeOperations != 0)
+        {
+            m_resetCv.wait_for(resetLock, std::chrono::milliseconds(100), [this] { return m_activeOperations == 0; });
+        }
+    }
+
+    for (auto &entry : processesToDestroy)
+    {
+        auto &processInfo = entry.second;
+        processInfo->stdErrPipe.thread.request_stop();
+        processInfo->stdOutPipe.thread.request_stop();
+        processInfo->dataChannelPipe.thread.request_stop();
+    }
+
+    auto const processCount = processesToDestroy.size();
+    processesToDestroy.clear();
+    return { .processCount = processCount, .returnCode = worstResult };
 }
 
 DcgmChildProcessManager::~DcgmChildProcessManager()
 {
-    for (auto &[handle, processInfo] : m_processes)
+    /*
+     * Enter the reset gate so no new Spawn/accessor can start, then clean up processes while retaining
+     * ProcessInfo state for any already-entered operations. Without the gate and retained state, a thread
+     * holding a guard at shutdown could dereference state we are about to destroy.
+     *
+     * If a Reset() is currently in flight we must wait for it to finish before claiming the gate.
+     * Reset() destroys and rebuilds m_ioContext, and reacquires m_resetMutex at the very end to
+     * clear m_resetPendingOrRunning. If the destructor ran concurrently with that tail, the dtor
+     * could destroy m_ioContext and m_resetMutex while Reset() was still using them.
+     *
+     * Then claim the gate ourselves. Cleanup waits for active spawns before invalidating handles,
+     * kills the extracted processes so an active Wait(-1) can finish, and only then waits for all
+     * active operations to release their ProcessInfoGuard before destroying process state.
+     */
     {
-        if (auto const pid = processInfo.hangDetectPid; pid != 0)
+        std::unique_lock<std::mutex> resetLock(m_resetMutex);
+        while (m_resetPendingOrRunning)
         {
-            StopHangDetectGuard hangDetectionGuard(*this, pid);
+            m_resetCv.wait_for(resetLock, std::chrono::milliseconds(100), [this] { return !m_resetPendingOrRunning; });
         }
-
-        // Kill the process with a short sigterm timeout
-        processInfo.process->Kill(1);
-        // Join the threads before destroying the ChildProcess instance
-        if (processInfo.stdErrPipe.thread.joinable())
-        {
-            processInfo.stdErrPipe.thread.request_stop();
-            processInfo.stdErrPipe.thread.join();
-        }
-        if (processInfo.stdOutPipe.thread.joinable())
-        {
-            processInfo.stdOutPipe.thread.request_stop();
-            processInfo.stdOutPipe.thread.join();
-        }
-        if (processInfo.dataChannelPipe.thread.joinable())
-        {
-            processInfo.dataChannelPipe.thread.request_stop();
-            processInfo.dataChannelPipe.thread.join();
-        }
+        m_resetPendingOrRunning = true;
     }
+
+    static_cast<void>(CleanupProcesses(1));
 }
 
 /*************************************************************************/

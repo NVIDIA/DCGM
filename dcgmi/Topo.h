@@ -25,14 +25,14 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <stdint.h>
 
 class Topo
 {
 public:
-    explicit Topo(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Topo(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Topo() = default;
 
     /*****************************************************************************
@@ -56,7 +56,7 @@ private:
     /*****************************************************************************
      * Helper method to acquire a list of All GPUs on the system
      *****************************************************************************/
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 };
 
 /*****************************************************************************
@@ -69,7 +69,7 @@ private:
 class GetGPUTopo : public Command
 {
 public:
-    GetGPUTopo(std::string hostname, unsigned int gpuId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GetGPUTopo(std::string hostname, unsigned int gpuId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -86,7 +86,7 @@ private:
 class GetGroupTopo : public Command
 {
 public:
-    GetGroupTopo(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GetGroupTopo(std::string hostname, unsigned int groupId, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

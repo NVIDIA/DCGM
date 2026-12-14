@@ -16,7 +16,7 @@
 #include "PluginInterface.h"
 #include "dcgm_fields.h"
 #define __STDC_LIMIT_MACROS
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <stdint.h>
 
 #include "TargetedPower_wrapper.h"
@@ -36,8 +36,8 @@ ConstantPower::ConstantPower(dcgmHandle_t handle,
                              CudaOpsAnyUniquePtr cudaOps,
                              CublasOpsAnyUniquePtr cublasOps,
                              CudaCommonAnyUniquePtr cudaCommon,
-                             NvvsCommon *nvvsCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+                             NvvsCommon &nvvsCommon)
+    : Plugin(dcgmOps.AsAnyRef())
     , m_dcgmOpsUnique(std::move(dcgmOps))
     , m_testParameters(nullptr)
     , m_dcgmCommErrorOccurred(false)
@@ -157,16 +157,16 @@ void ConstantPower::Cleanup()
     {
         device = m_device[deviceIdx].get();
 
-        m_cudaOps->cudaSetDevice(device->cudaDeviceIdx);
+        m_cudaOps.cudaSetDevice(device->cudaDeviceIdx);
 
         /* Wait for all streams to finish */
         for (i = 0; i < device->NcudaStreams; i++)
         {
-            m_cudaOps->cudaStreamSynchronize(device->cudaStream[i]);
+            m_cudaOps.cudaStreamSynchronize(device->cudaStream[i]);
         }
 
         /* Synchronize the device in case any kernels are running in other streams we aren't tracking */
-        m_cudaOps->cudaDeviceSynchronize();
+        m_cudaOps.cudaDeviceSynchronize();
     }
 
     m_device.clear();
@@ -216,8 +216,8 @@ bool ConstantPower::Init(dcgmDiagPluginEntityList_v1 const *entityInfo)
                 this,
                 m_dcgmOps,
                 m_handle,
-                m_cudaOps.AsAnyPtr(),
-                m_cublasOps.AsAnyPtr());
+                m_cudaOps.AsAnyRef(),
+                m_cublasOps.AsAnyRef());
 
             /* Get the power management limits for the device */
             dcgmDeviceAttributes_t attrs;
@@ -266,7 +266,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
     cublasStatus_t cubSt;
     CPDevice *device = 0;
 
-    cuSt = m_cudaOps->cudaGetDeviceCount(&count);
+    cuSt = m_cudaOps.cudaGetDeviceCount(&count);
     if (cuSt != cudaSuccess)
     {
         LOG_CUDA_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cudaGetDeviceCount", cuSt, 0, 0, false);
@@ -374,9 +374,9 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
         device->minMatrixDim = 1;
 
         /* Make all subsequent cuda calls link to this device */
-        m_cudaOps->cudaSetDevice(device->cudaDeviceIdx);
+        m_cudaOps.cudaSetDevice(device->cudaDeviceIdx);
 
-        cuSt = m_cudaOps->cudaGetDeviceProperties(&device->cudaDevProp, device->cudaDeviceIdx);
+        cuSt = m_cudaOps.cudaGetDeviceProperties(&device->cudaDevProp, device->cudaDeviceIdx);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cudaGetDeviceProperties", cuSt, device->gpuId);
@@ -386,13 +386,13 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
         /* Initialize cuda streams */
         for (int i = 0; i < useNstreams; i++)
         {
-            cuSt = m_cudaOps->cudaStreamCreate(&device->cudaStream[i]);
+            cuSt = m_cudaOps.cudaStreamCreate(&device->cudaStream[i]);
             if (cuSt != cudaSuccess)
             {
                 DcgmError d { device->gpuId };
                 DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cudaStreamCreate");
                 std::stringstream ss;
-                ss << "'" << m_cudaOps->cudaGetErrorString(cuSt) << "' for GPU " << device->gpuId;
+                ss << "'" << m_cudaOps.cudaGetErrorString(cuSt) << "' for GPU " << device->gpuId;
                 d.AddDetail(ss.str());
                 AddError(GetTargetedPowerTestName(), d);
                 return -1;
@@ -401,7 +401,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
         }
 
         /* Initialize cublas */
-        cubSt = m_cublasOps->cublasCreate_v2(&device->cublasHandle);
+        cubSt = m_cublasOps.cublasCreate_v2(&device->cublasHandle);
         if (cubSt != CUBLAS_STATUS_SUCCESS)
         {
             LOG_CUBLAS_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cublasCreate_v2", cubSt, device->gpuId);
@@ -409,13 +409,13 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
         }
         device->allocatedCublasHandle = 1;
 
-        cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceA, arrayByteSize);
+        cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceA, arrayByteSize);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cudaMalloc", cuSt, device->gpuId, arrayByteSize);
             return -1;
         }
-        cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceB, arrayByteSize);
+        cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceB, arrayByteSize);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cudaMalloc", cuSt, device->gpuId, arrayByteSize);
@@ -425,7 +425,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
         device->NdeviceC = 0;
         for (int i = 0; i < TP_MAX_OUTPUT_MATRICES; i++)
         {
-            cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceC[i], arrayByteSize);
+            cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceC[i], arrayByteSize);
             if (cuSt != cudaSuccess)
             {
                 LOG_CUDA_ERROR(
@@ -436,21 +436,21 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
         }
 
         /* Copy the host arrays to the device arrays */
-        cuSt = m_cudaOps->cudaMemcpy(device->deviceA, m_hostA, arrayByteSize, cudaMemcpyHostToDevice);
+        cuSt = m_cudaOps.cudaMemcpy(device->deviceA, m_hostA, arrayByteSize, cudaMemcpyHostToDevice);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cudaMemcpy", cuSt, device->gpuId, arrayByteSize);
             return -1;
         }
 
-        cuSt = m_cudaOps->cudaMemcpy(device->deviceB, m_hostB, arrayByteSize, cudaMemcpyHostToDevice);
+        cuSt = m_cudaOps.cudaMemcpy(device->deviceB, m_hostB, arrayByteSize, cudaMemcpyHostToDevice);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cudaMemcpy", cuSt, device->gpuId, arrayByteSize);
             return -1;
         }
 
-        cuSt = m_cudaOps->cudaMemcpy(device->deviceC[0], m_hostC, arrayByteSize, cudaMemcpyHostToDevice);
+        cuSt = m_cudaOps.cudaMemcpy(device->deviceC[0], m_hostC, arrayByteSize, cudaMemcpyHostToDevice);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetTargetedPowerTestName(), "cudaMemcpy", cuSt, device->gpuId, arrayByteSize);
@@ -459,8 +459,8 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
         /* Copy the rest of the C arrays from the first C array */
         for (int i = 0; i < device->NdeviceC; i++)
         {
-            cuSt = m_cudaOps->cudaMemcpy(
-                device->deviceC[i], device->deviceC[0], arrayByteSize, cudaMemcpyDeviceToDevice);
+            cuSt
+                = m_cudaOps.cudaMemcpy(device->deviceC[i], device->deviceC[0], arrayByteSize, cudaMemcpyDeviceToDevice);
             if (cuSt != cudaSuccess)
             {
                 LOG_CUDA_ERROR(
@@ -475,7 +475,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
             size_t fp16ArrayByteSize = sizeof(__half) * m_maxMatrixDim * m_maxMatrixDim;
 
             /* Allocate FP16 device memory */
-            cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceA_fp16, fp16ArrayByteSize);
+            cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceA_fp16, fp16ArrayByteSize);
             if (cuSt != cudaSuccess)
             {
                 LOG_CUDA_ERROR(m_cudaCommon,
@@ -487,7 +487,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
                 return -1;
             }
 
-            cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceB_fp16, fp16ArrayByteSize);
+            cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceB_fp16, fp16ArrayByteSize);
             if (cuSt != cudaSuccess)
             {
                 LOG_CUDA_ERROR(m_cudaCommon,
@@ -501,7 +501,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
 
             for (int i = 0; i < TP_MAX_OUTPUT_MATRICES; i++)
             {
-                cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceC_fp16[i], fp16ArrayByteSize);
+                cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceC_fp16[i], fp16ArrayByteSize);
                 if (cuSt != cudaSuccess)
                 {
                     LOG_CUDA_ERROR(m_cudaCommon,
@@ -515,7 +515,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
             }
 
             /* Copy FP16 host arrays to device */
-            cuSt = m_cudaOps->cudaMemcpy(device->deviceA_fp16, m_hostA_fp16, fp16ArrayByteSize, cudaMemcpyHostToDevice);
+            cuSt = m_cudaOps.cudaMemcpy(device->deviceA_fp16, m_hostA_fp16, fp16ArrayByteSize, cudaMemcpyHostToDevice);
             if (cuSt != cudaSuccess)
             {
                 LOG_CUDA_ERROR(m_cudaCommon,
@@ -527,7 +527,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
                 return -1;
             }
 
-            cuSt = m_cudaOps->cudaMemcpy(device->deviceB_fp16, m_hostB_fp16, fp16ArrayByteSize, cudaMemcpyHostToDevice);
+            cuSt = m_cudaOps.cudaMemcpy(device->deviceB_fp16, m_hostB_fp16, fp16ArrayByteSize, cudaMemcpyHostToDevice);
             if (cuSt != cudaSuccess)
             {
                 LOG_CUDA_ERROR(m_cudaCommon,
@@ -539,7 +539,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
                 return -1;
             }
 
-            cuSt = m_cudaOps->cudaMemcpy(
+            cuSt = m_cudaOps.cudaMemcpy(
                 device->deviceC_fp16[0], m_hostC_fp16, fp16ArrayByteSize, cudaMemcpyHostToDevice);
             if (cuSt != cudaSuccess)
             {
@@ -555,7 +555,7 @@ int ConstantPower::CudaInit(mallocFunc mallocImpl)
             /* Copy the rest of the FP16 C arrays from the first C array */
             for (int i = 1; i < TP_MAX_OUTPUT_MATRICES; i++)
             {
-                cuSt = m_cudaOps->cudaMemcpy(
+                cuSt = m_cudaOps.cudaMemcpy(
                     device->deviceC_fp16[i], device->deviceC_fp16[0], fp16ArrayByteSize, cudaMemcpyDeviceToDevice);
                 if (cuSt != cudaSuccess)
                 {
@@ -719,10 +719,7 @@ void ConstantPower::Go(std::string const &testName,
     result = RunTest(entityInfo);
     if (main_should_stop)
     {
-        DcgmError d { DcgmError::GpuIdTag::Unknown };
-        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, d);
-        AddError(testName, d);
-        SetResult(testName, NVVS_RESULT_SKIP);
+        SetResultForStop(testName);
     }
     else if (!result)
     {
@@ -892,9 +889,9 @@ class ConstantPowerWorker : public DcgmThread
 {
 private:
     CPDevice *m_device; /* Which device this worker thread is running on */
-    CudaOpsAnyPtr m_cudaOps;
-    CublasOpsAnyPtr m_cublasOps;
-    CudaCommonAnyPtr m_cudaCommon;
+    CudaOpsAnyRef m_cudaOps;
+    CublasOpsAnyRef m_cublasOps;
+    CudaCommonAnyRef m_cudaCommon;
     ConstantPower &m_plugin;          /* ConstantPower plugin for logging and failure checks */
     TestParameters *m_testParameters; /* Read-only test parameters */
     DcgmRecorder &m_dcgmRecorder;
@@ -922,7 +919,7 @@ public:
                         ConstantPower &plugin,
                         TestParameters *tp,
                         DcgmRecorder &dr,
-                        CudaCommonAnyPtr cudaCommon,
+                        CudaCommonAnyRef cudaCommon,
                         bool failEarly,
                         unsigned long failCheckInterval);
 
@@ -1031,7 +1028,7 @@ bool ConstantPower::RunTest(dcgmDiagPluginEntityList_v1 const *entityInfo)
                                                            *this,
                                                            m_testParameters.get(),
                                                            m_dcgmRecorder,
-                                                           m_cudaCommon.AsAnyPtr(),
+                                                           m_cudaCommon.AsAnyRef(),
                                                            failEarly,
                                                            failCheckInterval);
                 workerThreads[i]->Start();
@@ -1165,7 +1162,7 @@ ConstantPowerWorker::ConstantPowerWorker(CPDevice *device,
                                          ConstantPower &plugin,
                                          TestParameters *tp,
                                          DcgmRecorder &dr,
-                                         CudaCommonAnyPtr cudaCommon,
+                                         CudaCommonAnyRef cudaCommon,
                                          bool failEarly,
                                          unsigned long failCheckInterval)
     : m_device(device)
@@ -1334,7 +1331,7 @@ void ConstantPowerWorker::run()
     floatBeta  = (float)beta;
 
     /* Lock to our assigned GPU */
-    m_cudaOps->cudaSetDevice(m_device->cudaDeviceIdx);
+    m_cudaOps.cudaSetDevice(m_device->cudaDeviceIdx);
 
     /* Log stream allocation and workload types for debugging */
     log_debug("Starting workload for GPU {}: FP64 streams={}, FP16 GEMMs={} (streams={})",
@@ -1351,15 +1348,20 @@ void ConstantPowerWorker::run()
 
     while (timelib_dsecSince1970() - startTime < m_testDuration && !ShouldStop())
     {
+        if (m_plugin.CheckGpuTemperature(m_plugin.GetTargetedPowerTestName(), m_dcgmRecorder, m_device->gpuId))
+        {
+            break;
+        }
+
         NstreamsRequeued = 0;
 
         /* Handle FP64/FP32 GEMM streams using dedicated stream allocation */
         for (auto &&[i, stream] : std::views::enumerate(m_device->fp64GemmStreams))
         {
             /* Query each stream to see if it's idle (cudaSuccess return) */
-            if (cudaSuccess == m_cudaOps->cudaStreamQuery(stream))
+            if (cudaSuccess == m_cudaOps.cudaStreamQuery(stream))
             {
-                cubSt = m_cublasOps->cublasSetStream_v2(m_device->cublasHandle, stream);
+                cubSt = m_cublasOps.cublasSetStream_v2(m_device->cublasHandle, stream);
                 if (cubSt != CUBLAS_STATUS_SUCCESS)
                 {
                     LOG_CUBLAS_ERROR_FOR_PLUGIN(m_cudaCommon,
@@ -1379,18 +1381,18 @@ void ConstantPowerWorker::run()
                     if (m_useDgemv)
                     {
                         // Only the first column vector of matrix deviceB is used
-                        cubSt = m_cublasOps->cublasDgemv_v2(m_device->cublasHandle,
-                                                            CUBLAS_OP_N,
-                                                            matrixDim,
-                                                            matrixDim,
-                                                            &alpha,
-                                                            (double *)m_device->deviceA,
-                                                            matrixDim,
-                                                            (double *)(m_device->deviceB),
-                                                            1,
-                                                            &beta,
-                                                            (double *)(m_device->deviceC[Cindex]),
-                                                            1);
+                        cubSt = m_cublasOps.cublasDgemv_v2(m_device->cublasHandle,
+                                                           CUBLAS_OP_N,
+                                                           matrixDim,
+                                                           matrixDim,
+                                                           &alpha,
+                                                           (double *)m_device->deviceA,
+                                                           matrixDim,
+                                                           (double *)(m_device->deviceB),
+                                                           1,
+                                                           &beta,
+                                                           (double *)(m_device->deviceC[Cindex]),
+                                                           1);
 
                         if (cubSt != CUBLAS_STATUS_SUCCESS)
                         {
@@ -1408,20 +1410,20 @@ void ConstantPowerWorker::run()
                     {
                         if (m_useDgemm)
                         {
-                            cubSt = m_cublasOps->cublasDgemm_v2(m_device->cublasHandle,
-                                                                CUBLAS_OP_T,
-                                                                CUBLAS_OP_T,
-                                                                matrixDim,
-                                                                matrixDim,
-                                                                matrixDim,
-                                                                &alpha,
-                                                                (double *)m_device->deviceA,
-                                                                matrixDim,
-                                                                (double *)m_device->deviceB,
-                                                                matrixDim,
-                                                                &beta,
-                                                                (double *)m_device->deviceC[Cindex],
-                                                                matrixDim);
+                            cubSt = m_cublasOps.cublasDgemm_v2(m_device->cublasHandle,
+                                                               CUBLAS_OP_T,
+                                                               CUBLAS_OP_T,
+                                                               matrixDim,
+                                                               matrixDim,
+                                                               matrixDim,
+                                                               &alpha,
+                                                               (double *)m_device->deviceA,
+                                                               matrixDim,
+                                                               (double *)m_device->deviceB,
+                                                               matrixDim,
+                                                               &beta,
+                                                               (double *)m_device->deviceC[Cindex],
+                                                               matrixDim);
                             if (cubSt != CUBLAS_STATUS_SUCCESS)
                             {
                                 LOG_CUBLAS_ERROR_FOR_PLUGIN(m_cudaCommon,
@@ -1436,20 +1438,20 @@ void ConstantPowerWorker::run()
                         }
                         else
                         {
-                            cubSt = m_cublasOps->cublasSgemm_v2(m_device->cublasHandle,
-                                                                CUBLAS_OP_T,
-                                                                CUBLAS_OP_T,
-                                                                matrixDim,
-                                                                matrixDim,
-                                                                matrixDim,
-                                                                &floatAlpha,
-                                                                (float *)m_device->deviceA,
-                                                                matrixDim,
-                                                                (float *)m_device->deviceB,
-                                                                matrixDim,
-                                                                &floatBeta,
-                                                                (float *)m_device->deviceC[Cindex],
-                                                                matrixDim);
+                            cubSt = m_cublasOps.cublasSgemm_v2(m_device->cublasHandle,
+                                                               CUBLAS_OP_T,
+                                                               CUBLAS_OP_T,
+                                                               matrixDim,
+                                                               matrixDim,
+                                                               matrixDim,
+                                                               &floatAlpha,
+                                                               (float *)m_device->deviceA,
+                                                               matrixDim,
+                                                               (float *)m_device->deviceB,
+                                                               matrixDim,
+                                                               &floatBeta,
+                                                               (float *)m_device->deviceC[Cindex],
+                                                               matrixDim);
                             if (cubSt != CUBLAS_STATUS_SUCCESS)
                             {
                                 LOG_CUBLAS_ERROR_FOR_PLUGIN(m_cudaCommon,
@@ -1476,9 +1478,9 @@ void ConstantPowerWorker::run()
             for (auto &&[i, stream] : std::views::enumerate(m_device->fp16GemmStreams))
             {
                 /* Query stream to see if it's idle */
-                if (cudaSuccess == m_cudaOps->cudaStreamQuery(stream))
+                if (cudaSuccess == m_cudaOps.cudaStreamQuery(stream))
                 {
-                    cubSt = m_cublasOps->cublasSetStream_v2(m_device->cublasHandle, stream);
+                    cubSt = m_cublasOps.cublasSetStream_v2(m_device->cublasHandle, stream);
                     if (cubSt != CUBLAS_STATUS_SUCCESS)
                     {
                         LOG_CUBLAS_ERROR_FOR_PLUGIN(m_cudaCommon,
@@ -1578,20 +1580,20 @@ cublasStatus_t ConstantPowerWorker::QueueFP16GemmOperations(int streamIndex, int
         __half const alpha = __float2half(1.0f);
         __half const beta  = __float2half(0.0f);
 
-        cubSt = m_cublasOps->cublasHgemm(m_device->cublasHandle,
-                                         CUBLAS_OP_N,
-                                         CUBLAS_OP_N,
-                                         matrixDim,
-                                         matrixDim,
-                                         matrixDim,
-                                         &alpha,
-                                         (__half const *)m_device->deviceA_fp16,
-                                         matrixDim,
-                                         (__half const *)m_device->deviceB_fp16,
-                                         matrixDim,
-                                         &beta,
-                                         (__half *)m_device->deviceC_fp16[deviceCIdx],
-                                         matrixDim);
+        cubSt = m_cublasOps.cublasHgemm(m_device->cublasHandle,
+                                        CUBLAS_OP_N,
+                                        CUBLAS_OP_N,
+                                        matrixDim,
+                                        matrixDim,
+                                        matrixDim,
+                                        &alpha,
+                                        (__half const *)m_device->deviceA_fp16,
+                                        matrixDim,
+                                        (__half const *)m_device->deviceB_fp16,
+                                        matrixDim,
+                                        &beta,
+                                        (__half *)m_device->deviceC_fp16[deviceCIdx],
+                                        matrixDim);
 
         if (cubSt != CUBLAS_STATUS_SUCCESS)
         {

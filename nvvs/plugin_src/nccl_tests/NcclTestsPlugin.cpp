@@ -18,7 +18,7 @@
 
 #include "DcgmVariantHelper.hpp"
 #include "PermissionCheck.hpp"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <PluginCommon.h>
 
@@ -50,8 +50,8 @@ namespace DcgmNs::Nvvs::Plugins::NcclTests
 
 constexpr int DEFAULT_CUDA_DRIVER_MAJOR_VERSION = 12;
 
-NcclTestsPlugin::NcclTestsPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon *nvvsCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+NcclTestsPlugin::NcclTestsPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon &nvvsCommon)
+    : Plugin(dcgmOps.AsAnyRef())
     , m_dcgmOpsUnique(std::move(dcgmOps))
     , m_dcgmRecorder(handle, m_dcgmOps, nvvsCommon)
     , m_dcgmRecorderInitialized(true)

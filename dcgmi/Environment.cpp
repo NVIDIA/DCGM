@@ -62,7 +62,7 @@ static char const *const SEPARATOR_LINE      = "================================
 
 } //namespace
 
-EnvironmentInfo::EnvironmentInfo(std::string hostname, std::string envVarName, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+EnvironmentInfo::EnvironmentInfo(std::string hostname, std::string envVarName, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , m_envVarName(std::move(envVarName))
 {
@@ -101,7 +101,7 @@ dcgmReturn_t EnvironmentInfo::DoExecuteConnected()
     envVarInfo.version = dcgmEnvVarInfo_version;
     SafeCopyTo(envVarInfo.envVarName, m_envVarName.c_str());
 
-    dcgmReturn_t ret = m_dcgmOps->dcgmHostengineEnvironmentVariableInfo(m_dcgmHandle, &envVarInfo);
+    dcgmReturn_t ret = m_dcgmOps.dcgmHostengineEnvironmentVariableInfo(m_dcgmHandle, &envVarInfo);
     log_debug("hostengine environment variable info ret: {}, envVarInfo.ret: {}", ret, envVarInfo.ret);
 
     if (ret != DCGM_ST_OK)

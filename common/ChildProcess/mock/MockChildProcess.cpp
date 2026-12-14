@@ -18,64 +18,139 @@
 
 #include <DcgmLogging.h>
 
+#include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 
-// Static member variable definitions
-std::unique_ptr<DcgmNs::Common::Subprocess::StdLines> MockChildProcess::m_stdOut;
-std::unique_ptr<DcgmNs::Common::Subprocess::StdLines> MockChildProcess::m_stdErr;
-std::unordered_map<int, std::unique_ptr<DcgmNs::Common::Subprocess::FramedChannel>>
-    MockChildProcess::m_framedDataChannels;
-std::unordered_map<int, MockChildProcess::ChannelTimeoutRegistration> MockChildProcess::m_channelTimeouts;
-bool MockChildProcess::m_isAlive;
-std::optional<int> MockChildProcess::m_exitCode;
-std::optional<int> MockChildProcess::m_receivedSignal;
-std::optional<pid_t> MockChildProcess::m_pid;
-MockChildProcess::SpawnParams MockChildProcess::m_spawnParams;
-std::optional<std::chrono::milliseconds> MockChildProcess::m_waitTimeout;
-void MockChildProcess::Create(IoContext &,
+// The "implicit target" static helpers below (SimulateExit, WriteTo*, GetSpawnParams,
+// GetWaitTimeout) act on s_instances.back(), i.e. the most recently constructed live
+// MockChildProcess. That is unambiguous only when exactly one instance is alive — which
+// is the invariant every current test follows (Spawn → set up that mock → exercise).
+// The asserts below trip in debug builds if a future test violates that invariant, so
+// the silent "targets the wrong mock" failure mode surfaces loudly instead. In release
+// builds the calls fall back to the back() heuristic, preserving existing behavior.
+
+// Static member variable definitions.
+std::mutex MockChildProcess::s_mockMutex;
+std::optional<pid_t> MockChildProcess::s_pendingPid;
+IoContext *MockChildProcess::s_lastCreateIoContext         = nullptr;
+std::uint64_t MockChildProcess::s_lastCreateIoContextToken = 0;
+std::vector<MockChildProcess *> MockChildProcess::s_instances;
+MockChildProcess::Hook MockChildProcess::s_createHook;
+MockChildProcess::Hook MockChildProcess::s_isAliveHook;
+MockChildProcess::Hook MockChildProcess::s_waitHook;
+MockChildProcess::Hook MockChildProcess::s_stopHook;
+MockChildProcess::Hook MockChildProcess::s_killHook;
+std::atomic_bool MockChildProcess::s_waitBlocksUntilExit { false };
+std::atomic_int MockChildProcess::s_killCallCount { 0 };
+
+MockChildProcess::MockChildProcess()
+    : m_stdOut(std::make_unique<DcgmNs::Common::Subprocess::StdLines>())
+    , m_stdErr(std::make_unique<DcgmNs::Common::Subprocess::StdLines>())
+{
+    // Initialize instance state and register under s_mockMutex. The instance is invisible to
+    // other threads until it is in s_instances, so writing m_pid before registration is safe
+    // without holding m_instanceMutex; the s_mockMutex release on scope exit publishes the
+    // write to any subsequent observer that re-acquires s_mockMutex to look up s_instances.
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    if (s_pendingPid.has_value())
+    {
+        m_pid = *s_pendingPid;
+    }
+    s_instances.push_back(this);
+}
+
+MockChildProcess::~MockChildProcess()
+{
+    log_info("MockChildProcess destructor called");
+    // Hold s_mockMutex while unregistering so any in-flight static helper that is iterating
+    // s_instances or holding a pointer to this instance has either completed before this
+    // unregistration runs, or will not observe this pointer at all.
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    auto const it = std::find(s_instances.begin(), s_instances.end(), this);
+    if (it != s_instances.end())
+    {
+        s_instances.erase(it);
+    }
+}
+
+void MockChildProcess::Create(IoContext &ioContext,
                               boost::filesystem::path const &executable,
                               std::optional<std::vector<std::string>> const &args,
                               std::optional<std::unordered_map<std::string, std::string>> const &env,
                               std::optional<std::string> const &userName,
                               std::optional<int> dataChannelFd,
                               DcgmNs::Common::Subprocess::ChildProcessEnvironmentMode,
-                              std::optional<DcgmNs::Common::Subprocess::ChildProcessFds> const &allowedFds)
+                              std::optional<DcgmNs::Common::Subprocess::ChildProcessFds> const &allowedFds,
+                              bool commandLineLoggingEnabled)
 {
-    m_spawnParams.executable = executable;
-
-    if (args)
+    Hook createHook;
     {
-        m_spawnParams.args = *args;
+        std::lock_guard<std::mutex> lg(s_mockMutex);
+        s_lastCreateIoContext = &ioContext;
+        ++s_lastCreateIoContextToken;
+        createHook = s_createHook;
     }
 
-    if (env)
     {
-        m_spawnParams.env = *env;
+        std::lock_guard<std::mutex> ilg(m_instanceMutex);
+        m_spawnParams.executable = executable;
+
+        if (args)
+        {
+            m_spawnParams.args = *args;
+        }
+
+        if (env)
+        {
+            m_spawnParams.env = *env;
+        }
+
+        if (userName)
+        {
+            m_spawnParams.userName = userName;
+        }
+
+        if (dataChannelFd)
+        {
+            m_spawnParams.dataChannelFd = dataChannelFd;
+            m_framedDataChannels.insert_or_assign(*dataChannelFd,
+                                                  std::make_unique<DcgmNs::Common::Subprocess::FramedChannel>());
+        }
+        m_spawnParams.allowedFds                = allowedFds;
+        m_spawnParams.commandLineLoggingEnabled = commandLineLoggingEnabled;
     }
 
-    if (userName)
+    // Fire the create hook outside of any instance lock so the test can block here without
+    // deadlocking other accessors that need m_instanceMutex.
+    if (createHook)
     {
-        m_spawnParams.userName = userName;
+        createHook();
     }
-
-    if (dataChannelFd)
-    {
-        m_spawnParams.dataChannelFd = dataChannelFd;
-        AddFramedChannel(*dataChannelFd);
-    }
-    m_spawnParams.allowedFds = allowedFds;
 }
 
 void MockChildProcess::Run()
 {
+    std::lock_guard<std::mutex> ilg(m_instanceMutex);
     m_isAlive = true;
 }
 
 void MockChildProcess::Stop(bool force)
 {
+    Hook stopHook;
+    {
+        std::lock_guard<std::mutex> lg(s_mockMutex);
+        stopHook = s_stopHook;
+    }
+    if (stopHook)
+    {
+        stopHook();
+    }
+
+    std::lock_guard<std::mutex> ilg(m_instanceMutex);
     if (m_isAlive)
     {
         m_isAlive        = false;
@@ -86,17 +161,33 @@ void MockChildProcess::Stop(bool force)
 
 void MockChildProcess::Kill(int)
 {
-    if (m_isAlive)
+    ++s_killCallCount;
+
     {
-        m_isAlive        = false;
-        m_exitCode       = 1;
-        m_receivedSignal = SIGKILL;
+        std::lock_guard<std::mutex> ilg(m_instanceMutex);
+        if (m_isAlive)
+        {
+            m_isAlive        = false;
+            m_exitCode       = 1;
+            m_receivedSignal = SIGKILL;
+        }
+    }
+
+    Hook killHook;
+    {
+        std::lock_guard<std::mutex> lg(s_mockMutex);
+        killHook = s_killHook;
+    }
+    if (killHook)
+    {
+        killHook();
     }
 }
 
 void MockChildProcess::GetStdErrBuffer(fmt::memory_buffer &errorStrings, bool)
 {
-    // If stderr has content, add it to the provided buffer
+    // m_stdErr is set in the constructor and never reassigned; StdLines has its own
+    // synchronization, so no instance lock is required here.
     while (!m_stdErr->IsEmpty())
     {
         auto line = m_stdErr->Read();
@@ -113,7 +204,6 @@ void MockChildProcess::GetStdErrBuffer(fmt::memory_buffer &errorStrings, bool)
 
 void MockChildProcess::GetStdOutBuffer(fmt::memory_buffer &outStrings, bool)
 {
-    // If stdout has content, add it to the provided buffer
     while (!m_stdOut->IsEmpty())
     {
         auto line = m_stdOut->Read();
@@ -140,6 +230,7 @@ DcgmNs::Common::Subprocess::StdLines &MockChildProcess::StdErr()
 
 std::optional<std::reference_wrapper<DcgmNs::Common::Subprocess::FramedChannel>> MockChildProcess::GetFdChannel()
 {
+    std::lock_guard<std::mutex> ilg(m_instanceMutex);
     if (m_spawnParams.dataChannelFd.has_value())
     {
         return GetFdChannel(*m_spawnParams.dataChannelFd);
@@ -185,11 +276,24 @@ std::expected<void, DcgmNs::Common::Subprocess::ChannelTimeoutError> MockChildPr
 
 std::optional<pid_t> MockChildProcess::GetPid() const
 {
+    std::lock_guard<std::mutex> ilg(m_instanceMutex);
     return m_pid;
 }
 
 bool MockChildProcess::IsAlive() const
 {
+    Hook isAliveHook;
+    {
+        std::lock_guard<std::mutex> lg(s_mockMutex);
+        isAliveHook = s_isAliveHook;
+    }
+    // Fire the hook outside any instance lock; tests block here to coordinate with concurrent
+    // Reset/Stop/Kill paths.
+    if (isAliveHook)
+    {
+        isAliveHook();
+    }
+    std::lock_guard<std::mutex> ilg(m_instanceMutex);
     return m_isAlive;
 }
 
@@ -200,70 +304,159 @@ bool MockChildProcess::FailedToLaunch() const
 
 std::optional<int> MockChildProcess::GetExitCode() const
 {
+    std::lock_guard<std::mutex> ilg(m_instanceMutex);
     return m_exitCode;
 }
 
 std::optional<int> MockChildProcess::ReceivedSignal() const
 {
+    std::lock_guard<std::mutex> ilg(m_instanceMutex);
     return m_receivedSignal;
 }
 
 void MockChildProcess::Wait(std::optional<std::chrono::milliseconds> timeout)
 {
-    // If timeout is specified
+    Hook waitHook;
+    {
+        std::lock_guard<std::mutex> lg(s_mockMutex);
+        waitHook = s_waitHook;
+    }
+    if (waitHook)
+    {
+        waitHook();
+    }
+
     if (timeout.has_value())
     {
+        std::lock_guard<std::mutex> ilg(m_instanceMutex);
         m_waitTimeout = *timeout;
+    }
+    else if (s_waitBlocksUntilExit.load(std::memory_order_relaxed))
+    {
+        // Poll under the instance lock so we observe the m_isAlive write that Stop()/Kill()
+        // make under the same lock. Sleep without holding the lock to let exit happen.
+        while (true)
+        {
+            {
+                std::lock_guard<std::mutex> ilg(m_instanceMutex);
+                if (!m_isAlive)
+                {
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 }
 
-std::optional<std::chrono::milliseconds> MockChildProcess::GetWaitTimeout()
+void MockChildProcess::SetPid(pid_t pid)
 {
-    return m_waitTimeout;
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    s_pendingPid = pid;
 }
 
 void MockChildProcess::SimulateExit(int exitCode, std::optional<int> signal)
 {
-    m_isAlive  = false;
-    m_exitCode = exitCode;
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    assert(s_instances.size() == 1 && "MockChildProcess::SimulateExit requires exactly one live mock instance");
+    if (s_instances.empty())
+    {
+        return;
+    }
+    auto *inst = s_instances.back();
+    std::lock_guard<std::mutex> ilg(inst->m_instanceMutex);
+    inst->m_isAlive  = false;
+    inst->m_exitCode = exitCode;
     if (signal.has_value())
     {
-        m_receivedSignal = *signal;
+        inst->m_receivedSignal = *signal;
     }
 }
 
 void MockChildProcess::WriteToStdout(std::string const &line)
 {
-    m_stdOut->Write(line);
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    assert(s_instances.size() == 1 && "MockChildProcess::WriteToStdout requires exactly one live mock instance");
+    if (s_instances.empty())
+    {
+        return;
+    }
+    auto *inst = s_instances.back();
+    // m_stdOut is set in the constructor and not reassigned; StdLines is internally
+    // synchronized, so no instance lock is required for the Write itself.
+    inst->m_stdOut->Write(line);
 }
 
 void MockChildProcess::WriteToStderr(std::string const &line)
 {
-    m_stdErr->Write(line);
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    assert(s_instances.size() == 1 && "MockChildProcess::WriteToStderr requires exactly one live mock instance");
+    if (s_instances.empty())
+    {
+        return;
+    }
+    auto *inst = s_instances.back();
+    inst->m_stdErr->Write(line);
 }
 
 void MockChildProcess::WriteToDataChannel(std::string const &data)
 {
-    if (m_spawnParams.dataChannelFd.has_value())
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    assert(s_instances.size() == 1 && "MockChildProcess::WriteToDataChannel requires exactly one live mock instance");
+    if (s_instances.empty())
     {
-        auto it = m_framedDataChannels.find(*m_spawnParams.dataChannelFd);
-        if (it == m_framedDataChannels.end())
+        return;
+    }
+    auto *inst = s_instances.back();
+    std::lock_guard<std::mutex> ilg(inst->m_instanceMutex);
+    if (inst->m_spawnParams.dataChannelFd.has_value())
+    {
+        auto const it = inst->m_framedDataChannels.find(*inst->m_spawnParams.dataChannelFd);
+        if (it == inst->m_framedDataChannels.end())
         {
             return;
         }
-        // Convert string to a byte span and write to the channel. Prefix the
-        // data with a 4 byte length of the data to be written. This constitutes
-        // a single frame.
+        // Prefix the data with a 4 byte length to form a single frame.
         std::uint32_t length = data.length();
         it->second->Write({ reinterpret_cast<std::byte const *>(&length), sizeof(length) });
         it->second->Write({ reinterpret_cast<std::byte const *>(data.data()), data.length() });
     }
 }
 
+void MockChildProcess::CloseAllPipes()
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    for (auto *inst : s_instances)
+    {
+        std::lock_guard<std::mutex> ilg(inst->m_instanceMutex);
+        if (inst->m_stdOut)
+        {
+            inst->m_stdOut->Close();
+        }
+        if (inst->m_stdErr)
+        {
+            inst->m_stdErr->Close();
+        }
+        for (auto &[_, channel] : inst->m_framedDataChannels)
+        {
+            channel->Close();
+        }
+    }
+}
+
 std::optional<std::chrono::milliseconds> MockChildProcess::GetChannelTimeoutDuration(int fd)
 {
-    auto it = m_channelTimeouts.find(fd);
-    if (it == m_channelTimeouts.end())
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    assert(s_instances.size() == 1
+           && "MockChildProcess::GetChannelTimeoutDuration requires exactly one live mock instance");
+    if (s_instances.empty())
+    {
+        return std::nullopt;
+    }
+    auto *inst = s_instances.back();
+    std::lock_guard<std::mutex> ilg(inst->m_instanceMutex);
+    auto const it = inst->m_channelTimeouts.find(fd);
+    if (it == inst->m_channelTimeouts.end())
     {
         return std::nullopt;
     }
@@ -272,50 +465,121 @@ std::optional<std::chrono::milliseconds> MockChildProcess::GetChannelTimeoutDura
 
 bool MockChildProcess::TriggerChannelTimeout(int fd)
 {
-    auto it = m_channelTimeouts.find(fd);
-    if (it == m_channelTimeouts.end() || !it->second.handler)
+    std::function<void()> handler;
+    {
+        std::lock_guard<std::mutex> lg(s_mockMutex);
+        assert(s_instances.size() == 1
+               && "MockChildProcess::TriggerChannelTimeout requires exactly one live mock instance");
+        if (s_instances.empty())
+        {
+            return false;
+        }
+        auto *inst = s_instances.back();
+        std::lock_guard<std::mutex> ilg(inst->m_instanceMutex);
+        auto const it = inst->m_channelTimeouts.find(fd);
+        if (it == inst->m_channelTimeouts.end() || !it->second.handler)
+        {
+            return false;
+        }
+        handler = it->second.handler;
+    }
+    if (!handler)
     {
         return false;
     }
-    it->second.handler();
+    handler();
     return true;
 }
 
 MockChildProcess::SpawnParams MockChildProcess::GetSpawnParams()
 {
-    return m_spawnParams;
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    assert(s_instances.size() == 1 && "MockChildProcess::GetSpawnParams requires exactly one live mock instance");
+    if (s_instances.empty())
+    {
+        return SpawnParams {};
+    }
+    auto *inst = s_instances.back();
+    std::lock_guard<std::mutex> ilg(inst->m_instanceMutex);
+    return inst->m_spawnParams;
 }
 
-void MockChildProcess::CloseAllPipes()
+std::optional<std::chrono::milliseconds> MockChildProcess::GetWaitTimeout()
 {
-    m_stdOut->Close();
-    m_stdErr->Close();
-    for (auto &[_, channel] : m_framedDataChannels)
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    assert(s_instances.size() == 1 && "MockChildProcess::GetWaitTimeout requires exactly one live mock instance");
+    if (s_instances.empty())
     {
-        channel->Close();
+        return std::nullopt;
     }
+    auto *inst = s_instances.back();
+    std::lock_guard<std::mutex> ilg(inst->m_instanceMutex);
+    return inst->m_waitTimeout;
+}
+
+IoContext *MockChildProcess::GetLastCreateIoContext()
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    return s_lastCreateIoContext;
+}
+
+std::uint64_t MockChildProcess::GetLastCreateIoContextToken()
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    return s_lastCreateIoContextToken;
+}
+
+void MockChildProcess::SetCreateHook(Hook hook)
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    s_createHook = std::move(hook);
+}
+
+void MockChildProcess::SetIsAliveHook(Hook hook)
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    s_isAliveHook = std::move(hook);
+}
+
+void MockChildProcess::SetWaitHook(Hook hook)
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    s_waitHook = std::move(hook);
+}
+
+void MockChildProcess::SetStopHook(Hook hook)
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    s_stopHook = std::move(hook);
+}
+
+void MockChildProcess::SetKillHook(Hook hook)
+{
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    s_killHook = std::move(hook);
+}
+
+void MockChildProcess::SetWaitBlocksUntilExit(bool enabled)
+{
+    s_waitBlocksUntilExit.store(enabled, std::memory_order_relaxed);
+}
+
+int MockChildProcess::GetKillCallCount()
+{
+    return s_killCallCount.load(std::memory_order_relaxed);
 }
 
 void MockChildProcess::Reset()
 {
-    m_stdOut.reset(new DcgmNs::Common::Subprocess::StdLines());
-    m_stdErr.reset(new DcgmNs::Common::Subprocess::StdLines());
-    m_framedDataChannels.clear();
-    m_channelTimeouts.clear();
-    m_isAlive        = false;
-    m_exitCode       = std::nullopt;
-    m_receivedSignal = std::nullopt;
-    m_pid            = std::nullopt;
-    m_waitTimeout    = std::nullopt;
-    m_spawnParams    = SpawnParams();
-}
-
-void MockChildProcess::SetPid(pid_t pid)
-{
-    m_pid = pid;
-}
-
-MockChildProcess::~MockChildProcess()
-{
-    log_info("MockChildProcess destructor called");
+    std::lock_guard<std::mutex> lg(s_mockMutex);
+    s_pendingPid               = std::nullopt;
+    s_lastCreateIoContext      = nullptr;
+    s_lastCreateIoContextToken = 0;
+    s_createHook               = nullptr;
+    s_isAliveHook              = nullptr;
+    s_waitHook                 = nullptr;
+    s_stopHook                 = nullptr;
+    s_killHook                 = nullptr;
+    s_waitBlocksUntilExit.store(false, std::memory_order_relaxed);
+    s_killCallCount.store(0, std::memory_order_relaxed);
 }

@@ -47,13 +47,18 @@ cudaError_t MockCudaOps::cudaDeviceGetByPCIBusId(int *, const char *)
     return cudaDeviceGetByPCIBusIdResult;
 }
 
-cudaError_t MockCudaOps::cudaDeviceCanAccessPeer(int *canAccess, int, int)
+cudaError_t MockCudaOps::cudaDeviceCanAccessPeer(int *canAccess, int devId, int peerId)
 {
     ++cudaDeviceCanAccessPeerCallCount;
 
     if (canAccess == nullptr)
     {
         return cudaErrorInvalidValue;
+    }
+
+    if (cudaDeviceCanAccessPeerHandler)
+    {
+        return cudaDeviceCanAccessPeerHandler(canAccess, devId, peerId);
     }
 
     *canAccess = cudaDeviceCanAccessPeerValue;
@@ -251,8 +256,18 @@ cudaError_t MockCudaOps::cudaMemGetInfo(size_t *free, size_t *total)
     return cudaSuccess;
 }
 
-cudaError_t MockCudaOps::cudaEventCreate(cudaEvent_t *)
+cudaError_t MockCudaOps::cudaEventCreate(cudaEvent_t *event)
 {
+    if (event == nullptr)
+    {
+        return cudaErrorInvalidValue;
+    }
+
+    if (cudaEventCreateResult == cudaSuccess)
+    {
+        *event = reinterpret_cast<cudaEvent_t>(static_cast<std::uintptr_t>(1));
+    }
+
     return cudaEventCreateResult;
 }
 
@@ -268,8 +283,8 @@ cudaError_t MockCudaOps::cudaEventElapsedTime(float *ms, cudaEvent_t, cudaEvent_
         return cudaErrorInvalidValue;
     }
 
-    *ms = 0.0F;
-    return cudaSuccess;
+    *ms = cudaEventElapsedTimeValue;
+    return cudaEventElapsedTimeResult;
 }
 
 cudaError_t MockCudaOps::cudaEventDestroy(cudaEvent_t)
@@ -334,7 +349,7 @@ CUresult MockCudaOps::cuMemGetInfo_v2(size_t *free, size_t *total)
     return CUDA_SUCCESS;
 }
 
-CUresult MockCudaOps::cuMemAlloc_v2(CUdeviceptr_v2 *dptr, size_t)
+CUresult MockCudaOps::cuMemAlloc_v2(CUdeviceptr_v2 *dptr, size_t size)
 {
     if (dptr == nullptr)
     {
@@ -346,7 +361,17 @@ CUresult MockCudaOps::cuMemAlloc_v2(CUdeviceptr_v2 *dptr, size_t)
         return cuMemAllocResult;
     }
 
-    *dptr = static_cast<CUdeviceptr_v2>(0x7000);
+    if (cuMemAllocationBudget && size > *cuMemAllocationBudget)
+    {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    *dptr = cuMemAllocationBudget ? cuMemNextPointer : static_cast<CUdeviceptr_v2>(0x7000);
+    if (cuMemAllocationBudget)
+    {
+        cuMemAllocations.emplace(*dptr, size);
+        cuMemNextPointer += std::max(size, size_t { 1 });
+        *cuMemAllocationBudget -= size;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -372,8 +397,18 @@ CUresult MockCudaOps::cuMemAllocHost_v2(void **pp, size_t bytesize)
     return CUDA_SUCCESS;
 }
 
-CUresult MockCudaOps::cuMemFree_v2(CUdeviceptr_v2)
+CUresult MockCudaOps::cuMemFree_v2(CUdeviceptr_v2 dptr)
 {
+    if (cuMemAllocationBudget)
+    {
+        auto const allocation = cuMemAllocations.extract(dptr);
+        if (allocation.empty())
+        {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        *cuMemAllocationBudget += allocation.mapped();
+        ++cuMemFreeCount;
+    }
     return CUDA_SUCCESS;
 }
 

@@ -1,3 +1,9 @@
 # The dependency graph is transitioning from syn 2 to syn 3. Both versions are
 # required until all proc-macro dependencies support syn 3.
 allowed-duplicate-crates = ["syn"]
+
+# Relax test-specific lints
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true

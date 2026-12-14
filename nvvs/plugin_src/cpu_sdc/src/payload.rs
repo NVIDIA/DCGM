@@ -90,7 +90,9 @@ pub struct VersionPayload {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ProtocolMessage {
+    /// Reports the version of the SDC binary.
     Version(VersionPayload),
+    /// Reports the result of an SDC test.
     TestResult(TestResultPayload),
 }
 

@@ -69,6 +69,19 @@ public:
      */
     virtual std::expected<void, dcgmReturn_t> ConstructMpiCommand(void const *params) = 0;
 
+    /**
+     * Prepare the workload file that every node must hold before the MPI launch.
+     *
+     * Must be called before ConstructMpiCommand with the same @p params. The command constructed
+     * afterwards refers to the returned file name.
+     *
+     * @param[in] params Run parameters.
+     * @return The workload to distribute, or std::nullopt when this test needs no workload file.
+     * @return `DCGM_ST_BADPARAM` when the parameters cannot form a valid workload.
+     */
+    virtual std::expected<std::optional<MnDiagWorkload>, dcgmReturn_t> PrepareWorkload(dcgmRunMnDiag_t const &params)
+        = 0;
+
     /** Execute a manager-coordinated batch. */
     virtual std::expected<void, dcgmReturn_t> RunBatch(dcgmRunMnDiag_t const &params,
                                                        nodeInfoMap_t const &nodeInfo,
@@ -76,9 +89,14 @@ public:
                                                        std::chrono::milliseconds timeout) = 0;
 
     /**
-     * @brief Launch the MPI process
+     * Launch the MPI process.
      *
-     * @return dcgmReturn_t DCGM_ST_OK if successful
+     * Launch success commits after output redirection completes.
+     *
+     * @return `DCGM_ST_OK` when no cancellation was requested before launch success commits.
+     * @return `DCGM_ST_CHILD_SIGNAL_RECEIVED` when cancellation was requested before launch success commits and any
+     * child spawned before cancellation was signaled successfully.
+     * @return A launch, output-redirection, or child-process error otherwise.
      */
     virtual dcgmReturn_t LaunchMpiProcess() = 0;
 
@@ -124,6 +142,15 @@ public:
     virtual dcgmReturn_t StopMpiProcess() = 0;
 
     /**
+     * Request that the MPI process stop without destroying its child-process handle.
+     *
+     * @return `DCGM_ST_OK` when no process is active or the stop signal was sent.
+     * @return A child-process error when the stop signal could not be sent.
+     * @note Implementations must be thread-safe with respect to process launch and destruction.
+     */
+    [[nodiscard]] virtual dcgmReturn_t RequestStopMpiProcess() = 0;
+
+    /**
      * @brief Populate the response structure with the MPI process output
      *
      * @param responseStruct The response structure to populate
@@ -132,7 +159,7 @@ public:
     virtual dcgmReturn_t PopulateResponse(void *responseStruct, nodeInfoMap_t const &nodeInfo) = 0;
 
     /**
-     * @brief Get the total process execution time (test run time + startup latency).
+     * @brief Get the test run time (time_to_run), excluding the startup allowance.
      *
      * Scans testParms for "<GetTestPrefix()>time_to_run=<N>" and returns the
      * parsed and validated value. Falls back to the default run time
@@ -144,6 +171,15 @@ public:
      */
     virtual std::expected<std::chrono::milliseconds, dcgmReturn_t> GetTestRunTime(dcgmRunMnDiag_t const &params) const
         = 0;
+
+    /**
+     * Get the time allowed between process start and the start of time_to_run.
+     *
+     * Every node adds this to time_to_run to form its process execution timeout.
+     *
+     * @return The startup allowance for this test.
+     */
+    [[nodiscard]] virtual std::chrono::seconds GetStartupAllowance() const noexcept = 0;
 
     /**
      * @brief Get the path to the test binary

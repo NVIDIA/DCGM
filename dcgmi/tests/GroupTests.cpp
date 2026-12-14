@@ -55,7 +55,7 @@ using TestGroupDeleteFrom = TestCommandWithHandle<GroupDeleteFrom>;
 struct GroupTestFixture
 {
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps { &mockDcgmOps };
+    DcgmNs::DcgmOpsAnyRef dcgmOps { mockDcgmOps };
 };
 } //namespace
 

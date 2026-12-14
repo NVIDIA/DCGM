@@ -52,7 +52,7 @@ void GetP2PError(timelib64_t const &startTime,
                  unsigned int const &gpuId,
                  dcgmError_t &memoryError,
                  dcgmError_t &writerError,
-                 DcgmNs::DcgmOpsAnyPtr dcgmOps,
+                 DcgmNs::DcgmOpsAnyRef dcgmOps,
                  dcgmHandle_t handle);
 
 class Brokenp2p
@@ -71,9 +71,9 @@ public:
     Brokenp2p(BusGrind *bg,
               std::vector<PluginDevice *> &gpus,
               size_t size,
-              DcgmNs::DcgmOpsAnyPtr dcgmOps,
+              DcgmNs::DcgmOpsAnyRef dcgmOps,
               dcgmHandle_t handle,
-              CudaOpsAnyPtr cudaOps);
+              CudaOpsAnyRef cudaOps);
 
     /*****************************************************************************/
     /*
@@ -137,9 +137,9 @@ private:
     BusGrind *m_bg;
     std::vector<PluginDevice *> m_gpus;
     size_t m_size;
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; //!< DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; //!< DCGM API interface.
     dcgmHandle_t m_handle;           //!< DCGM connection handle.
-    CudaOpsAnyPtr m_cudaOps;         //!< CUDA API interface.
+    CudaOpsAnyRef m_cudaOps;         //!< CUDA API interface.
     CUfunction m_func;
 };
 

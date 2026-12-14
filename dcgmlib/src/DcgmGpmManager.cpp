@@ -225,8 +225,8 @@ dcgmReturn_t DcgmGpmManagerEntity::GetLatestSample(NvmlTaskRunner &nvmlDriver,
         case DCGM_FE_LINK:
         {
             // Canonical NVLink byte fields overload their GPU metadata contract for LINK entities.
-            if (fieldMeta->entityLevel != DCGM_FE_LINK && fieldId != DCGM_FI_PROF_NVLINK_TX_BYTES
-                && fieldId != DCGM_FI_PROF_NVLINK_RX_BYTES)
+            if (fieldMeta->entityLevel != DCGM_FE_LINK && fieldId != DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND
+                && fieldId != DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND)
             {
                 return DCGM_ST_NO_DATA;
             }

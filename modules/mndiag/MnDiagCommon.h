@@ -42,14 +42,22 @@ typedef struct
         std::string uuid {};   //!< GPU UUID.
     };
 
-    std::string dcgmVersion {};   //!< DCGM version reported by the host.
-    std::string driverVersion {}; //!< NVIDIA driver version reported by the host.
-    std::vector<GpuInfo> gpus {}; //!< Active GPUs reported by the host.
-    std::string mpiNodeName {};   //!< Node identifier stored in Open MPI rank assignments.
+    std::string dcgmVersion {};      //!< DCGM version reported by the host.
+    std::string driverVersion {};    //!< NVIDIA driver version reported by the host.
+    std::vector<GpuInfo> gpus {};    //!< Active GPUs reported by the host.
+    std::string mpiNodeName {};      //!< Node identifier stored in Open MPI rank assignments.
+    std::string reportedHostname {}; //!< Name the host returned for itself from GetNodeInfo.
 } nodeInfo_t;
 
 /** Map from hostname (or IP) to per-host version metadata. */
 typedef std::unordered_map<std::string, nodeInfo_t> nodeInfoMap_t;
+
+/** Workload file that every node must hold at the same absolute path before the MPI launch. */
+struct MnDiagWorkload
+{
+    std::string fileName; //!< Bare file name inside /tmp.
+    std::string content;  //!< File contents.
+};
 
 /** Validate that hostList and runValue are non-empty; throws on failure.
  *
@@ -80,36 +88,59 @@ std::expected<std::filesystem::path, std::system_error> GetExecutablePath();
 
 /** Construct the path to an mndiag binary compatible with the CUDA driver version.
  *
- * @param[in] binaryName The binary filename to append to the selected CUDA plugin directory.
- * @param[in] cudaVersion The CUDA driver version encoded as reported by NVML.
+ * For a production installation the resolved path is
+ * `{prefix}/{cudaPathPrefix}/cuda{N}/{binaryName}` where `{prefix}` is
+ * `DCGM_INSTALL_LIBEXECDIR/DCGM_PACKAGE_NAME`. When @p cudaPathPrefix is
+ * empty the `{cudaPathPrefix}/` segment is omitted.
+ *
+ * For a non-production (test/development) build:
+ * - When @p cudaPathPrefix is non-empty (the default), the configured
+ *   `DCGM_TEST_PLUGINS_DIR` is used as-is, followed by `cuda{N}/{binaryName}`.
+ * - When @p cudaPathPrefix is empty, the parent of `DCGM_TEST_PLUGINS_DIR`
+ *   is used, followed by `cuda{N}/{binaryName}`.
+ *
+ * @param[in] binaryName      The binary path relative to `cuda{N}/` (e.g. `"mnubergemm"` or `"bin/ubergemm2"`).
+ * @param[in] cudaVersion     The CUDA driver version encoded as reported by NVML.
+ * @param[in] cudaPathPrefix  Subdirectory between the production install base and `cuda{N}/` (default `"plugins"`).
+ *                            For non-production builds the configured `DCGM_TEST_PLUGINS_DIR` is used directly when
+ *                            this is non-empty. Pass an empty view to place `cuda{N}/` under the parent of
+ *                            `DCGM_TEST_PLUGINS_DIR`.
  * @return The binary path on success. Returns an unexpected `std::system_error` with `ENOENT` when no compatible
  *         CUDA version exists, or the error from resolving the current executable path.
  */
-std::expected<std::string, std::system_error> GetTestBinaryPath(std::string_view binaryName, int cudaVersion);
+std::expected<std::string, std::system_error> GetTestBinaryPath(std::string_view binaryName,
+                                                                int cudaVersion,
+                                                                std::string_view cudaPathPrefix = "plugins");
 
 /** Resolve the default path for an mndiag test binary for a CUDA driver version.
  *
- * @param[in] testName Human-readable test name for log messages.
- * @param[in] binaryName Default binary filename.
- * @param[in] cudaVersion The CUDA driver version encoded as reported by NVML.
+ * @param[in] testName        Human-readable test name for log messages.
+ * @param[in] binaryName      Binary path relative to `cuda{N}/`.
+ * @param[in] cudaVersion     The CUDA driver version encoded as reported by NVML.
+ * @param[in] cudaPathPrefix  Subdirectory between the install base and `cuda{N}/` (default `"plugins"`).
  * @return The resolved binary path on success, or `DCGM_ST_NO_DATA` when a compatible path cannot be resolved.
  */
-DcgmResult<std::string> InferTestDefaultPath(std::string_view testName, std::string_view binaryName, int cudaVersion);
+DcgmResult<std::string> InferTestDefaultPath(std::string_view testName,
+                                             std::string_view binaryName,
+                                             int cudaVersion,
+                                             std::string_view cudaPathPrefix = "plugins");
 
 /**
  * Resolve a test binary path by checking an environment variable override first,
  * then falling back to the default path derived from the CUDA version.
  *
- * @param[in] testName     Human-readable test name for log messages (e.g. "nvloom").
- * @param[in] envVarName   Environment variable that may override the binary path.
- * @param[in] binaryName   Default binary filename (e.g. "nvloom_cli").
- * @param[in] cudaVersion  CUDA driver version used to select the cuda plugin directory.
+ * @param[in] testName        Human-readable test name for log messages (e.g. "nvloom").
+ * @param[in] envVarName      Environment variable that may override the binary path.
+ * @param[in] binaryName      Binary path relative to `cuda{N}/` (e.g. "nvloom_cli" or "bin/ubergemm2").
+ * @param[in] cudaVersion     CUDA driver version used to select the cuda directory.
+ * @param[in] cudaPathPrefix  Subdirectory between the install base and `cuda{N}/` (default `"plugins"`).
  * @return The resolved binary path on success, or a dcgmReturn_t error code.
  */
 DcgmResult<std::string> ResolveTestBinaryPath(std::string_view testName,
                                               std::string_view envVarName,
                                               std::string_view binaryName,
-                                              int cudaVersion);
+                                              int cudaVersion,
+                                              std::string_view cudaPathPrefix = "plugins");
 
 /** Determine whether mnnvbandwidth was requested in all-GPU pair mode.
  *

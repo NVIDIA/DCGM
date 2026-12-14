@@ -96,6 +96,11 @@ target_link_libraries(testplugin_incomplete
 
 target_sources(testplugin_incomplete PRIVATE fake_plugin_incomplete.cpp)
 
+target_compile_definitions(nvvscoretests
+    PRIVATE
+        DEFAULT_THRESHOLDS_YAML_DIR="${CMAKE_BINARY_DIR}/common/ErrorThresholds"
+)
+
 if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     catch_discover_tests(nvvscoretests
         PROPERTIES SKIP_REGULAR_EXPRESSION "[1-9][0-9]* skipped"

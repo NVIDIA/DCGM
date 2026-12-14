@@ -21,14 +21,14 @@
 
 #include <fmt/format.h>
 
-CudaCommon::CudaCommon(CudaOpsAnyPtr cudaOps)
+CudaCommon::CudaCommon(CudaOpsAnyRef const &cudaOps)
     : m_cudaOps(cudaOps)
 {}
 
 std::string CudaCommon::AppendCudaDriverError(const std::string &error, CUresult cuRes) const
 {
     const char *cudaErrorStr = nullptr;
-    m_cudaOps->cuGetErrorString(cuRes, &cudaErrorStr);
+    m_cudaOps.cuGetErrorString(cuRes, &cudaErrorStr);
 
     if (cudaErrorStr != nullptr)
     {
@@ -122,7 +122,7 @@ std::string CudaCommon::AddCudaError(Plugin *p,
                                      size_t bytes,
                                      bool isGpuSpecific) const
 {
-    return AddAPIError(p, testName, callName, m_cudaOps->cudaGetErrorString(cuSt), gpuId, bytes, isGpuSpecific);
+    return AddAPIError(p, testName, callName, m_cudaOps.cudaGetErrorString(cuSt), gpuId, bytes, isGpuSpecific);
 }
 
 /*****************************************************************************/
@@ -154,7 +154,7 @@ std::string CudaCommon::AddCudaError(Plugin *p,
                                      bool isGpuSpecific) const
 {
     const char *errorText = nullptr;
-    m_cudaOps->cuGetErrorString(cuSt, &errorText);
+    m_cudaOps.cuGetErrorString(cuSt, &errorText);
 
     std::string errorBuf;
     if (errorText == nullptr)

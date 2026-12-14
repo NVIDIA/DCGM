@@ -23,13 +23,18 @@
 #include <DcgmStringHelpers.h>
 #include <DcgmUtilities.h>
 #include <EntityListHelpers.h>
+#include <TimeLib.hpp>
 #include <dcgm_fields.h>
 #include <dcgm_structs_internal.h>
 #include <dcgm_test_apis.h>
 
+#include <json/json.h>
+
 #include <cerrno>
 #include <cstring>
 #include <memory>
+#include <set>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -69,7 +74,9 @@ DeviceMonitor::DeviceMonitor(std::string hostname,
                              std::chrono::milliseconds updateDelay,
                              int numOfIterations,
                              bool listOptionMentioned,
-                             DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                             bool summaryMode,
+                             bool jsonOutput,
+                             DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , m_requestedEntityIds(std::move(requestedEntityIds))
     , m_groupIdStr(std::move(grpIdStr))
@@ -80,6 +87,8 @@ DeviceMonitor::DeviceMonitor(std::string hostname,
     , m_myGroupId(0)
     , m_fieldGroupId(0)
     , m_list(listOptionMentioned)
+    , m_summary(summaryMode)
+    , m_json(jsonOutput)
     , m_widthArray()
 {
     gDeviceMonitorShouldStop = false;
@@ -90,21 +99,21 @@ DeviceMonitor::DeviceMonitor(std::string hostname,
 /**
  * @brief Populates fields details.
  *
- * Information like Long/Short names preserved for future usage.
+ * Field names and IDs are used by the list option.
  * @note This function assumes that the \c DcgmFieldInit() was already called.
  *
  * @sa \c DcgmFieldInit()
  */
 void DeviceMonitor::PopulateFieldDetails()
 {
-    for (unsigned short fieldId = 0; fieldId < DCGM_FI_MAX_FIELDS; fieldId++)
+    for (unsigned short fieldId = 0; fieldId < DCGM_FI_SYSTEM_FIELD_MAX_IDS; fieldId++)
     {
         auto const *dcgmFormat_s = DcgmFieldGetById(fieldId);
         if (dcgmFormat_s == nullptr)
         {
             continue;
         }
-        m_fieldDetails.emplace_back(dcgmFormat_s->tag, dcgmFormat_s->valueFormat->shortName, fieldId);
+        m_fieldDetails.emplace_back(dcgmFormat_s->tag, fieldId);
     }
 }
 
@@ -148,11 +157,10 @@ struct fmt::formatter<FixedSizeString> : fmt::formatter<std::string_view>
 struct TableDimensions
 {
     std::uint16_t longNameWidth;
-    std::uint16_t shortNameWidth;
     std::uint16_t fieldIdWidth;
     [[nodiscard]] constexpr inline std::uint16_t GetWidth() const noexcept
     {
-        return longNameWidth + shortNameWidth + fieldIdWidth;
+        return longNameWidth + 1 + fieldIdWidth;
     }
 };
 
@@ -160,32 +168,28 @@ static inline void PrintFieldsDetailHeader(TableDimensions const &dims)
 {
     /* Outputs:
      * __________________________________________
-     * Long Name          Short Name   Field ID
+     * Long Name                       Field ID
      * __________________________________________
      */
     using namespace fmt::literals;
     fmt::print("{0:_<{width}}\n"
-               "{long:<{longSize}}{short:<{shortSize}}{fieldId:<{fieldIdSize}}\n"
+               "{long:<{longSize}} {fieldId:<{fieldIdSize}}\n"
                "{0:_<{width}}\n",
                "",
                "width"_a       = dims.GetWidth(),
                "long"_a        = "Long Name",
-               "short"_a       = "Short Name",
                "fieldId"_a     = "Field ID",
                "longSize"_a    = dims.longNameWidth,
-               "shortSize"_a   = dims.shortNameWidth,
                "fieldIdSize"_a = dims.fieldIdWidth);
 }
 
 static inline void PrintFieldDetails(TableDimensions const &dims, FieldDetails const &value)
 {
     using namespace fmt::literals;
-    fmt::print("{long:<{longSize}s} {short:<{shortSize}s}{fieldId:>d}\n",
-               "long"_a      = FixedSizeString { value.m_longName, dims.longNameWidth },
-               "longSize"_a  = dims.longNameWidth,
-               "short"_a     = value.m_shortName,
-               "shortSize"_a = dims.shortNameWidth,
-               "fieldId"_a   = value.m_fieldId);
+    fmt::print("{long:<{longSize}s} {fieldId:>d}\n",
+               "long"_a     = FixedSizeString { value.m_longName, dims.longNameWidth },
+               "longSize"_a = dims.longNameWidth,
+               "fieldId"_a  = value.m_fieldId);
 }
 
 void DeviceMonitor::DisplayFieldDetails()
@@ -193,7 +197,7 @@ void DeviceMonitor::DisplayFieldDetails()
     using namespace DcgmNs::Terminal;
     auto termSize        = GetTermDimensions().value_or(TermDimensions {});
     auto const width     = std::min<std::uint16_t>(120, termSize.cols);
-    auto const tableDims = TableDimensions { std::max<std::uint16_t>(20, width - 30), 20, 10 };
+    auto const tableDims = TableDimensions { static_cast<std::uint16_t>(std::max(20, width - 11)), 10 };
 
     PrintFieldsDetailHeader(tableDims);
     for (auto const &fieldDetail : m_fieldDetails)
@@ -212,7 +216,185 @@ dcgmReturn_t DeviceMonitor::DoExecuteConnected()
         return DCGM_ST_OK;
     }
 
+    if (m_summary)
+    {
+        return DisplayXidSummary();
+    }
+
     return CreateFieldGroupAndGpuGroup();
+}
+
+dcgmReturn_t DeviceMonitor::DisplayXidSummary()
+{
+    auto result = ValidateOrCreateEntityGroup();
+    if (result != DCGM_ST_OK)
+    {
+        return result;
+    }
+
+    dcgmGroupInfo_t groupInfo {};
+    result = GetSortedEntities(groupInfo);
+    if (result != DCGM_ST_OK)
+    {
+        return result;
+    }
+
+    for (unsigned int entityIndex = 0; entityIndex < groupInfo.count; ++entityIndex)
+    {
+        auto const &entity = groupInfo.entityList[entityIndex];
+        if (entity.entityGroupId != DCGM_FE_GPU)
+        {
+            SHOW_AND_LOG_ERROR << fmt::format("XID summary only supports GPU entities. Entity group {} was requested.",
+                                              entity.entityGroupId);
+            return DCGM_ST_BADPARAM;
+        }
+    }
+
+    Json::Value jsonRoot;
+    jsonRoot["field_id"]       = DCGM_FI_DEV_XID_ERROR;
+    jsonRoot["timestamp_unit"] = "microseconds_since_unix_epoch";
+    jsonRoot["gpus"]           = Json::arrayValue;
+    std::string textSummary;
+
+    for (unsigned int entityIndex = 0; entityIndex < groupInfo.count; ++entityIndex)
+    {
+        auto const &entity = groupInfo.entityList[entityIndex];
+        Json::Value jsonGpu;
+        jsonGpu["gpu_id"]  = entity.entityId;
+        jsonGpu["samples"] = Json::arrayValue;
+
+        constexpr int c_xidHistoryPageSize = 64;
+        std::vector<dcgmFieldValue_v1> values;
+        std::array<dcgmFieldValue_v1, c_xidHistoryPageSize> page {};
+        long long startTimestamp = 0;
+        while (true)
+        {
+            int count = static_cast<int>(page.size());
+            result    = m_dcgmOps.dcgmGetMultipleValuesForField(m_dcgmHandle,
+                                                                static_cast<int>(entity.entityId),
+                                                                DCGM_FI_DEV_XID_ERROR,
+                                                                &count,
+                                                                startTimestamp,
+                                                                0,
+                                                                DCGM_ORDER_ASCENDING,
+                                                                page.data());
+            if (result != DCGM_ST_OK)
+            {
+                break;
+            }
+
+            values.insert(values.end(), page.begin(), page.begin() + count);
+            if (count < static_cast<int>(page.size()) || page[count - 1].ts == LLONG_MAX)
+            {
+                break;
+            }
+
+            startTimestamp = page[count - 1].ts + 1;
+        }
+
+        if (result != DCGM_ST_OK && result != DCGM_ST_NO_DATA && result != DCGM_ST_NOT_WATCHED)
+        {
+            SHOW_AND_LOG_ERROR << fmt::format("Unable to retrieve cached XID samples for GPU {}. Error: {}: {}",
+                                              entity.entityId,
+                                              result,
+                                              errorString(result));
+            return result;
+        }
+
+        dcgmReturn_t noDataStatus = result == DCGM_ST_NOT_WATCHED ? DCGM_ST_NOT_WATCHED : DCGM_ST_NO_DATA;
+        std::vector<dcgmFieldValue_v1> validValues;
+        std::set<long long> uniqueXids;
+        for (auto const &value : values)
+        {
+            if (value.status != DCGM_ST_OK || DCGM_INT64_IS_BLANK(value.value.i64))
+            {
+                if (value.status == DCGM_ST_NOT_WATCHED)
+                {
+                    noDataStatus = DCGM_ST_NOT_WATCHED;
+                }
+                continue;
+            }
+
+            validValues.push_back(value);
+            uniqueXids.insert(value.value.i64);
+        }
+
+        if (validValues.empty())
+        {
+            bool const isNotWatched = noDataStatus == DCGM_ST_NOT_WATCHED;
+            auto const message = isNotWatched ? "The XID field is not being watched; no cached history is available."
+                                              : "No cached XID samples are available.";
+            if (m_json)
+            {
+                jsonGpu["status"]       = static_cast<Json::Int>(noDataStatus);
+                jsonGpu["message"]      = message;
+                jsonGpu["sample_count"] = 0;
+                jsonGpu["unique_xids"]  = Json::arrayValue;
+                jsonRoot["gpus"].append(std::move(jsonGpu));
+            }
+            else
+            {
+                textSummary
+                    += fmt::format("GPU {}: {}\nTotal samples: 0\nUnique XIDs: none\n", entity.entityId, message);
+            }
+            continue;
+        }
+
+        if (!m_json)
+        {
+            textSummary
+                += fmt::format("GPU {} XID history:\nTimestamp (usec since Unix epoch)  XID\n", entity.entityId);
+        }
+        for (auto const &value : validValues)
+        {
+            if (m_json)
+            {
+                Json::Value sample;
+                sample["timestamp"] = Json::Int64(value.ts);
+                sample["xid"]       = Json::Int64(value.value.i64);
+                jsonGpu["samples"].append(std::move(sample));
+            }
+            else
+            {
+                textSummary += fmt::format(
+                    "{} ({}) {}\n", value.ts, DcgmNs::Timelib::FormatTimestampIso(value.ts), value.value.i64);
+            }
+        }
+
+        if (m_json)
+        {
+            jsonGpu["status"]       = static_cast<Json::Int>(DCGM_ST_OK);
+            jsonGpu["sample_count"] = static_cast<Json::UInt64>(validValues.size());
+            jsonGpu["unique_xids"]  = Json::arrayValue;
+            for (auto const xid : uniqueXids)
+            {
+                jsonGpu["unique_xids"].append(Json::Int64(xid));
+            }
+            jsonRoot["gpus"].append(std::move(jsonGpu));
+        }
+        else
+        {
+            textSummary += fmt::format("Total samples: {}\nUnique XIDs:", validValues.size());
+            for (auto const xid : uniqueXids)
+            {
+                textSummary += fmt::format(" {}", xid);
+            }
+            textSummary += '\n';
+        }
+    }
+
+    if (m_json)
+    {
+        Json::StreamWriterBuilder builder;
+        builder["indentation"] = "  ";
+        fmt::print("{}\n", Json::writeString(builder, jsonRoot));
+    }
+    else
+    {
+        fmt::print("{}", textSummary);
+    }
+    fflush(stdout);
+    return DCGM_ST_OK;
 }
 
 /**
@@ -513,7 +695,7 @@ dcgmReturn_t DeviceMonitor::GetSortedEntities(dcgmGroupInfo_t &dcgmGroupInfo)
 
     dcgmGroupInfo.version = dcgmGroupInfo_version;
 
-    if (auto const ret = m_dcgmOps->dcgmGroupGetInfo(m_dcgmHandle, m_myGroupId, &dcgmGroupInfo); ret != DCGM_ST_OK)
+    if (auto const ret = m_dcgmOps.dcgmGroupGetInfo(m_dcgmHandle, m_myGroupId, &dcgmGroupInfo); ret != DCGM_ST_OK)
     {
         SHOW_AND_LOG_ERROR << fmt::format(
             "Unable to retrieve information about group. Error: {}: {}",
@@ -529,7 +711,7 @@ dcgmReturn_t DeviceMonitor::GetSortedEntities(dcgmGroupInfo_t &dcgmGroupInfo)
     if (HasGpuEntity(dcgmGroupInfo))
     {
         hierarchyV2.version = dcgmMigHierarchy_version2;
-        auto ret            = m_dcgmOps->dcgmGetGpuInstanceHierarchy(m_dcgmHandle, &hierarchyV2);
+        auto ret            = m_dcgmOps.dcgmGetGpuInstanceHierarchy(m_dcgmHandle, &hierarchyV2);
         if (ret != DCGM_ST_OK)
         {
             SHOW_AND_LOG_ERROR << fmt::format(
@@ -573,12 +755,12 @@ dcgmReturn_t DeviceMonitor::LockWatchAndUpdate()
 
     // set the watch on field group id for Group of gpus.
     dcgmReturn_t result
-        = m_dcgmOps->dcgmWatchFields(m_dcgmHandle,
-                                     m_myGroupId,
-                                     m_fieldGroupId,
-                                     std::chrono::duration_cast<std::chrono::microseconds>(m_delay).count(),
-                                     MAX_KEEP_AGE,
-                                     MAX_KEEP_SAMPLES);
+        = m_dcgmOps.dcgmWatchFields(m_dcgmHandle,
+                                    m_myGroupId,
+                                    m_fieldGroupId,
+                                    std::chrono::duration_cast<std::chrono::microseconds>(m_delay).count(),
+                                    MAX_KEEP_AGE,
+                                    MAX_KEEP_SAMPLES);
 
     // Check result to see if DCGM operation was successful.
     if (result != DCGM_ST_OK)
@@ -603,7 +785,7 @@ dcgmReturn_t DeviceMonitor::LockWatchAndUpdate()
         return result;
     }
 
-    m_dcgmOps->dcgmUpdateAllFields(m_dcgmHandle, 1);
+    m_dcgmOps.dcgmUpdateAllFields(m_dcgmHandle, 1);
 
     // Set the loop to running forever and set decrement check to false as there will be
     // no decrement in m_count when no m_count value is mentioned. Loop runs forever in default
@@ -629,7 +811,7 @@ dcgmReturn_t DeviceMonitor::LockWatchAndUpdate()
         // Otherwise, reallocation may happen in the libdcgm context using wrong memory allocator.
         entityStats.reserve(dcgmGroupInfo->count ? dcgmGroupInfo->count : DCGM_MAX_NUM_DEVICES);
 
-        result = m_dcgmOps->dcgmGetLatestValues_v2(
+        result = m_dcgmOps.dcgmGetLatestValues_v2(
             m_dcgmHandle, m_myGroupId, m_fieldGroupId, &ListFieldValues, &entityStats);
 
         // Check the result to see if our DCGM operation was successful.
@@ -731,7 +913,7 @@ void DeviceMonitor::SetHeaderForOutput(unsigned short fieldIds[], unsigned int c
     constexpr int firstFieldWidth = 14;
 
     /*
-     * #Entity sName   sName    sName
+     * #Entity fieldId fieldId fieldId
      * ID
      */
     fmt::format_to(std::back_inserter(headBuffer), "{:<{}}", "#Entity", firstFieldWidth + PADDING);
@@ -745,10 +927,7 @@ void DeviceMonitor::SetHeaderForOutput(unsigned short fieldIds[], unsigned int c
         auto const *valueFormat = fieldMeta ? fieldMeta->valueFormat : nullptr;
         auto const width        = (valueFormat ? valueFormat->width : 0U) + 6;
         m_widthArray[i + 1]     = width;
-        fmt::format_to(std::back_inserter(headBuffer),
-                       "{:<{}}",
-                       FixedSizeString { valueFormat ? valueFormat->shortName : "", width },
-                       width + PADDING);
+        fmt::format_to(std::back_inserter(headBuffer), "{:<{}}", fieldIds[i], width + PADDING);
         fmt::format_to(std::back_inserter(unitBuffer),
                        "{:<{}}",
                        FixedSizeString { valueFormat ? valueFormat->unit : "", width },
@@ -832,7 +1011,7 @@ dcgmReturn_t DeviceMonitor::ValidateOrCreateEntityGroup()
     std::unique_ptr<dcgmGroupInfo_t> dcgmGroupInfo = std::make_unique<dcgmGroupInfo_t>();
     dcgmGroupInfo->version                         = dcgmGroupInfo_version;
 
-    if (auto const ret = m_dcgmOps->dcgmGroupGetInfo(m_dcgmHandle, m_myGroupId, dcgmGroupInfo.get()); ret != DCGM_ST_OK)
+    if (auto const ret = m_dcgmOps.dcgmGroupGetInfo(m_dcgmHandle, m_myGroupId, dcgmGroupInfo.get()); ret != DCGM_ST_OK)
     {
         SHOW_AND_LOG_ERROR << fmt::format(
             "Enable to retrieve information about group. Error: {}: {}",
@@ -877,7 +1056,7 @@ dcgmReturn_t DeviceMonitor::ValidateOrCreateFieldGroup()
 
     fieldGroupInfo.fieldGroupId = static_cast<dcgmFieldGrp_t>(m_fieldGrpId_int);
 
-    if (auto const ret = m_dcgmOps->dcgmFieldGroupGetInfo(m_dcgmHandle, &fieldGroupInfo); ret != DCGM_ST_OK)
+    if (auto const ret = m_dcgmOps.dcgmFieldGroupGetInfo(m_dcgmHandle, &fieldGroupInfo); ret != DCGM_ST_OK)
     {
         SHOW_AND_LOG_ERROR << fmt::format(
             "Unable to retrieve information about field group {}. Error: {}: {}",

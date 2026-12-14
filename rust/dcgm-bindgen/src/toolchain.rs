@@ -14,6 +14,11 @@
  * limitations under the License.
  */
 
+//! Cross-compile toolchain discovery for bindgen build scripts.
+//!
+//! Reads `/opt/cross/<arch>/toolchain-gcc.cmake` (or `DCGM_BINDGEN_*` overrides) so
+//! bindgen uses the same sysroot and include paths as the C++ build.
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,9 +72,14 @@ pub const ENV_CXX_INCLUDE_DIRS: &str = "DCGM_BINDGEN_CXX_INCLUDE_DIRS";
 /// All four `DCGM_BINDGEN_*` env-var names, in display order.
 pub const ENV_VARS: [&str; 4] = [ENV_SYSROOT, ENV_TARGET_TRIPLE, ENV_C_INCLUDE_DIRS, ENV_CXX_INCLUDE_DIRS];
 
+/// Template of the `CMake` script that loads a toolchain file and prints the
+/// toolchain values as JSON between the begin/end markers.
 const CMAKE_SCRIPT_TEMPLATE: &str = include_str!("extract_toolchain.cmake");
+/// Placeholder in [`CMAKE_SCRIPT_TEMPLATE`] replaced with the toolchain file path.
 const TOOLCHAIN_FILE_PLACEHOLDER: &str = "@TOOLCHAIN_FILE@";
+/// Sentinel preceding the JSON payload in the `CMake` script output.
 const JSON_BEGIN_MARKER: &str = "___DCGM_TOOLCHAIN_JSON_BEGIN___";
+/// Sentinel following the JSON payload in the `CMake` script output.
 const JSON_END_MARKER: &str = "___DCGM_TOOLCHAIN_JSON_END___";
 
 impl CmakeToolchain {
@@ -204,10 +214,14 @@ fn split_path_list(value: &str) -> Vec<PathBuf> {
     value.split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect()
 }
 
+/// Renders the extractor `CMake` script by substituting `toolchain_path` for
+/// [`TOOLCHAIN_FILE_PLACEHOLDER`] in [`CMAKE_SCRIPT_TEMPLATE`].
 fn render_script(toolchain_path: &Path) -> String {
     CMAKE_SCRIPT_TEMPLATE.replace(TOOLCHAIN_FILE_PLACEHOLDER, &toolchain_path.display().to_string())
 }
 
+/// Returns the trimmed text between [`JSON_BEGIN_MARKER`] and
+/// [`JSON_END_MARKER`] in `haystack`, or `None` if either marker is missing.
 fn extract_between_markers(haystack: &str) -> Option<&str> {
     let begin_idx = haystack.find(JSON_BEGIN_MARKER)?;
     let after_begin = &haystack[begin_idx + JSON_BEGIN_MARKER.len()..];

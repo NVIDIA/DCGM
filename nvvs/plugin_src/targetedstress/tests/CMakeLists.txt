@@ -19,8 +19,8 @@ endif()
 add_executable(targetedstresstests)
 target_sources(targetedstresstests
     PRIVATE
-        TargetedStressPluginTests.cpp
-        ../TargetedStress_wrapper.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/TargetedStressPluginTests.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/TargetedStressWrapperTests.cpp"
 )
 
 target_link_libraries(targetedstresstests

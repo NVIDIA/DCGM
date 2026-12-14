@@ -25,7 +25,7 @@
 #else
 #error "Could not find CublasOps header"
 #endif
-#include "CublasOpsAnyPtr.hpp"
+#include "CublasOpsAnyRef.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -237,10 +237,11 @@ public:
                     auto *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> CublasOpsAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> CublasOpsAnyRef {
                     auto const *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
-                    return CublasOpsAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return CublasOpsAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -429,10 +430,11 @@ public:
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> CublasOpsAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> CublasOpsAnyRef {
                     auto const *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
-                    return CublasOpsAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return CublasOpsAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -497,10 +499,10 @@ public:
         return this;
     }
 
-    // Convert to CublasOpsAnyPtr
-    CublasOpsAnyPtr AsAnyPtr() const
+    // Convert to CublasOpsAnyRef
+    CublasOpsAnyRef AsAnyRef() const
     {
-        return m_pVTable->CublasOpsAsAnyPtr(this->m_storage);
+        return m_pVTable->CublasOpsAsAnyRef(this->m_storage);
     }
 
     // Declare type's functions
@@ -661,7 +663,7 @@ private:
         void (*CublasOpsReset)(void *);
         bool (*CublasOpsCompare)(void const *, void const *);
         bool (*CublasOpsEmpty)(void const *);
-        CublasOpsAnyPtr (*CublasOpsAsAnyPtr)(void const *);
+        CublasOpsAnyRef (*CublasOpsAsAnyRef)(void const *);
     };
 
     VTable const *m_pVTable;

@@ -46,6 +46,7 @@
 #include <DcgmStringConversions.h>
 #include <DcgmStringHelpers.h>
 #include <MnDiagCommon.h>
+#include <PluginStrings.h>
 #include <dcgm_fields.h>
 #include <dcgm_structs.h>
 #include <dcgm_structs_internal.h>
@@ -55,12 +56,15 @@
 #include <tclap/ArgException.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <csignal>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -71,6 +75,13 @@
 
 namespace
 {
+constexpr std::array<std::string_view, 4> c_mnDiagBareParameters {
+    "mnnvbandwidth.skipVerification",
+    "mnnvbandwidth.disableAffinity",
+    "mnnvbandwidth.useHugePages",
+    "mnnvbandwidth.useMean",
+};
+
 void ValidateMnDiagParameterPrefixes(std::string_view parameters, std::string_view testName)
 {
     std::vector<std::string> parameterList;
@@ -213,8 +224,32 @@ std::vector<dcgmGroupEntityPair_t> ParsePolicyEntities(std::string const &value)
 }
 } // namespace
 
+namespace
+{
+constexpr char const *c_defaultHostAddressEnvVar = "DCGMI_HOSTENGINE_ADDRESS";
+
+/**
+ * Returns the host engine address to use when --host is not given.
+ *
+ * The DCGMI_HOSTENGINE_ADDRESS environment variable, when set and non-empty, overrides the built-in default. It takes
+ * the same forms as --host, for example "127.0.0.1:5546" or "unix:///path/to/socket".
+ *
+ * @return The address from the environment, or "localhost" if it is unset or empty.
+ */
+std::string GetDefaultHost()
+{
+    char const *envValue = std::getenv(c_defaultHostAddressEnvVar);
+    if (envValue == nullptr || envValue[0] == '\0')
+    {
+        return "localhost";
+    }
+
+    return envValue;
+}
+} // namespace
+
 static const std::string g_hostnameHelpText
-    = "Connects to specified IP or fully-qualified domain name. To connect to a host engine that was started with -d (unix socket), prefix the unix socket filename with 'unix://'. [default = localhost]";
+    = "Connects to specified IP or fully-qualified domain name. To connect to a host engine that was started with -d (unix socket), prefix the unix socket filename with 'unix://'. [default = localhost, or the value of the DCGMI_HOSTENGINE_ADDRESS environment variable if set]";
 
 static const std::string g_supportedEntitiesAndExamples
     = "\nSupported entities: compute_instance, core, cpu, cx, gpu, gpu_link, instance, link, switch_link, nvswitch, vgpu."
@@ -274,7 +309,7 @@ CommandLineParser::StaticConstructor::StaticConstructor()
 
 /* Entry method into this class for a given command line provided by main()
  */
-dcgmReturn_t CommandLineParser::ProcessCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+dcgmReturn_t CommandLineParser::ProcessCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     try
@@ -404,7 +439,7 @@ dcgmReturn_t CommandLineParser::ProcessCommandLine(int argc, char const *const *
 // 2) that the argc and argv commands have not been modified
 dcgmReturn_t CommandLineParser::ProcessQueryCommandLine(int argc,
                                                         char const *const *argv,
-                                                        DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                        DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "discovery";
@@ -434,7 +469,7 @@ dcgmReturn_t CommandLineParser::ProcessQueryCommandLine(int argc,
         false);
     TCLAP::SwitchArg computeInstances(
         "c", "compute-hierarchy", "List all of the gpu instances and compute instances", false);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
 
     std::vector<TCLAP::Arg *> xors;
     xors.push_back(&getList);
@@ -507,7 +542,7 @@ dcgmReturn_t CommandLineParser::ProcessQueryCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessPolicyCommandLine(int argc,
                                                          char const *const *argv,
-                                                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                         DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "policy";
@@ -519,7 +554,7 @@ dcgmReturn_t CommandLineParser::ProcessPolicyCommandLine(int argc,
     cmd.setOutput(&helpOutput);
     // args are displayed in reverse order to this list
 
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
     TCLAP::SwitchArg clearPolicy("", "clear", "Deprecated: clear the legacy violation policy.", false);
     TCLAP::SwitchArg getPolicy(
         "",
@@ -954,7 +989,7 @@ dcgmReturn_t CommandLineParser::ProcessPolicyCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessGroupCommandLine(int argc,
                                                         char const *const *argv,
-                                                        DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                        DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "group";
@@ -991,7 +1026,7 @@ dcgmReturn_t CommandLineParser::ProcessGroupCommandLine(int argc,
         false,
         "",
         "entityId");
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
     TCLAP::SwitchArg json("j", "json", "Print the output in a json format", false);
 
     cmd.add(&infoGroup);
@@ -1128,7 +1163,7 @@ dcgmReturn_t CommandLineParser::ProcessGroupCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessFieldGroupCommandLine(int argc,
                                                              char const *const *argv,
-                                                             DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                             DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "fieldgroup";
@@ -1154,7 +1189,7 @@ dcgmReturn_t CommandLineParser::ProcessFieldGroupCommandLine(int argc,
     TCLAP::ValueArg<std::string> createFieldGroup(
         "c", "create", "Create a field group on the remote host.", false, "generic", "fieldGroupName");
     TCLAP::SwitchArg deleteFieldGroup("d", "delete", "Delete a field group on the remote host.", false);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
     TCLAP::SwitchArg json("j", "json", "Print the output in a json format", false);
 
     std::vector<TCLAP::Arg *> xors;
@@ -1288,7 +1323,7 @@ dcgmWorkloadPowerProfile_t CommandLineParser::HelperProcessWorkloadPowerProfileC
 
 dcgmReturn_t CommandLineParser::ProcessConfigCommandLine(int argc,
                                                          char const *const *argv,
-                                                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                         DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "config";
@@ -1301,7 +1336,7 @@ dcgmReturn_t CommandLineParser::ProcessConfigCommandLine(int argc,
 
     TCLAP::ValueArg<int> groupId(
         "g", "group", "The GPU group to query on the specified host.", false, DCGM_GROUP_ALL_GPUS, "groupId", cmd);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
     TCLAP::SwitchArg setConfig("", "set", "Set configuration.", false); // For Command-line to set
     TCLAP::ValueArg<bool> eccMode("e",
                                   "eccmode",
@@ -1424,13 +1459,13 @@ dcgmReturn_t CommandLineParser::ProcessConfigCommandLine(int argc,
     // Process Set Command
     if (setConfig.isSet())
     {
-        dcgmConfig_v2 mDeviceConfig {};
+        dcgmConfig_t mDeviceConfig {};
 
         /* Set all the Params as unknown */
         mDeviceConfig.eccMode                         = DCGM_INT32_BLANK;
         mDeviceConfig.perfState.syncBoost             = DCGM_INT32_BLANK;
-        mDeviceConfig.perfState.targetClocks.memClock = DCGM_INT32_BLANK;
-        mDeviceConfig.perfState.targetClocks.smClock  = DCGM_INT32_BLANK;
+        mDeviceConfig.perfState.targetClocks.memClock = DCGM_INT64_BLANK;
+        mDeviceConfig.perfState.targetClocks.smClock  = DCGM_INT64_BLANK;
         mDeviceConfig.powerLimit.val                  = DCGM_INT32_BLANK;
         mDeviceConfig.computeMode                     = DCGM_INT32_BLANK;
         mDeviceConfig.gpuId                           = DCGM_INT32_BLANK;
@@ -1460,8 +1495,8 @@ dcgmReturn_t CommandLineParser::ProcessConfigCommandLine(int argc,
                 throw TCLAP::CmdLineParseException("Failed to parse application clocks");
             }
 
-            mDeviceConfig.perfState.targetClocks.memClock = memClk;
-            mDeviceConfig.perfState.targetClocks.smClock  = smClk;
+            mDeviceConfig.perfState.targetClocks.memClock = static_cast<long long>(memClk) * 1000000;
+            mDeviceConfig.perfState.targetClocks.smClock  = static_cast<long long>(smClk) * 1000000;
         }
 
         if (powerLimit.isSet())
@@ -1568,7 +1603,7 @@ unsigned int CommandLineParser::CheckGroupIdArgument(const std::string &groupIdS
 
 dcgmReturn_t CommandLineParser::ProcessHealthCommandLine(int argc,
                                                          char const *const *argv,
-                                                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                         DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "health";
@@ -1580,7 +1615,7 @@ dcgmReturn_t CommandLineParser::ProcessHealthCommandLine(int argc,
 
     TCLAP::ValueArg<std::string> groupIdArg(
         "g", "group", "The GPU group to query on the specified host.", false, "g", "groupId", cmd);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
     TCLAP::SwitchArg clearWatches("", "clear", "Disable all watches being monitored.", false);
     TCLAP::SwitchArg getWatches("f", "fetch", "Fetch the current watch status.", false);
     TCLAP::SwitchArg checkWatches(
@@ -1838,7 +1873,12 @@ void CommandLineParser::ValidateParameters(const std::string &parameters)
 
 std::string CommandLineParser::ConcatenateParameters(std::vector<std::string> const &parameters)
 {
-    unsigned int retBuffSize = 0;
+    return ConcatenateParameters(parameters, std::span<std::string_view const> {});
+}
+
+std::string CommandLineParser::ConcatenateParameters(std::vector<std::string> const &parameters,
+                                                     std::span<std::string_view const> parametersAllowingAbsentValues)
+{
     std::unordered_map<std::string, std::function<void(std::string &, std::string const &)>> const
         multiDefinitionsHandlers {
             { "passthrough_args",
@@ -1848,25 +1888,29 @@ std::string CommandLineParser::ConcatenateParameters(std::vector<std::string> co
               } },
         };
     // Utilize map with sorting to ensure consistent output and enable reliable testing.
-    std::map<std::string, std::string> parsedParameter;
+    std::map<std::string, std::optional<std::string>> parsedParameter;
 
     for (auto const &parameter : parameters)
     {
         // valid forms:
         //  * cpu_eud.passthrough_args=arg1;eud.passthrough_args=arg2
         //  * genericMode=true
+        //  * mnnvbandwidth.skipVerification (when explicitly allowed)
         std::vector<std::string> tokens;
         dcgmTokenizeString(parameter, ";", tokens);
 
         for (auto const &t : tokens)
         {
-            auto idx = t.find('=');
-            if (idx == std::string::npos)
+            auto const idx      = t.find('=');
+            bool const hasValue = idx != std::string::npos;
+            std::string key     = hasValue ? t.substr(0, idx) : t;
+            if (!hasValue
+                && std::find(parametersAllowingAbsentValues.begin(), parametersAllowingAbsentValues.end(), key)
+                       == parametersAllowingAbsentValues.end())
             {
-                throw TCLAP::CmdLineParseException(fmt::format("incorrect parameter format: ", t));
+                throw TCLAP::CmdLineParseException(fmt::format("incorrect parameter format: {}", t));
             }
-            std::string key = t.substr(0, idx);
-            auto dotIdx     = key.find('.');
+            auto dotIdx = key.find('.');
             std::string argName;
             if (dotIdx == std::string::npos)
             {
@@ -1878,12 +1922,15 @@ std::string CommandLineParser::ConcatenateParameters(std::vector<std::string> co
                 argName = key.substr(dotIdx + 1);
             }
 
-            std::string value = t.substr(idx + 1);
-            if (!parsedParameter.contains(key))
+            std::optional<std::string> value;
+            if (hasValue)
             {
-                parsedParameter[key] = value;
-                // extra 1 for '='
-                retBuffSize += key.size() + 1 + value.size();
+                value.emplace(t.substr(idx + 1));
+            }
+
+            auto [parameterIt, inserted] = parsedParameter.try_emplace(key, std::move(value));
+            if (inserted)
+            {
                 continue;
             }
 
@@ -1892,23 +1939,25 @@ std::string CommandLineParser::ConcatenateParameters(std::vector<std::string> co
             {
                 throw TCLAP::CmdLineParseException(fmt::format("multiple definitions of {} parameter", key));
             }
-            retBuffSize -= parsedParameter[key].size();
-            handler->second(parsedParameter[key], value);
-            retBuffSize += parsedParameter[key].size();
+            if (!parameterIt->second.has_value() || !value.has_value())
+            {
+                throw TCLAP::CmdLineParseException(fmt::format("incorrect parameter format: {}", t));
+            }
+            handler->second(*parameterIt->second, *value);
         }
     }
 
     std::string ret;
-    ret.reserve(retBuffSize);
     for (auto const &[key, value] : parsedParameter)
     {
-        if (ret.empty())
+        if (!ret.empty())
         {
-            ret = fmt::format("{}={}", key, value);
+            ret += ";";
         }
-        else
+        ret += key;
+        if (value.has_value())
         {
-            ret += fmt::format(";{}={}", key, value);
+            ret += fmt::format("={}", *value);
         }
     }
 
@@ -2291,7 +2340,7 @@ void CommandLineParser::ProcessAndValidateMnDiagParams(int argc,
         "hostEngineAddress",
         "\nConnects to specified IP or fully-qualified domain name for head node host engine. This is the primary node for diagnostics.",
         false,
-        "localhost",
+        GetDefaultHost(),
         " IP/FQDN",
         cmd);
 
@@ -2313,9 +2362,11 @@ void CommandLineParser::ProcessAndValidateMnDiagParams(int argc,
     TCLAP::MultiArg<std::string> parametersArg(
         "p",
         "parameters",
-        "Test parameters to set for this run.",
+        "Test parameters to set for this run. Most use test_name.parameter_name=parameter_value.\n"
+        "The following mnnvbandwidth flags take no value: mnnvbandwidth.skipVerification, "
+        "mnnvbandwidth.disableAffinity, mnnvbandwidth.useHugePages, and mnnvbandwidth.useMean.",
         false,
-        "test_name.parameter_name=parameter_value;test_name.parameter_name2=parameter_value",
+        "test_name.parameter_name=parameter_value or listed bare flag",
         cmd);
 
     // JSON output flag
@@ -2385,7 +2436,7 @@ void CommandLineParser::ProcessAndValidateMnDiagParams(int argc,
     {
         std::vector<std::string> paramList = parametersArg.getValue();
 
-        concatenatedParams = ConcatenateParameters(paramList);
+        concatenatedParams = ConcatenateParameters(paramList, c_mnDiagBareParameters);
 
         if (dcgmTokenizeString(concatenatedParams, ";").size() > DCGM_MAX_TEST_PARMS)
         {
@@ -2416,7 +2467,7 @@ void CommandLineParser::ProcessAndValidateMnDiagParams(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessMnDiagCommandLine(int argc,
                                                          char const *const *argv,
-                                                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                         DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     auto drmnd = std::make_unique<dcgmRunMnDiag_v2>();
     std::string hostEngineAddressValue;
@@ -2428,29 +2479,36 @@ dcgmReturn_t CommandLineParser::ProcessMnDiagCommandLine(int argc,
     return ExecuteCommand(StartMnDiag(hostEngineAddressValue, *drmnd, jsonOutput, dcgmOps));
 }
 
-dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
+    static constexpr char retiredStatsPathMessage[]
+        = "--statspath is no longer supported; use --stats-prefix with a filename prefix only";
+
     class DiagOutput : public DCGMOutput
     {
     public:
-        explicit DiagOutput(TCLAP::Arg const &retiredLogFile)
-            : m_retiredLogFile(retiredLogFile)
+        explicit DiagOutput(TCLAP::Arg const &retiredStatsPath)
+            : m_retiredStatsPath(retiredStatsPath)
         {}
 
         void failure(TCLAP::CmdLineInterface &cmd, TCLAP::ArgException &error) override
         {
             std::string const argId = error.argId();
-            if (m_retiredLogFile.isSet() || argId == "Argument: (--debugLogFile)"
-                || argId.starts_with("Argument: --debugLogFile="))
+            if (argId == "Argument: (--debugLogFile)" || argId.starts_with("Argument: --debugLogFile="))
             {
                 throw TCLAP::CmdLineParseException(
                     "--debugLogFile is no longer supported; use --log-filename with a filename only");
+            }
+            if (m_retiredStatsPath.isSet() || argId == "Argument: (--statspath)"
+                || argId.starts_with("Argument: --statspath="))
+            {
+                throw TCLAP::CmdLineParseException(retiredStatsPathMessage);
             }
             DCGMOutput::failure(cmd, error);
         }
 
     private:
-        TCLAP::Arg const &m_retiredLogFile;
+        TCLAP::Arg const &m_retiredStatsPath;
     };
 
     // Check for stop diag request
@@ -2463,13 +2521,16 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
 
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "diag";
-    TCLAP::ValueArg<std::string> retiredLogFile("", "debugLogFile", "", false, "", "pathname");
-    DiagOutput helpOutput(retiredLogFile);
+    TCLAP::ValueArg<std::string> deprecatedLogFile("", "debugLogFile", "", false, "", "filename");
+    TCLAP::ValueArg<std::string> retiredStatsPath("", "statspath", "", false, "", "pathname");
+    DiagOutput helpOutput(retiredStatsPath);
 
     DCGMSubsystemCmdLine cmd(
         std::move(myName), _DCGMI_FORMAL_NAME, ' ', std::string(DcgmNs::DcgmBuildInfo().GetVersion()));
-    cmd.add(retiredLogFile);
+    cmd.add(deprecatedLogFile);
+    cmd.add(retiredStatsPath);
     helpOutput.hideArg("debugLogFile");
+    helpOutput.hideArg("statspath");
     cmd.setOutput(&helpOutput);
 
     // args are displayed in reverse order to this list
@@ -2493,7 +2554,7 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
                                            cmd);
     TCLAP::ValueArg<unsigned int> groupId(
         "g", "group", "The group ID to query.", false, DCGM_GROUP_NULL, "groupId", cmd);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
     TCLAP::MultiArg<std::string> parms("p",
                                        "parameters",
                                        "Test parameters to set for this run.",
@@ -2531,22 +2592,25 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
     TCLAP::SwitchArg verbose("v", "verbose", "Show information and warnings for each test.", cmd, false);
     TCLAP::SwitchArg statsOnFail(
         "", "statsonfail", "Only output the statistics files if there was a failure", cmd, false);
-    TCLAP::ValueArg<std::string> logFilename("",
-                                             "log-filename",
-                                             "Filename for the diagnostic debug log. The file is written in the nvvs "
-                                             "directory next to the hostengine log. Use '-' for console logging.",
-                                             false,
-                                             "",
-                                             "filename",
-                                             cmd);
-    TCLAP::ValueArg<std::string> statsPath("",
-                                           "statspath",
-                                           "Write the plugin statistics to the given path \
-            rather than the current directory",
-                                           false,
-                                           "",
-                                           "plugin statistics path",
-                                           cmd);
+    TCLAP::ValueArg<std::string> logFilename(
+        "",
+        "log-filename",
+        "Filename for the diagnostic debug log. The file is written in the nvvs "
+        "directory next to the hostengine log. Use '-' to send it through hostengine logging.",
+        false,
+        "",
+        "filename",
+        cmd);
+    TCLAP::ValueArg<std::string> statsPrefix(
+        "",
+        "stats-prefix",
+        "Filename prefix for statistics files (<name>_<plugin>.<extension>). Files are written in the nvvs "
+        "directory next to the hostengine log, or in DCGM_HOME_DIR/nvvs when file logging is disabled "
+        "(default /var/log/nvidia-dcgm/nvvs).",
+        false,
+        "",
+        "prefix",
+        cmd);
     TCLAP::ValueArg<std::string> debugLevel("d",
                                             "debugLevel",
                                             "Debug level (One of " DCGM_LOGGING_SEVERITY_OPTIONS
@@ -2616,7 +2680,7 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
         "entity-id",
         fmt::format(" Comma-separated list of entities to run the diag on.{}", g_supportedEntitiesAndExamples),
         false,
-        "*,cpu:*",
+        std::string(DcgmNs::c_defaultDiagEntityIds),
         "entityId",
         cmd);
 
@@ -2666,7 +2730,7 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
     helpOutput.addToGroup("1", &verbose);
     helpOutput.addToGroup("1", &statsOnFail);
     helpOutput.addToGroup("1", &logFilename);
-    helpOutput.addToGroup("1", &statsPath);
+    helpOutput.addToGroup("1", &statsPrefix);
     helpOutput.addToGroup("1", &json);
     helpOutput.addToGroup("1", &training);
     helpOutput.addToGroup("1", &throttleMask);
@@ -2680,10 +2744,15 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
 
     cmd.parse(argc, argv);
 
-    if (retiredLogFile.isSet())
+    if (deprecatedLogFile.isSet())
     {
         throw TCLAP::CmdLineParseException(
             "--debugLogFile is no longer supported; use --log-filename with a filename only");
+    }
+
+    if (retiredStatsPath.isSet())
+    {
+        throw TCLAP::CmdLineParseException(retiredStatsPathMessage);
     }
 
     if (training.isSet())
@@ -2734,15 +2803,16 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
         }
     }
 
+    // Reject both separator spellings independently of the host platform.
     if (logFilename.isSet() && logFilename.getValue() != "-"
         && !dcgm_diag_common_is_valid_log_filename(logFilename.getValue()))
     {
         throw TCLAP::CmdLineParseException("log-filename must be a basename under 128 characters");
     }
 
-    if (statsPath.getValue().size() > DCGM_PATH_LEN - 1)
+    if (statsPrefix.isSet() && !DcgmNs::IsValidDiagFilename(statsPrefix.getValue()))
     {
-        throw TCLAP::CmdLineParseException("statspath has to be under 128 characters");
+        throw TCLAP::CmdLineParseException("stats-prefix must be a basename under 128 characters");
     }
 
     if ((!debugLevel.getValue().empty()) && (!IsValidSeverity(debugLevel.getValue().c_str())))
@@ -2807,14 +2877,31 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
     {
         runValue = startDiag.getValue();
     }
+
+    // Key this off isSet() rather than the parsed value: entity-id has a default of
+    // c_defaultDiagEntityIds, so a run without -i is indistinguishable from an explicit
+    // -i '*,cpu:*' by the time the request reaches Diag. NVVS lowercases test names, so
+    // compare case-insensitively.
+    if (entityIds.isSet() || gpuList.isSet() || groupId.isSet())
+    {
+        for (auto const &testName : dcgmTokenizeString(runValue, ","))
+        {
+            if (DcgmNs::EqualsAsciiCaseInsensitive(testName, NIC_EUD_PLUGIN_NAME))
+            {
+                throw TCLAP::CmdLineParseException("The '" NIC_EUD_PLUGIN_NAME
+                                                   "' test does not accept entity selection (-i or -g).");
+            }
+        }
+    }
+
     ValidateParameters(concatenatedParams);
 
     // Check if DCGM_DIAG_REMOVED environment variable is set
     EnvironmentInfo envInfo = EnvironmentInfo(hostAddress.getValue(), "DCGM_DIAG_REMOVED", dcgmOps);
     envInfo.CheckDiagEnabledEnvVar();
 
-    dcgmRunDiag_v10 drd = {};
-    drd.version         = dcgmRunDiag_version10;
+    dcgmRunDiag_v12 drd = {};
+    drd.version         = dcgmRunDiag_version12;
     std::string error;
 
     // We set it to BLANK by default so the processes underneath can use the ENV
@@ -2836,7 +2923,7 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
                                                 verbose.getValue(),
                                                 statsOnFail.getValue(),
                                                 logFilename.getValue(),
-                                                statsPath.getValue(),
+                                                statsPrefix.getValue(),
                                                 severityInt,
                                                 clocksEventMaskStr,
                                                 groupId.getValue(),
@@ -2855,11 +2942,6 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
         throw TCLAP::CmdLineParseException(error);
     }
 
-    if (logFilename.isSet())
-    {
-        drd.version = dcgmRunDiag_version11;
-    }
-
     bool hostAddressWasOverridden = hostAddress.isSet();
 
     return ExecuteCommand(StartDiag { hostAddress.getValue(),
@@ -2874,7 +2956,7 @@ dcgmReturn_t CommandLineParser::ProcessDiagCommandLine(int argc, char const *con
 
 dcgmReturn_t CommandLineParser::ProcessStatsCommandLine(int argc,
                                                         char const *const *argv,
-                                                        DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                        DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "stats";
@@ -2898,7 +2980,7 @@ dcgmReturn_t CommandLineParser::ProcessStatsCommandLine(int argc,
     TCLAP::SwitchArg jobRemoveAll("a", "jremoveall", "Remove all job statistics.", false);
     TCLAP::ValueArg<int> groupId(
         "g", "group", "The GPU group to query on the specified host.", false, DCGM_GROUP_ALL_GPUS, "groupId", cmd);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
     /* Note: leaving the units blank for updateInterval and maxKeepAge since the formatting engine can't display them
      * correctly */
     TCLAP::ValueArg<int> updateInterval(
@@ -3048,7 +3130,7 @@ dcgmReturn_t CommandLineParser::ProcessStatsCommandLine(int argc,
     return result;
 }
 
-dcgmReturn_t CommandLineParser::ProcessTopoCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+dcgmReturn_t CommandLineParser::ProcessTopoCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "topo";
@@ -3061,7 +3143,7 @@ dcgmReturn_t CommandLineParser::ProcessTopoCommandLine(int argc, char const *con
     // args are displayed in reverse order to this list
     TCLAP::ValueArg<int> groupId("g", "group", "The group ID to query.", false, DCGM_GROUP_ALL_GPUS, "groupId", cmd);
     TCLAP::ValueArg<int> gpuId("", "gpuid", "The GPU ID to query.", false, 1, "gpuId", cmd);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
     TCLAP::SwitchArg json("j", "json", "Print the output in a json format", cmd, false);
 
     // Set help output information
@@ -3100,7 +3182,7 @@ dcgmReturn_t CommandLineParser::ProcessTopoCommandLine(int argc, char const *con
 
 dcgmReturn_t CommandLineParser::ProcessIntrospectCommandLine(int argc,
                                                              char const *const *argv,
-                                                             DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                             DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "introspect";
@@ -3116,7 +3198,7 @@ dcgmReturn_t CommandLineParser::ProcessIntrospectCommandLine(int argc,
                           "Show introspection info for the host engine.  "
                           "Must be accompanied by --hostengine.",
                           false);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN");
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN");
 
     std::vector<TCLAP::Arg *> cmdXors;
     cmdXors.push_back(&show);
@@ -3153,7 +3235,7 @@ dcgmReturn_t CommandLineParser::ProcessIntrospectCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessNvlinkCommandLine(int argc,
                                                          char const *const *argv,
-                                                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                         DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_NOT_CONFIGURED;
     std::string myName  = "nvlink";
@@ -3164,7 +3246,7 @@ dcgmReturn_t CommandLineParser::ProcessNvlinkCommandLine(int argc,
     cmd.setOutput(&helpOutput);
 
     TCLAP::ValueArg<int> gpuId("g", "gpuid", "The GPU ID to query. Required for -e", false, 1, "gpuId", cmd);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
     TCLAP::SwitchArg json("j", "json", "Print the output in a json format", cmd, false);
     TCLAP::SwitchArg showEntityIds("", "show-entity-ids", "Show dcgm_link_t entity IDs for each link.", cmd, false);
 
@@ -3226,7 +3308,7 @@ dcgmReturn_t CommandLineParser::ProcessNvlinkCommandLine(int argc,
     return result;
 }
 
-dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *const *argv, DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     static const std::string myName = "dmon";
     DCGMOutput helpOutput;
@@ -3234,7 +3316,7 @@ dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *con
     DCGMSubsystemCmdLine cmd(myName, _DCGMI_FORMAL_NAME, ' ', std::string(DcgmNs::DcgmBuildInfo().GetVersion()));
     cmd.setOutput(&helpOutput);
 
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
 
     TCLAP::ValueArg<std::string> entityIds(
         "i",
@@ -3267,10 +3349,24 @@ dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *con
                                false,
                                0,
                                "count");
-    TCLAP::SwitchArg list("l", "list", "List to look up the long names, short names and field ids.", false);
+    TCLAP::SwitchArg list("l", "list", "List field names and field IDs used in the monitoring headers.", false);
+    TCLAP::SwitchArg summary(
+        "",
+        "summary",
+        "Print all field-230 XID samples retained by the current hostengine for each selected GPU and exit. "
+        "Unlike normal dmon output, this shows cached history rather than only the latest value. "
+        "There is no summary-specific sample limit; available history depends on the active watch retention settings. "
+        "Each text timestamp is microseconds since the Unix epoch, followed by the UTC time in parentheses. "
+        "The cache does not survive a hostengine restart, and historical dmesg is not parsed.",
+        false);
+    TCLAP::SwitchArg json("j", "json", "Print summary output as JSON.", false);
 
     // Set help output information
-    helpOutput.addDescription("dmon -- Used to monitor GPUs and their stats.");
+    helpOutput.addDescription(
+        "dmon -- Used to monitor entities (e.g., GPUs, CPUs, etc) and their stats. Normal output shows the latest "
+        "field value on each polling iteration, and --count controls the number of polling iterations. --summary "
+        "instead prints retained XID history. Columns in normal output are labeled by field ID; "
+        "use --list to look up field names.");
     helpOutput.addToGroup("1", &entityIds);
     helpOutput.addToGroup("1", &groupId);
     helpOutput.addToGroup("1", &fieldGroupId);
@@ -3278,6 +3374,8 @@ dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *con
     helpOutput.addToGroup("1", &delay);
     helpOutput.addToGroup("1", &count);
     helpOutput.addToGroup("1", &list);
+    helpOutput.addToGroup("1", &summary);
+    helpOutput.addToGroup("1", &json);
 
     std::vector<TCLAP::Arg *> xorsFields;
     xorsFields.push_back(&fieldGroupId);
@@ -3286,6 +3384,8 @@ dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *con
     cmd.xorAdd(xorsFields);
     cmd.add(&delay);
     cmd.add(&count);
+    cmd.add(&summary);
+    cmd.add(&json);
 
     cmd.parse(argc, argv);
 
@@ -3302,9 +3402,27 @@ dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *con
                                            "Only one of the options must be present");
     }
 
+    if (summary.isSet())
+    {
+        if (!fieldId.isSet() || fieldId.getValue() != std::to_string(DCGM_FI_DEV_XID_ERROR))
+        {
+            throw TCLAP::CmdLineParseException(fmt::format("--summary currently requires -e {}", DCGM_FI_DEV_XID_ERROR),
+                                               "summary");
+        }
+        if (count.isSet() || delay.isSet() || list.isSet() || fieldGroupId.isSet())
+        {
+            throw TCLAP::CmdLineParseException(
+                "--summary cannot be combined with --count, --delay, --list, or --field-group-id", "summary");
+        }
+    }
+    else if (json.isSet())
+    {
+        throw TCLAP::CmdLineParseException("--json is only supported with --summary", "json");
+    }
+
     if (list.isSet()
         && (groupId.isSet() || entityIds.isSet() || fieldId.isSet() || fieldGroupId.isSet() || delay.isSet()
-            || count.isSet()))
+            || count.isSet() || summary.isSet() || json.isSet()))
     {
         throw TCLAP::CmdLineParseException("Invalid parameters with list arg. Usage : dmon -l");
     }
@@ -3319,6 +3437,8 @@ dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *con
                                             std::chrono::milliseconds(delay.getValue()),
                                             count.getValue(),
                                             true,
+                                            false,
+                                            false,
                                             dcgmOps));
     }
 
@@ -3342,12 +3462,14 @@ dcgmReturn_t CommandLineParser::ProcessDmonCommandLine(int argc, char const *con
                                         std::chrono::milliseconds(delay.getValue()),
                                         count.getValue(),
                                         false,
+                                        summary.getValue(),
+                                        json.getValue(),
                                         dcgmOps));
 }
 
 dcgmReturn_t CommandLineParser::ProcessProfileCommandLine(int argc,
                                                           char const *const *argv,
-                                                          DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                          DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     const std::string myName = "profile";
     dcgmReturn_t result      = DCGM_ST_OK;
@@ -3359,7 +3481,7 @@ dcgmReturn_t CommandLineParser::ProcessProfileCommandLine(int argc,
 
     helpOutput.addDescription("profile -- View available profiling metrics for GPUs");
 
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
     TCLAP::SwitchArg json("j", "json", "Print the output in a json format", cmd, false);
 
     /* Available subcommands */
@@ -3429,7 +3551,7 @@ dcgmReturn_t CommandLineParser::ProcessProfileCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessVersionInfoCommandLine(int argc,
                                                               char const *const *argv,
-                                                              DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                              DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     const std::string myName = "version";
     DCGMOutput helpOutput;
@@ -3438,7 +3560,7 @@ dcgmReturn_t CommandLineParser::ProcessVersionInfoCommandLine(int argc,
         std::move(myName), _DCGMI_FORMAL_NAME, ' ', std::string(DcgmNs::DcgmBuildInfo().GetVersion()));
     cmd.setOutput(&helpOutput);
 
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
 
     cmd.parse(argc, argv);
 
@@ -3447,7 +3569,7 @@ dcgmReturn_t CommandLineParser::ProcessVersionInfoCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessSettingsCommandLine(int argc,
                                                            char const *const *argv,
-                                                           DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                           DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     const std::string myName = "set";
     DCGMOutput helpOutput;
@@ -3462,7 +3584,7 @@ dcgmReturn_t CommandLineParser::ProcessSettingsCommandLine(int argc,
 
     helpOutput.addDescription("set -- Configure DCGM hostengine settings");
 
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
     TCLAP::SwitchArg json("j", "json", "Print the output in a json format", cmd, false);
 
     TCLAP::ValueArg<std::string> targetSeverity(
@@ -3509,7 +3631,7 @@ dcgmReturn_t CommandLineParser::ProcessSettingsCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessModuleCommandLine(int argc,
                                                          char const *const *argv,
-                                                         DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                         DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     const std::string myName = "modules";
     dcgmReturn_t result      = DCGM_ST_OK;
@@ -3521,7 +3643,7 @@ dcgmReturn_t CommandLineParser::ProcessModuleCommandLine(int argc,
 
     helpOutput.addDescription("modules -- Control and list DCGM modules");
 
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
     TCLAP::SwitchArg json("j", "json", "Print the output in a json format", cmd, false);
     TCLAP::SwitchArg list("l", "list", "List modules on hostengine", false);
     TCLAP::ValueArg<std::string> denylist("", "denylist", "Denylist provided module", false, "", "Name");
@@ -3549,7 +3671,7 @@ dcgmReturn_t CommandLineParser::ProcessModuleCommandLine(int argc,
 
 dcgmReturn_t CommandLineParser::ProcessAdminCommandLine(int argc,
                                                         char const *const *argv,
-                                                        DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                        DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
     dcgmReturn_t result = DCGM_ST_OK;
     std::string myName  = "test";
@@ -3569,7 +3691,7 @@ dcgmReturn_t CommandLineParser::ProcessAdminCommandLine(int argc,
         "", "offset", "Number of seconds into the future in which to inject the data.", false, 1, "sec", cmd);
     TCLAP::SwitchArg introspect("", "introspect", "View values (injected and non injected) in cache.", false);
     TCLAP::SwitchArg inject("", "inject", "Inject values into cache.", false);
-    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, "localhost", "IP/FQDN", cmd);
+    TCLAP::ValueArg<std::string> hostAddress("", "host", g_hostnameHelpText, false, GetDefaultHost(), "IP/FQDN", cmd);
 
 
     TCLAP::SwitchArg pause("",
@@ -3665,14 +3787,14 @@ dcgmReturn_t CommandLineParser::ProcessAdminCommandLine(int argc,
 void CommandLineParser::ValidateEnvironmentInfo(int argc,
                                                 char const *const *argv,
                                                 std::string const &envVarName,
-                                                DcgmNs::DcgmOpsAnyPtr dcgmOps)
+                                                DcgmNs::DcgmOpsAnyRef dcgmOps)
 {
-    std::string host = "localhost";
+    std::string host = GetDefaultHost();
 
     try
     {
         TCLAP::CmdLine cmd("", ' ', "");
-        TCLAP::ValueArg<std::string> hostArg("", "host", "Host address", false, "localhost", "IP/FQDN");
+        TCLAP::ValueArg<std::string> hostArg("", "host", "Host address", false, GetDefaultHost(), "IP/FQDN");
         TCLAP::SwitchArg helpArg("h", "help", "Help", false);
         cmd.add(&hostArg);
         cmd.add(&helpArg);
@@ -3690,7 +3812,7 @@ void CommandLineParser::ValidateEnvironmentInfo(int argc,
     }
     catch (TCLAP::ArgException const &e)
     {
-        log_error("Failed to parse host argument. Using default host: localhost");
+        log_error("Failed to parse host argument. Using default host: {}", host);
     }
     EnvironmentInfo envInfo = EnvironmentInfo(host, envVarName, dcgmOps);
     envInfo.ValidateEnvVarValue();

@@ -25,7 +25,7 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_structs.h>
 #include <timelib.h>
 
@@ -76,7 +76,7 @@ struct FieldPolicyOptions
 class Policy
 {
 public:
-    explicit Policy(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Policy(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Policy();
 
     dcgmReturn_t DisplayCurrentViolationPolicy(dcgmHandle_t mNvcmHandle, unsigned int groupId, bool verbose, bool json);
@@ -110,7 +110,7 @@ private:
     static int ListenForViolations(dcgmPolicyCallbackResponse_t *callbackResponse, uint64_t userData);
     static std::string HelperFormatTimestamp(long long timestamp);
 
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 };
 
 /*****************************************************************************
@@ -123,7 +123,7 @@ private:
 class GetPolicy : public Command
 {
 public:
-    GetPolicy(std::string hostname, unsigned int groupId, bool verbose, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GetPolicy(std::string hostname, unsigned int groupId, bool verbose, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -140,7 +140,7 @@ private:
 class SetPolicy : public Command
 {
 public:
-    SetPolicy(std::string hostname, dcgmPolicy_t &setPolicy, unsigned int groupId, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    SetPolicy(std::string hostname, dcgmPolicy_t &setPolicy, unsigned int groupId, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;
@@ -157,7 +157,7 @@ private:
 class RegPolicy : public Command
 {
 public:
-    RegPolicy(std::string hostname, unsigned int groupId, unsigned int condition, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    RegPolicy(std::string hostname, unsigned int groupId, unsigned int condition, DcgmNs::DcgmOpsAnyRef dcgmOps);
     ~RegPolicy() override;
 
 protected:
@@ -172,7 +172,7 @@ private:
 class FieldPolicy : public Command
 {
 public:
-    FieldPolicy(std::string hostname, FieldPolicyOptions options, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    FieldPolicy(std::string hostname, FieldPolicyOptions options, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

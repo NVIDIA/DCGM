@@ -31,7 +31,8 @@ void MockChildProcess::Create(IoContext &,
                               std::optional<std::string> const &username,
                               std::optional<int> channelFd,
                               DcgmNs::Common::Subprocess::ChildProcessEnvironmentMode,
-                              std::optional<DcgmNs::Common::Subprocess::ChildProcessFds> const &)
+                              std::optional<DcgmNs::Common::Subprocess::ChildProcessFds> const &,
+                              bool)
 {
     // This mock cannot be used without passing in the args.
     if (!args.has_value())

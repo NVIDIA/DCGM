@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+
 # Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -59,7 +60,11 @@ class DcgmiMnDiag:
         # Add required host list if specified
         if self.hostList:
             cmd.append('--hostList')
-            cmd.append(self.hostList)
+            entries = self.hostList
+            if isinstance(entries, str):
+                entries = entries.split(';')
+            cmd.append(';'.join(test_utils.hostengine_host_entry(entry)
+                                for entry in entries))
 
         # Add test name if specified
         if self.testName:

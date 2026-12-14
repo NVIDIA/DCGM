@@ -78,7 +78,7 @@ class TopoTestFixture
 {
 public:
     TopoTestFixture()
-        : topo(&mockDcgmOps)
+        : topo(mockDcgmOps)
     {
         mockDcgmOps.m_topologyState.deviceTopology = MakeDeviceTopology();
         mockDcgmOps.m_topologyState.groupTopology  = MakeGroupTopology();
@@ -390,7 +390,7 @@ SCENARIO_METHOD(TopoTestFixture, "Topo: forwards command wrappers")
         SECTION("GetGPUTopo forwards to DisplayGPUTopology")
         {
             CoutCapture capture;
-            TestGetGPUTopo command("localhost", 2, false, &mockDcgmOps);
+            TestGetGPUTopo command("localhost", 2, false, mockDcgmOps);
 
             CHECK(command.RunWithHandle(handle) == DCGM_ST_OK);
             CHECK(mockDcgmOps.m_topologyState.deviceCallCount == 1);
@@ -400,7 +400,7 @@ SCENARIO_METHOD(TopoTestFixture, "Topo: forwards command wrappers")
         SECTION("GetGroupTopo forwards to DisplayGroupTopology")
         {
             CoutCapture capture;
-            TestGetGroupTopo command("localhost", 8, false, &mockDcgmOps);
+            TestGetGroupTopo command("localhost", 8, false, mockDcgmOps);
 
             CHECK(command.RunWithHandle(handle) == DCGM_ST_OK);
             CHECK(mockDcgmOps.m_topologyState.groupCallCount == 1);

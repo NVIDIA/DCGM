@@ -156,10 +156,13 @@ std::optional<DcgmcmDirection_t> GetNvLinkPerLinkBandwidthDirection(unsigned sho
     switch (fieldId)
     {
         case DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK:
+        case DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND:
             return DcgmcmDirectionAll;
         case DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_PER_LINK:
+        case DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND:
             return DcgmcmDirectionTx;
         case DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_PER_LINK:
+        case DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND:
             return DcgmcmDirectionRx;
         default:
             return std::nullopt;
@@ -174,28 +177,40 @@ std::optional<DcgmcmDirection_t> GetNvLinkAggregateBandwidthDirection(unsigned s
         case DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND:
             return DcgmcmDirectionAll;
         case DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_TOTAL:
+        case DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND:
             return DcgmcmDirectionTx;
         case DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_TOTAL:
+        case DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND:
             return DcgmcmDirectionRx;
         default:
             return std::nullopt;
     }
 }
 
-bool IsNvLinkCombinedThroughputBytesPerSecondField(unsigned short fieldId) noexcept
+bool IsNvLinkBytesPerSecondField(unsigned short fieldId) noexcept
 {
-    return DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND <= fieldId
-           && fieldId <= DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND;
+    return (DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND <= fieldId
+            && fieldId <= DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND)
+           || (DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND <= fieldId
+               && fieldId <= DCGM_FI_DEV_NVLINK_TX_BYTES_PER_SECOND)
+           || (DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND <= fieldId
+               && fieldId <= DCGM_FI_DEV_NVLINK_RX_BYTES_PER_SECOND)
+           || fieldId == DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND
+           || fieldId == DCGM_FI_DEV_NVLINK_TX_PER_LINK_BYTES_PER_SECOND
+           || fieldId == DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND;
 }
 
-double ScaleNvLinkCombinedThroughputKiBPerSec(double kibPerSec, unsigned short fieldId) noexcept
+long long ScaleNvLinkThroughputKiBPerSec(double kibPerSec, unsigned short fieldId) noexcept
 {
-    if (IsNvLinkCombinedThroughputBytesPerSecondField(fieldId))
-    {
-        return kibPerSec * 1024.0; /* KiB/sec -> bytes/sec */
-    }
+    double const bytesPerSec    = kibPerSec * 1024.0;
+    double const publishedValue = IsNvLinkBytesPerSecondField(fieldId) ? bytesPerSec : bytesPerSec / 1e6;
 
-    return kibPerSec / 1000.0; /* Convert to MB/sec (legacy published unit) */
+    if (fieldId >= DCGM_FI_DEV_NVLINK_THROUGHPUT_PER_LINK_BYTES_PER_SECOND
+        && fieldId <= DCGM_FI_DEV_NVLINK_RX_PER_LINK_BYTES_PER_SECOND)
+    {
+        return Utils::TryDoubleToNonnegativeInt64(publishedValue).value_or(DCGM_INT64_BLANK);
+    }
+    return static_cast<long long>(publishedValue);
 }
 
 bool TryGetNvLinkBandwidthFieldInfo(unsigned int fieldId, unsigned int &linkId, DcgmcmDirection_t &direction)
@@ -207,11 +222,13 @@ bool TryGetNvLinkBandwidthFieldInfo(unsigned int fieldId, unsigned int &linkId, 
         { DCGM_FI_DEV_NVLINK_THROUGHPUT_L15, DCGM_FI_DEV_NVLINK_THROUGHPUT_L17, 15 },
         { DCGM_FI_DEV_NVLINK_THROUGHPUT_L0_BYTES_PER_SECOND, DCGM_FI_DEV_NVLINK_THROUGHPUT_L17_BYTES_PER_SECOND, 0 },
     } };
-    static constexpr std::array<NvLinkFieldRange, 1> txRanges  = { {
+    static constexpr std::array<NvLinkFieldRange, 2> txRanges  = { {
         { DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L0, DCGM_FI_DEV_NVLINK_TX_THROUGHPUT_L17, 0 },
+        { DCGM_FI_DEV_NVLINK_TX_L0_BYTES_PER_SECOND, DCGM_FI_DEV_NVLINK_TX_L17_BYTES_PER_SECOND, 0 },
     } };
-    static constexpr std::array<NvLinkFieldRange, 1> rxRanges  = { {
+    static constexpr std::array<NvLinkFieldRange, 2> rxRanges  = { {
         { DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L0, DCGM_FI_DEV_NVLINK_RX_THROUGHPUT_L17, 0 },
+        { DCGM_FI_DEV_NVLINK_RX_L0_BYTES_PER_SECOND, DCGM_FI_DEV_NVLINK_RX_L17_BYTES_PER_SECOND, 0 },
     } };
 
     if (TryGetLinkIdFromRanges(fieldId, allRanges, linkId))
@@ -497,10 +514,9 @@ NvLinkBandwidthSampleIntent TranslateNvLinkBandwidthResult(DcgmNvLinkBandwidthRa
 
     double valueDbl = static_cast<double>(currentSum - previous->rawValue);
     valueDbl /= timeDiffSec; /* Convert to KiB/sec */
-    valueDbl = ScaleNvLinkCombinedThroughputKiBPerSec(valueDbl, fieldId);
 
     return { .shouldAppend        = true,
-             .value               = static_cast<long long>(valueDbl),
+             .value               = ScaleNvLinkThroughputKiBPerSec(valueDbl, fieldId),
              .rawValue            = currentSum,
              .timestampUsec       = fieldTimestamp,
              .shouldSetLastStatus = true,

@@ -25,9 +25,9 @@
 #include "dcgm_structs.h"
 #include "timelib.h"
 #include <CudaCommon.h>
-#include <CudaCommonAnyPtr.hpp>
+#include <CudaCommonAnyRef.hpp>
 #include <CudaOpsAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <NvvsStructs.h>
 
 #define CTX_CREATED 0x0
@@ -40,7 +40,7 @@ public:
     CUdevice cuDevice {};
     CUcontext cuContext {};
 
-    ContextCreateDevice(DcgmNs::DcgmOpsAnyPtr dcgmOps, CudaOpsAnyPtr cudaOps)
+    ContextCreateDevice(DcgmNs::DcgmOpsAnyRef dcgmOps, CudaOpsAnyRef cudaOps)
         : PluginDevice(dcgmOps, cudaOps)
     {}
 
@@ -49,18 +49,18 @@ public:
                         const char *pciBusId,
                         Plugin *p,
                         DcgmHandle &handle,
-                        DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                        CudaOpsAnyPtr cudaOps,
-                        CudaCommonAnyPtr cudaCommon)
+                        DcgmNs::DcgmOpsAnyRef dcgmOps,
+                        CudaOpsAnyRef cudaOps,
+                        CudaCommonAnyRef cudaCommon)
         : PluginDevice(testName, ndi, pciBusId, p, dcgmOps, handle.GetHandle(), cudaOps)
         , cuContext(0)
     {
         char buf[256] {};
         const char *errorString = nullptr;
         dcgmDeviceAttributes_t attr {};
-        attr.version = dcgmDeviceAttributes_version3;
+        attr.version = dcgmDeviceAttributes_version4;
 
-        dcgmReturn_t ret = dcgmOps->dcgmGetDeviceAttributes(handle.GetHandle(), ndi, &attr);
+        dcgmReturn_t ret = dcgmOps.dcgmGetDeviceAttributes(handle.GetHandle(), ndi, &attr);
 
         if (ret != DCGM_ST_OK)
         {
@@ -71,13 +71,13 @@ public:
             throw d;
         }
 
-        CUresult cuSt = cudaOps->cuInit(0);
+        CUresult cuSt = cudaOps.cuInit(0);
 
         if (cuSt)
         {
             DcgmError d { gpuId };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cuInit");
-            cudaOps->cuGetErrorString(cuSt, &errorString);
+            cudaOps.cuGetErrorString(cuSt, &errorString);
             if (errorString != NULL)
             {
                 snprintf(buf,
@@ -85,18 +85,18 @@ public:
                          ": '%s' (%d)%s",
                          errorString,
                          static_cast<int>(cuSt),
-                         cudaCommon->GetAdditionalCuInitDetail(cuSt));
+                         cudaCommon.GetAdditionalCuInitDetail(cuSt));
                 d.AddDetail(buf);
             }
             throw d;
         }
 
-        cuSt = cudaOps->cuDeviceGetByPCIBusId(&cuDevice, attr.identifiers.pciBusId);
+        cuSt = cudaOps.cuDeviceGetByPCIBusId(&cuDevice, attr.identifiers.pciBusId);
         if (cuSt)
         {
             DcgmError d { gpuId };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CUDA_API, d, "cuDeviceGetByPCIBusId");
-            cudaOps->cuGetErrorString(cuSt, &errorString);
+            cudaOps.cuGetErrorString(cuSt, &errorString);
             if (errorString != NULL)
             {
                 snprintf(buf, sizeof(buf), ": '%s' (%d) for GPU %u", errorString, static_cast<int>(cuSt), this->gpuId);
@@ -113,9 +113,9 @@ public:
     ContextCreate(TestParameters *testParameters,
                   ContextCreatePlugin *plugin,
                   dcgmHandle_t handle,
-                  DcgmNs::DcgmOpsAnyPtr dcgmOps,
-                  CudaOpsAnyPtr cudaOps,
-                  CudaCommonAnyPtr cudaCommon);
+                  DcgmNs::DcgmOpsAnyRef dcgmOps,
+                  CudaOpsAnyRef cudaOps,
+                  CudaCommonAnyRef cudaCommon);
     ~ContextCreate();
 
     /*************************************************************************/
@@ -166,7 +166,7 @@ public:
     {
         return CanCreateContext(
             theDevices, cuCtxCreateImpl, cuCtxDestroyImpl, [this](CUresult cuSt, const char **errStr) {
-                return m_cudaOps->cuGetErrorString(cuSt, errStr);
+                return m_cudaOps.cuGetErrorString(cuSt, errStr);
             });
     }
 
@@ -228,9 +228,9 @@ private:
     DcgmRecorder *m_dcgmRecorder;
     DcgmHandle m_dcgmHandle;
     DcgmGroup m_dcgmGroup;
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; /* DCGM API interface */
-    CudaOpsAnyPtr m_cudaOps;         //!< CUDA API interface.
-    CudaCommonAnyPtr m_cudaCommon;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; /* DCGM API interface */
+    CudaOpsAnyRef m_cudaOps;         //!< CUDA API interface.
+    CudaCommonAnyRef m_cudaCommon;
 };
 
 #endif

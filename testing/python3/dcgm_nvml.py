@@ -2355,6 +2355,10 @@ class struct_c_nvmlEventSet_t(Structure):
 
 c_nvmlEventSet_t = POINTER(struct_c_nvmlEventSet_t)
 
+NVML_EVENT_DATA_TYPE_NVML_EVENT = 0
+NVML_EVENT_DATA_TYPE_GPU_OPERATIONAL_EVENT = 1
+NVML_GPU_OPERATIONAL_EVENT_CONTEXT_TYPE_LEGACY_XID = 1
+
 nvmlEventTypeSingleBitEccError = 0x0000000000000001
 nvmlEventTypeDoubleBitEccError = 0x0000000000000002
 nvmlEventTypePState = 0x0000000000000004

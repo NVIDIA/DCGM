@@ -21,11 +21,15 @@ import json
 import logger
 import test_utils
 
-from importlib import import_module
-
 # global
 script_directory = os.path.dirname(__file__)
 compiled_file_name = "test_compiled_all.py"
+
+# Map of the name of each amortized decorator function in the compiled file
+# to its decorator tuple, and the functions it calls. It is empty until
+# run_compilation() runs. Groups with an empty decorator tuple run their
+# functions without amortized decorators.
+compiled_groups = {}
 
 # load from JSON
 file_path = script_directory + "/config_tests.json"
@@ -320,13 +324,18 @@ def get_all_functions(test_file_names,
 
                         decorator_tuple = tuple(decorators)
 
-                    if decorator_tuple in decorators_map:
+                    # Functions without amortized decorators each get a
+                    # group of their own. They share nothing, so this runs
+                    # them as before, and lets --procs spread them over its
+                    # workers.
+                    if len(decorator_tuple) != 0 and decorator_tuple in decorators_map:
                         amortized_decorator_name = decorators_map[decorator_tuple]
                     else:
                         amortized_decorator_name = "test_custom_function_" + \
                             str(decorator_index)
                         # map decorator tuple to amortized decorator name
-                        decorators_map[decorator_tuple] = amortized_decorator_name
+                        if len(decorator_tuple) != 0:
+                            decorators_map[decorator_tuple] = amortized_decorator_name
 
                         # map amortized decorator name to functions
                         amortized_decorators_map[amortized_decorator_name] = [
@@ -334,7 +343,9 @@ def get_all_functions(test_file_names,
                         decorator_index += 1
 
                     module_name = file.replace("/", ".")
-                    mod = import_module(module_name)
+                    mod = test_utils.import_test_module(module_name)
+                    if mod is None:
+                        continue
 
                     if option_parser.options.filter_tests:
                         if option_parser.options.filter_tests.search(
@@ -485,10 +496,13 @@ def run_compilation():
         # Sort test file names.
         test_file_names.sort()
 
-        # Get imports.
+        # Get imports. get_all_functions() only imports modules that have
+        # non-trampoline test functions, so import every module here to find
+        # all of the unsatisfied imports.
         for test_file_name in test_file_names:
-            new_file_content += "import {}\n".format(
-                test_file_name.replace("/", "."))
+            module_name = test_file_name.replace("/", ".")
+            test_utils.import_test_module(module_name)
+            new_file_content += "import {}\n".format(module_name)
 
             new_file_content += "\n"
 
@@ -509,7 +523,16 @@ def run_compilation():
     decorator_index = get_all_functions(trampoline_functions.keys(
     ), True, trampoline_functions, decorators_map, amortized_decorators_map, decorator_index)
 
+    # get_all_functions() is called once per test directory, so report import
+    # failures only after all of them have been tried.
+    test_utils.exit_on_import_failures()
+
     check_dupes(trampoline_functions, amortized_decorators_map)
+
+    compiled_groups.clear()
+    for group_name, (group_decorators, group_functions) in amortized_decorators_map.items():
+        if len(group_functions) != 0:
+            compiled_groups[group_name] = (group_decorators, group_functions)
 
     # Add imports that decorator requirements require.
     new_file_content += "import os\n\n"                    # import utilities

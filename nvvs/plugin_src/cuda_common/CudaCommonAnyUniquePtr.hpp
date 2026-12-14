@@ -25,7 +25,7 @@
 #else
 #error "Could not find CudaCommon header"
 #endif
-#include "CudaCommonAnyPtr.hpp"
+#include "CudaCommonAnyRef.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -157,10 +157,11 @@ public:
                     auto *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> CudaCommonAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> CudaCommonAnyRef {
                     auto const *pUnique = std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> const *>(pStorage));
-                    return CudaCommonAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return CudaCommonAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -269,10 +270,11 @@ public:
                     auto *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
                     return *pUnique == nullptr;
                 },
-                // AsAnyPtr
-                [](void const *pStorage) -> CudaCommonAnyPtr {
+                // AsAnyRef
+                [](void const *pStorage) -> CudaCommonAnyRef {
                     auto const *pUnique = *std::launder(reinterpret_cast<std::unique_ptr<T, Deleter> *const *>(pStorage));
-                    return CudaCommonAnyPtr(pUnique->get());
+                    assert(*pUnique != nullptr);
+                    return CudaCommonAnyRef(*pUnique->get());
                 },
             };
             m_pVTable = &vTable;
@@ -337,10 +339,10 @@ public:
         return this;
     }
 
-    // Convert to CudaCommonAnyPtr
-    CudaCommonAnyPtr AsAnyPtr() const
+    // Convert to CudaCommonAnyRef
+    CudaCommonAnyRef AsAnyRef() const
     {
-        return m_pVTable->CudaCommonAsAnyPtr(this->m_storage);
+        return m_pVTable->CudaCommonAsAnyRef(this->m_storage);
     }
 
     // Declare type's functions
@@ -421,7 +423,7 @@ private:
         void (*CudaCommonReset)(void *);
         bool (*CudaCommonCompare)(void const *, void const *);
         bool (*CudaCommonEmpty)(void const *);
-        CudaCommonAnyPtr (*CudaCommonAsAnyPtr)(void const *);
+        CudaCommonAnyRef (*CudaCommonAsAnyRef)(void const *);
     };
 
     VTable const *m_pVTable;

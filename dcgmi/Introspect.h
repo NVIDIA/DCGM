@@ -19,7 +19,7 @@
 #include "Command.h"
 #include "CommandOutputController.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 #include <string.h>
 
@@ -32,13 +32,13 @@ using std::string;
 class Introspect
 {
 public:
-    explicit Introspect(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Introspect(DcgmNs::DcgmOpsAnyRef dcgmOps);
     virtual ~Introspect();
 
     dcgmReturn_t DisplayStats(dcgmHandle_t handle, bool forHostengine);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
 
     string readableMemory(long long bytes);
     string readablePercent(double p);
@@ -53,7 +53,7 @@ private:
 class DisplayIntrospectSummary : public Command
 {
 public:
-    DisplayIntrospectSummary(string hostname, bool forHostengine, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    DisplayIntrospectSummary(string hostname, bool forHostengine, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     dcgmReturn_t DoExecuteConnected() override;

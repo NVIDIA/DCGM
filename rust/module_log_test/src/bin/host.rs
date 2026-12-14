@@ -23,6 +23,7 @@
     clippy::panic,
     reason = "integration test harness"
 )]
+/// FFI types mirroring the host's logging record and callback.
 #[path = "../shared_types.rs"]
 mod shared_types;
 
@@ -38,11 +39,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+/// Signature of the plugin's exported `InitializePlugin` entry point.
 type InitFn = unsafe extern "C" fn(logging_callback: shared_types::hostEngineAppenderCallbackFp_t) -> i32;
+/// Signature of the plugin's exported `emit_log_events` function.
 type EmitFn = unsafe extern "C" fn();
 
+/// Number of records each plugin instance is expected to emit to its own callback.
 const EXPECTED_RECORDS_PER_PLUGIN: usize = 3;
 
+/// Command-line arguments of the host.
 #[derive(Parser)]
 #[command(
     name = "module_log_test_host",
@@ -73,6 +78,7 @@ mod tests {
     }
 }
 
+/// Clap value parser that accepts `path` only if it is an existing file.
 fn existing_plugin_path(path: PathBuf) -> Result<PathBuf, String> {
     if path.is_file() {
         Ok(path)
@@ -81,6 +87,7 @@ fn existing_plugin_path(path: PathBuf) -> Result<PathBuf, String> {
     }
 }
 
+/// Converts `path` to a [`CString`], rejecting non-UTF-8 paths and interior NUL bytes.
 fn plugin_path_to_cstring(path: &Path) -> Result<CString, String> {
     let path_str = path
         .to_str()
@@ -89,22 +96,32 @@ fn plugin_path_to_cstring(path: &Path) -> Result<CString, String> {
 }
 
 /// `log::Level` discriminants used by the test plugin sink (`level as usize`).
+/// Severity value of an error-level record.
 const SEVERITY_ERROR: u32 = 1;
+/// Severity value of an info-level record.
 const SEVERITY_INFO: u32 = 3;
+/// Severity value of a trace-level record.
 const SEVERITY_TRACE: u32 = 5;
 
 #[derive(Clone)]
+/// Owned copy of a [`Record`] received by a callback.
 struct CapturedRecord {
+    /// Log message text.
     message: String,
+    /// Severity value of the record.
     severity: u32,
 }
 
+/// Per-callback capture state: a record counter and the captured records.
 struct CallbackState {
+    /// Number of records received since the last [`reset`](Self::reset).
     count: AtomicUsize,
+    /// Records received since the last [`reset`](Self::reset), in arrival order.
     records: Mutex<Vec<CapturedRecord>>,
 }
 
 impl CallbackState {
+    /// Creates empty capture state.
     const fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
@@ -112,11 +129,15 @@ impl CallbackState {
         }
     }
 
+    /// Clears the counter and captured records.
     fn reset(&self) {
         self.count.store(0, Ordering::Release);
         self.records.lock().unwrap().clear();
     }
 
+    /// Records `record` by incrementing the counter and storing a copy of its message and severity.
+    ///
+    /// `record.message` must point to a valid NUL-terminated string.
     fn push_record(&self, record: &Record) {
         self.count.fetch_add(1, Ordering::Relaxed);
         let message = unsafe { CStr::from_ptr(record.message) }
@@ -129,15 +150,26 @@ impl CallbackState {
         });
     }
 
+    /// Returns the current record count and a copy of the captured records.
     fn snapshot(&self) -> (usize, Vec<CapturedRecord>) {
         let records = self.records.lock().unwrap().clone();
         (self.count.load(Ordering::Acquire), records)
     }
 }
 
+/// Capture state for [`callback_1`].
 static CALLBACK_1: CallbackState = CallbackState::new();
+/// Capture state for [`callback_2`].
 static CALLBACK_2: CallbackState = CallbackState::new();
 
+/// Logging callback handed to the first plugin; captures records into [`CALLBACK_1`].
+///
+/// Panics are caught so they never cross the FFI boundary.
+///
+/// # Safety
+///
+/// If `record` is non-null, it must point to a valid [`Record`], and `record.message` must point
+/// to a valid NUL-terminated string, for the duration of the call.
 unsafe extern "C" fn callback_1(record: *const Record) {
     use std::panic::catch_unwind;
     catch_unwind(|| {
@@ -152,6 +184,14 @@ unsafe extern "C" fn callback_1(record: *const Record) {
     });
 }
 
+/// Logging callback handed to the second plugin; captures records into [`CALLBACK_2`].
+///
+/// Panics are caught so they never cross the FFI boundary.
+///
+/// # Safety
+///
+/// If `record` is non-null, it must point to a valid [`Record`], and `record.message` must point
+/// to a valid NUL-terminated string, for the duration of the call.
 unsafe extern "C" fn callback_2(record: *const Record) {
     use std::panic::catch_unwind;
     catch_unwind(|| {
@@ -166,8 +206,13 @@ unsafe extern "C" fn callback_2(record: *const Record) {
     });
 }
 
+/// A plugin library loaded into its own link-map namespace.
+///
+/// The library is closed with `dlclose` on drop.
 struct Plugin {
+    /// Handle returned by `dlmopen`.
     lib: *mut c_void,
+    /// Logging callback passed to `InitializePlugin`, or `None` for a plugin without a callback.
     callback: shared_types::hostEngineAppenderCallbackFp_t,
 }
 
@@ -180,6 +225,7 @@ impl Drop for Plugin {
     }
 }
 
+/// Returns the latest `dlerror()` message, or `"unknown"` if there is none.
 fn dlerror_message() -> String {
     // SAFETY: `dlerror()` returns a pointer to a static error string or null.
     let err = unsafe { dlerror() };
@@ -194,6 +240,7 @@ fn dlerror_message() -> String {
     }
 }
 
+/// Loads `lib_path` with `dlmopen` into a new link-map namespace and returns its handle.
 fn load_plugin(lib_path: &CStr) -> Result<*mut c_void, String> {
     // SAFETY: `dlmopen` loads a shared object in a new link-map namespace.
     let ptr = unsafe { dlmopen(LM_ID_NEWLM, lib_path.as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
@@ -207,6 +254,9 @@ fn load_plugin(lib_path: &CStr) -> Result<*mut c_void, String> {
     Ok(ptr)
 }
 
+/// Looks up the exported symbol `name` in `lib` and reinterprets it as `T`.
+///
+/// `T` must match the actual type of the exported symbol.
 fn resolve_symbol<T>(lib: *mut c_void, name: &CStr) -> Result<T, String> {
     // SAFETY: `dlsym` looks up an exported symbol in a loaded shared object.
     let sym = unsafe { dlsym(lib, name.as_ptr()) };
@@ -221,11 +271,15 @@ fn resolve_symbol<T>(lib: *mut c_void, name: &CStr) -> Result<T, String> {
     Ok(unsafe { std::mem::transmute_copy(&sym) })
 }
 
+/// Extracts the plugin instance id, the text before the first `:` with whitespace and quotes trimmed.
 fn extract_instance_token(message: &str) -> Option<String> {
     let (token, _rest) = message.split_once(':')?;
     Some(token.trim().trim_matches('"').to_owned())
 }
 
+/// Checks that a callback received exactly the expected records and returns their single instance id.
+///
+/// Verifies the record count, the set of severities, and that all messages carry the same instance id.
 fn verify_callback_records(callback_name: &str, count: usize, records: &[CapturedRecord]) -> Result<String, String> {
     if count != EXPECTED_RECORDS_PER_PLUGIN {
         return Err(format!(
@@ -262,6 +316,7 @@ fn verify_callback_records(callback_name: &str, count: usize, records: &[Capture
     Ok(tokens.into_iter().next().unwrap())
 }
 
+/// Checks that the two instance ids differ and that neither callback received the other instance's records.
 fn verify_cross_callback_isolation(
     id_a: &str,
     id_b: &str,
@@ -295,6 +350,7 @@ fn verify_cross_callback_isolation(
     Ok(())
 }
 
+/// Loads three plugin instances, emits log events from each, and verifies per-module log isolation.
 fn run() -> Result<(), String> {
     static LOGGER: OnceLock<()> = OnceLock::new();
     LOGGER.get_or_init(|| {
@@ -365,6 +421,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// Runs the test and exits with status 1 on failure.
 fn main() {
     match run() {
         Ok(()) => {

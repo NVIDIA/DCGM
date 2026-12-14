@@ -19,6 +19,9 @@
 
 #define DCGM_MAX_TEST_PREFIX_LEN 64
 
+/** Maximum size in bytes of a workload file delivered with the run-parameter broadcast. */
+#define DCGM_MNDIAG_MAX_WORKLOAD_SIZE 16384
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -73,6 +76,15 @@ typedef struct
 
 typedef struct
 {
+    char driverVersion[DCGM_MAX_STR_LENGTH];            //!< NVIDIA driver version.
+    char dcgmVersion[DCGM_MAX_STR_LENGTH];              //!< DCGM version.
+    unsigned int numGpus;                               //!< Number of valid entries in @ref gpus.
+    dcgmMultinodeGpuInfo_v1 gpus[DCGM_MAX_NUM_DEVICES]; //!< Active GPU inventory.
+    char hostname[DCGM_MAX_STR_LENGTH];                 //!< Name this host reports for itself.
+} dcgmMultinodeNodeInfo_v3;
+
+typedef struct
+{
     unsigned int headNodeId;
     dcgmMultinodeStatus_t response;
 } dcgmMultinodeResource_v1;
@@ -98,6 +110,22 @@ typedef struct
     unsigned int timeToRunSeconds;
     char testPrefix[DCGM_MAX_TEST_PREFIX_LEN];
 } dcgmMultinodeRunParams_v2;
+
+typedef struct
+{
+    unsigned int headNodeId;
+    dcgmRunMnDiag_v2 runMnDiag;
+    char testBinaryPath[DCGM_MAX_STR_LENGTH];
+    unsigned int timeToRunSeconds;
+    unsigned int startupAllowanceSeconds; /*!< Startup allowance in seconds added to timeToRunSeconds;
+                                               0 means the default. */
+    char testPrefix[DCGM_MAX_TEST_PREFIX_LEN];
+    char sessionUserName[DCGM_MAX_STR_LENGTH];  /*!< Head-node session user name; each node resolves its own UID for
+                                                     it, and that UID owns the workload file on every node. */
+    char workloadFileName[DCGM_MAX_STR_LENGTH]; //!< Bare workload file name; empty when the run has no workload file.
+    unsigned int workloadSize;                  //!< Number of valid bytes in @ref workloadContent.
+    char workloadContent[DCGM_MNDIAG_MAX_WORKLOAD_SIZE]; //!< Workload file bytes, not NUL-terminated.
+} dcgmMultinodeRunParams_v3;
 
 typedef struct
 {
@@ -141,11 +169,41 @@ typedef struct
     } requestData;
 } dcgmMultinodeRequest_v3;
 
-typedef dcgmMultinodeRequest_v3 dcgmMultinodeRequest_t;
+typedef struct
+{
+    unsigned int version;
+    dcgmMultinodeTestType_t testType;
+    dcgmMultinodeRequestType_t requestType;
+    union
+    {
+        dcgmMultinodeResource_v1 resource;
+        dcgmMultinodeAuthorization_v1 authorization;
+        dcgmMultinodeRunParams_v2 runParams;
+        dcgmMultinodeNodeInfo_v3 nodeInfo;
+    } requestData;
+} dcgmMultinodeRequest_v4;
+
+typedef struct
+{
+    unsigned int version;
+    dcgmMultinodeTestType_t testType;
+    dcgmMultinodeRequestType_t requestType;
+    union
+    {
+        dcgmMultinodeResource_v1 resource;
+        dcgmMultinodeAuthorization_v1 authorization;
+        dcgmMultinodeRunParams_v3 runParams;
+        dcgmMultinodeNodeInfo_v3 nodeInfo;
+    } requestData;
+} dcgmMultinodeRequest_v5;
+
+typedef dcgmMultinodeRequest_v5 dcgmMultinodeRequest_t;
 #define dcgmMultinodeRequest_version1 MAKE_DCGM_VERSION(dcgmMultinodeRequest_v1, 1)
 #define dcgmMultinodeRequest_version2 MAKE_DCGM_VERSION(dcgmMultinodeRequest_v2, 2)
 #define dcgmMultinodeRequest_version3 MAKE_DCGM_VERSION(dcgmMultinodeRequest_v3, 3)
-#define dcgmMultinodeRequest_version  dcgmMultinodeRequest_version3
+#define dcgmMultinodeRequest_version4 MAKE_DCGM_VERSION(dcgmMultinodeRequest_v4, 4)
+#define dcgmMultinodeRequest_version5 MAKE_DCGM_VERSION(dcgmMultinodeRequest_v5, 5)
+#define dcgmMultinodeRequest_version  dcgmMultinodeRequest_version5
 
 dcgmReturn_t DCGM_PUBLIC_API dcgmMultinodeRequest(dcgmHandle_t pDcgmHandle, dcgmMultinodeRequest_t *pRequest);
 

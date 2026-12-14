@@ -29,6 +29,7 @@
 #include <nvml_injection.h>
 #include <queue>
 #include <thread>
+#include <utility>
 #include <vector>
 
 
@@ -207,6 +208,66 @@ SCENARIO_METHOD(NvmlEventWaitTestFixture, "InjectedNvml: event wait v2 reads and
     CHECK(eventData.eventData == 79);
 }
 
+SCENARIO_METHOD(NvmlEventWaitTestFixture, "InjectedNvml: event wait v2 queues events in order")
+{
+    std::vector<nvmlDevice_t> devices;
+    REQUIRE(GetDevices(devices, 1) == NVML_SUCCESS);
+    InjectionArgument deviceArg(devices[0]);
+    auto const [uuidRet, uuid] = injectedNvml->GetString(deviceArg, INJECTION_UUID_KEY);
+    REQUIRE(uuidRet == NVML_SUCCESS);
+    auto const wrapped = GENERATE(false, true);
+    SetEventFile(fmt::format("{}"
+                             "  - uuid: {}\n    eventType: {}\n    eventData: 79\n"
+                             "  - uuid: {}\n    eventType: {}\n    eventData: 80\n"
+                             "  - uuid: {}\n    eventType: {}\n    eventData: 81\n",
+                             wrapped ? "events:\n" : "",
+                             uuid,
+                             nvmlEventTypeXidCriticalError,
+                             uuid,
+                             nvmlEventTypeXidCriticalError,
+                             uuid,
+                             nvmlEventTypeXidCriticalError));
+
+    nvmlEventData_t eventData {};
+    for (auto const xid : { 79ULL, 80ULL, 81ULL })
+    {
+        REQUIRE(nvmlEventSetWait_v2(nullptr, &eventData, 0) == NVML_SUCCESS);
+        CHECK(eventData.device == devices[0]);
+        CHECK(eventData.eventType == nvmlEventTypeXidCriticalError);
+        CHECK(eventData.eventData == xid);
+        CHECK(eventData.gpuInstanceId == NVML_GPU_INSTANCE_ID_ANY);
+        CHECK(eventData.computeInstanceId == NVML_COMPUTE_INSTANCE_ID_ANY);
+    }
+    CHECK(nvmlEventSetWait_v2(nullptr, &eventData, 0) == NVML_ERROR_TIMEOUT);
+    CHECK(eventData.eventData == 81);
+}
+
+SCENARIO_METHOD(NvmlEventWaitTestFixture, "InjectedNvml: invalid v2 batches preserve event state")
+{
+    std::vector<nvmlDevice_t> devices;
+    REQUIRE(GetDevices(devices, 1) == NVML_SUCCESS);
+    InjectionArgument deviceArg(devices[0]);
+    auto const [uuidRet, uuid] = injectedNvml->GetString(deviceArg, INJECTION_UUID_KEY);
+    REQUIRE(uuidRet == NVML_SUCCESS);
+    auto const invalidEvent = GENERATE("[]", "not-a-sequence", "[79]", "[{uuid: GPU-unknown}]");
+    SetEventFile(fmt::format("events: {}\n", invalidEvent));
+
+    nvmlEventData_t eventData {};
+    eventData.eventData = 123;
+    CHECK(nvmlEventSetWait_v2(nullptr, &eventData, 0) == NVML_ERROR_TIMEOUT);
+    CHECK(eventData.eventData == 123);
+
+    SetEventFile(fmt::format("events:\n"
+                             "  - uuid: {}\n    eventData: 79\n"
+                             "  - uuid: GPU-unknown\n    eventData: 80\n",
+                             uuid));
+    CHECK(nvmlEventSetWait_v2(nullptr, &eventData, 0) == NVML_ERROR_TIMEOUT);
+    CHECK(eventData.eventData == 123);
+    SetMissingEventFile();
+    CHECK(nvmlEventSetWait_v2(nullptr, &eventData, 0) == NVML_ERROR_TIMEOUT);
+    CHECK(eventData.eventData == 123);
+}
+
 SCENARIO_METHOD(NvmlEventWaitTestFixture, "InjectedNvml: event wait v3 reads an extended event file")
 {
     SetEventFile("uuid: GPU-test-uuid\n"
@@ -237,6 +298,10 @@ SCENARIO_METHOD(NvmlEventWaitTestFixture, "InjectedNvml: event wait v3 reads an 
     nvmlGpuOperationalEventConfig_v1_t config {};
     CHECK(nvmlEventSetRegisterGpuOperationalEvents_v1(nullptr, &config) == NVML_SUCCESS);
     CHECK(nvmlEventSetRegisterGpuOperationalEvents_v1(nullptr, nullptr) == NVML_ERROR_INVALID_ARGUMENT);
+    {
+        ScopedEnvVars disableGoeEvents("NVML_INJECTION_DISABLE_GOE_EVENTS", "1");
+        CHECK(nvmlEventSetRegisterGpuOperationalEvents_v1(nullptr, &config) == NVML_ERROR_NOT_SUPPORTED);
+    }
 
     nvmlEventSetWait_v3_t eventData {};
     eventData.timeoutMs = 17;
@@ -372,6 +437,25 @@ SCENARIO_METHOD(NvmlEventWaitTestFixture, "InjectedNvml: event wait v3 queues ev
     REQUIRE(nvmlEventSetGetContextData_v1(nullptr, &contextData) == NVML_SUCCESS);
     CHECK(contextData.dataSize == 4);
     CHECK((payload == std::array<unsigned char, 4> { 79, 0, 0, 0 }));
+
+    for (auto const &[errorName, expectedStatus] :
+         std::array { std::pair { "NOT_FOUND", NVML_ERROR_NOT_FOUND },
+                      std::pair { "NOT_SUPPORTED", NVML_ERROR_NOT_SUPPORTED },
+                      std::pair { "FUNCTION_NOT_FOUND", NVML_ERROR_FUNCTION_NOT_FOUND } })
+    {
+        CAPTURE(errorName);
+        ScopedEnvVars forceLegacyXidError("NVML_INJECTION_LEGACY_XID_ACCESSOR_ERROR", errorName);
+        legacyXid.xidCode = 123;
+        CHECK(nvmlEventSetGetGpuOperationalEventContextLegacyXid_v1(nullptr, &legacyXid) == expectedStatus);
+        CHECK(legacyXid.xidCode == 123);
+
+        payload              = {};
+        contextData.data     = payload.data();
+        contextData.dataSize = payload.size();
+        REQUIRE(nvmlEventSetGetContextData_v1(nullptr, &contextData) == NVML_SUCCESS);
+        CHECK(contextData.dataSize == 4);
+        CHECK((payload == std::array<unsigned char, 4> { 79, 0, 0, 0 }));
+    }
 
     REQUIRE(nvmlEventSetGetGpuOperationalEventContextLegacyXid_v1(nullptr, &legacyXid) == NVML_SUCCESS);
     CHECK(legacyXid.xidCode == 79);

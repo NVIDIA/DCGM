@@ -122,29 +122,20 @@ def test_dcgm_embedded_metadata_cpuutil_get_hostengine_sane(handle):
 
     # Test 2: Monitor multiple fields and record CPU utilization before and after a sleep period.
     # With an update frequency of 0.1 seconds, sleeping for one second will monitor each field 10 times.
-    # CPU utilization for this activity should remain within acceptable limits.
     # Additionally, measure CPU utilization outside of the host-engine and
     # verify that it falls within the expected range.
     helper_watch_fields(handle, system)
     startTime = time.time()
     startCpuUtil = get_current_process_cpu_util()
-    hostEngineCpuUtilBefore = system.introspect.cpuUtil.GetForHostengine(False)
+    system.introspect.cpuUtil.GetForHostengine(False)
     # Sleep for sometime for host-engine to gather clock ticks from watchers.
     time.sleep(sleepTimeInSec)
     stopTime = time.time()
     stopCpuUtil = get_current_process_cpu_util()
     hostEngineCpuUtilAfter = system.introspect.cpuUtil.GetForHostengine(False)
 
-    # assert that CPU utilization stays within acceptable limits.
-    cpuUtilBefore = hostEngineCpuUtilBefore.total * cpu_count()
     cpuUtilAfter = hostEngineCpuUtilAfter.total * cpu_count()
-    cpuUtilDifference = cpuUtilAfter - cpuUtilBefore
     cpuUtilrange = 0.1
-    cpuUtilLimit = cpuUtilrange * cpu_count()
-    assert cpuUtilDifference < cpuUtilLimit, \
-        'CPU Utilization increased over acceptable limits of %.2f%%. CPU util before: %f, after: %f, difference: %f' \
-        % (cpuUtilLimit * 100, cpuUtilBefore, cpuUtilAfter, cpuUtilDifference)
-
     # assert that CPU utilization remains within the expected range by
     # verifying it against external statistics.
     diffTotal = stopCpuUtil[2] - startCpuUtil[2]

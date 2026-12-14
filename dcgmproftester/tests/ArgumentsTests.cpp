@@ -253,8 +253,8 @@ TEST_CASE("dcgmproftester ArgumentSet uses defaults and field aliases")
 
         auto collected = CollectArguments(argumentSet);
         REQUIRE(collected.size() == 2);
-        CHECK(collected.front().m_parameters.m_fieldId == DCGM_FI_PROF_NVLINK_TX_BYTES);
-        CHECK(collected.back().m_parameters.m_fieldId == DCGM_FI_PROF_NVLINK_RX_BYTES);
+        CHECK(collected.front().m_parameters.m_fieldId == DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND);
+        CHECK(collected.back().m_parameters.m_fieldId == DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND);
     }
 
     SECTION("nonvlink alias stops before nvlink fields")
@@ -265,8 +265,8 @@ TEST_CASE("dcgmproftester ArgumentSet uses defaults and field aliases")
 
         auto collected = CollectArguments(argumentSet);
         REQUIRE_FALSE(collected.empty());
-        CHECK(collected.front().m_parameters.m_fieldId == DCGM_FI_PROF_FIRST_ID);
-        CHECK(collected.back().m_parameters.m_fieldId == DCGM_FI_PROF_PCIE_RX_BYTES);
+        CHECK(collected.front().m_parameters.m_fieldId == DCGM_FI_PROF_FIELD_FIRST_ID);
+        CHECK(collected.back().m_parameters.m_fieldId == DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND);
     }
 }
 
@@ -276,7 +276,7 @@ TEST_CASE("dcgmproftester ArgumentSet rejects invalid input")
     {
         ArgumentSet_t argumentSet("dcgmproftester", "test");
 
-        CHECK(ParseArgs(argumentSet, { "dcgmproftester", "-t", std::to_string(DCGM_FI_PROF_FIRST_ID - 1) })
+        CHECK(ParseArgs(argumentSet, { "dcgmproftester", "-t", std::to_string(DCGM_FI_PROF_FIELD_FIRST_ID - 1) })
               == DCGM_ST_BADPARAM);
     }
 

@@ -48,7 +48,9 @@ pub enum Stream {
 /// [`StreamSink::stdout`] or [`StreamSink::stderr`]; both are `const`, so a
 /// `StreamSink` may live in a `static`.
 pub struct StreamSink {
+    /// Standard stream the sink writes to.
     stream: Stream,
+    /// Records more verbose than this level are dropped.
     max_level: LevelFilter,
 }
 
@@ -83,6 +85,7 @@ impl StreamSink {
         self.stream
     }
 
+    /// Formats `record` as a single line and writes it to the selected stream.
     fn write_line(&self, record: &Record) {
         // SAFETY: `syscall(SYS_gettid)` takes no inputs and returns a small integer
         let tid = unsafe { nix::libc::syscall(nix::libc::SYS_gettid) };

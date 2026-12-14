@@ -308,7 +308,7 @@ dcgmReturn_t DcgmPolicyRegistry::UpdatePolicyOperator(unsigned short fieldId,
 /*****************************************************************************/
 dcgmReturn_t DcgmPolicyRegistry::UpdatePolicyEntities(unsigned short fieldId,
                                                       uint64_t policyId,
-                                                      std::vector<dcgmGroupEntityPair_t> const &entities)
+                                                      std::vector<DcgmPolicyEntity> const &entities)
 {
     auto result = ModifyPolicy(fieldId, policyId, [&](DcgmPolicy const &p) {
         return DcgmPolicy(p.GetFieldId(),
@@ -446,10 +446,11 @@ dcgmReturn_t DcgmPolicyRegistry::RecordViolation(dcgm_policy_violation_t const &
     auto const &entities = policy.GetEntities();
     if (!entities.empty())
     {
-        auto const entityIt = std::find_if(entities.begin(), entities.end(), [&violation](auto const &entity) {
-            return entity.entityGroupId == violation.entity.entityGroupId
-                   && entity.entityId == violation.entity.entityId;
-        });
+        auto const entityIt
+            = std::find_if(entities.begin(), entities.end(), [&violation](DcgmPolicyEntity const &entity) {
+                  return entity.entityGroupId == violation.entity.entityGroupId
+                         && entity.entityId == violation.entity.entityId;
+              });
         if (entityIt == entities.end())
         {
             return DCGM_ST_NO_DATA;
@@ -480,6 +481,16 @@ dcgmReturn_t DcgmPolicyRegistry::RecordViolation(dcgm_policy_violation_t const &
     // All validation passed; record only the runtime counters/timestamp.
     policy.RecordViolation(violation.timestamp);
     return DCGM_ST_OK;
+}
+
+/*****************************************************************************/
+void DcgmPolicyRegistry::ClearEntityRuntimeState(unsigned short fieldId, dcgmGroupEntityPair_t entity)
+{
+    auto const policyIt = m_policies.find(fieldId);
+    if (policyIt != m_policies.end())
+    {
+        m_lastNotifications.erase({ policyIt->second.GetPolicyId(), entity.entityGroupId, entity.entityId });
+    }
 }
 
 void DcgmPolicyRegistry::ClearRateLimitState(uint64_t policyId)

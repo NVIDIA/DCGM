@@ -17,7 +17,9 @@
 
 #include <CudaOps.hpp>
 
+#include <atomic>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 
 class MockCudaOps
@@ -40,17 +42,20 @@ public:
     std::function<cudaError_t(void **, size_t, unsigned int)> cudaHostAllocHandler;
     std::function<cudaError_t(void **, void *, unsigned int)> cudaHostGetDevicePointerHandler;
     std::function<cudaError_t(void **, size_t)> cudaMallocHandler;
-    cudaError_t cudaSetDeviceResult    = cudaSuccess;
-    cudaError_t cudaDeviceResetResult  = cudaSuccess;
-    cudaError_t cudaGetLastErrorResult = cudaSuccess;
+    std::function<cudaError_t(int *, int, int)> cudaDeviceCanAccessPeerHandler;
+    cudaError_t cudaSetDeviceResult        = cudaSuccess;
+    cudaError_t cudaDeviceResetResult      = cudaSuccess;
+    cudaError_t cudaGetLastErrorResult     = cudaSuccess;
+    cudaError_t cudaEventElapsedTimeResult = cudaSuccess;
+    float cudaEventElapsedTimeValue        = 0.0F;
     cudaDeviceProp cudaDeviceProperties {};
-    int cudaStubDeviceCount                  = 2;
-    int cudaDeviceCanAccessPeerValue         = 1;
-    int cudaSetDeviceCallCount               = 0;
-    int cudaDeviceCanAccessPeerCallCount     = 0;
-    int cudaDeviceEnablePeerAccessCallCount  = 0;
-    int cudaDeviceDisablePeerAccessCallCount = 0;
-    bool cudaStubAllocateMemory              = false;
+    int cudaStubDeviceCount                               = 2;
+    int cudaDeviceCanAccessPeerValue                      = 1;
+    std::atomic<int> cudaSetDeviceCallCount               = 0;
+    std::atomic<int> cudaDeviceCanAccessPeerCallCount     = 0;
+    std::atomic<int> cudaDeviceEnablePeerAccessCallCount  = 0;
+    std::atomic<int> cudaDeviceDisablePeerAccessCallCount = 0;
+    bool cudaStubAllocateMemory                           = false;
 
     CUresult cuInitResult                = CUDA_SUCCESS;
     CUresult cuStreamCreateResult        = CUDA_SUCCESS;
@@ -61,10 +66,14 @@ public:
     CUresult cuCtxCreateResult           = CUDA_SUCCESS;
     CUdeviceptr_v2 cuMemcpyDtoHValue     = 0;
     CUresult cuMemAllocResult            = CUDA_SUCCESS;
-    size_t cuMemGetInfoFree              = 0;
-    size_t cuMemGetInfoTotal             = 0;
-    const char *cuGetErrorStringValue    = nullptr;
-    CUcontext cuCtxGetCurrentValue       = nullptr;
+    std::optional<size_t> cuMemAllocationBudget; // Enables allocation tracking when set.
+    std::unordered_map<CUdeviceptr_v2, size_t> cuMemAllocations;
+    CUdeviceptr_v2 cuMemNextPointer   = 0x7000;
+    size_t cuMemFreeCount             = 0;
+    size_t cuMemGetInfoFree           = 0;
+    size_t cuMemGetInfoTotal          = 0;
+    const char *cuGetErrorStringValue = nullptr;
+    CUcontext cuCtxGetCurrentValue    = nullptr;
 
     cudaError_t cudaGetDeviceCount(int *cudaDeviceCount);
     cudaError_t cudaSetDevice(int device);

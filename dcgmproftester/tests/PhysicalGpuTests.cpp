@@ -65,9 +65,9 @@ struct PhysicalGpuFixture
     MockDcgmProfTester tester;
     Arguments_t::Parameters parameters = MakeOfflineParameters();
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps { &mockDcgmOps };
+    DcgmNs::DcgmOpsAnyRef dcgmOps { mockDcgmOps };
     MockCudaOps mockCudaOps;
-    CudaOpsAnyPtr cudaOps { &mockCudaOps };
+    CudaOpsAnyRef cudaOps { mockCudaOps };
     CudaWorkerThreadFactoryAnyUniquePtr cudaWorkerFactory { std::make_unique<MockCudaWorkerThreadFactory>() };
 };
 
@@ -967,7 +967,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu propagates NvLink peer selectio
     GIVEN("a GPU with multiple NvLink peers")
     {
         parameters.m_noDcgmValidation                      = true;
-        parameters.m_fieldId                               = DCGM_FI_PROF_NVLINK_TX_BYTES;
+        parameters.m_fieldId                               = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
         parameters.m_report                                = false;
         mockDcgmOps.m_entitiesGetLatestValuesState.handler = MakeValidGpuLatestValuesHandler();
 
@@ -1021,7 +1021,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu propagates NvLink peer selectio
     GIVEN("a GPU with no usable NvLink path")
     {
         parameters.m_noDcgmValidation                          = true;
-        parameters.m_fieldId                                   = DCGM_FI_PROF_NVLINK_TX_BYTES;
+        parameters.m_fieldId                                   = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
         parameters.m_report                                    = false;
         mockDcgmOps.m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         mockDcgmOps.m_entitiesGetLatestValuesState.handler     = MakeValidGpuLatestValuesHandler();
@@ -1056,7 +1056,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu propagates NvLink peer selectio
     GIVEN("a GPU whose topology query fails")
     {
         parameters.m_noDcgmValidation                          = true;
-        parameters.m_fieldId                                   = DCGM_FI_PROF_NVLINK_TX_BYTES;
+        parameters.m_fieldId                                   = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
         parameters.m_report                                    = false;
         mockDcgmOps.m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         mockDcgmOps.m_entitiesGetLatestValuesState.handler     = MakeValidGpuLatestValuesHandler();
@@ -1081,7 +1081,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu propagates NvLink peer selectio
     GIVEN("a GPU whose selected peer attributes cannot be read")
     {
         parameters.m_noDcgmValidation                          = true;
-        parameters.m_fieldId                                   = DCGM_FI_PROF_NVLINK_TX_BYTES;
+        parameters.m_fieldId                                   = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
         parameters.m_report                                    = false;
         mockDcgmOps.m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         mockDcgmOps.m_entitiesGetLatestValuesState.handler     = MakeValidGpuLatestValuesHandler();
@@ -1127,7 +1127,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu rejects NvLink runs in MIG mode
     {
         parameters.m_noDcgmValidation = true;
         parameters.m_report           = false;
-        parameters.m_fieldId          = DCGM_FI_PROF_NVLINK_RX_BYTES;
+        parameters.m_fieldId          = DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND;
 
         auto attributes                                        = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
         attributes.settings.migModeEnabled                     = 1;
@@ -1279,7 +1279,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu dispatches run commands for pro
 
         WHEN("PCIe TX bandwidth is dispatched")
         {
-            auto const fieldId = DCGM_FI_PROF_PCIE_TX_BYTES;
+            auto const fieldId = DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND;
             CAPTURE(fieldId);
             auto const [result, worker] = dispatchRunCommand(113, fieldId, false, false, false);
 
@@ -1305,7 +1305,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu dispatches run commands for pro
 
         WHEN("NvLink TX bandwidth is dispatched with a peer")
         {
-            auto const fieldId = DCGM_FI_PROF_NVLINK_TX_BYTES;
+            auto const fieldId = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND;
             CAPTURE(fieldId);
             auto const [result, worker] = dispatchRunCommand(116, fieldId, false, false, true);
 
@@ -1336,7 +1336,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu formats worker run commands for
                                    CommandCase { DCGM_FI_PROF_FP64_UTIL_RATIO, false, true, false },
                                    CommandCase { DCGM_FI_PROF_TENSOR_UTIL_RATIO, false, true, false },
                                    CommandCase { DCGM_FI_PROF_DRAM_UTIL_RATIO, false, false, false },
-                                   CommandCase { DCGM_FI_PROF_NVLINK_RX_BYTES, false, false, true });
+                                   CommandCase { DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND, false, false, true });
 
     GIVEN("a single fake CUDA worker for a representative profiling field")
     {
@@ -2188,7 +2188,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu processes fake worker ticks for
         {
             parameters.m_noDcgmValidation = true;
             parameters.m_report           = false;
-            parameters.m_fieldId          = DCGM_FI_PROF_NVLINK_RX_BYTES;
+            parameters.m_fieldId          = DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND;
             parameters.m_duration         = 1.25;
             parameters.m_reportInterval   = 0.125;
             auto attributes               = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
@@ -2238,7 +2238,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu processes fake worker ticks for
         {
             parameters.m_noDcgmValidation                          = true;
             parameters.m_report                                    = false;
-            parameters.m_fieldId                                   = DCGM_FI_PROF_PCIE_TX_BYTES;
+            parameters.m_fieldId                                   = DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND;
             parameters.m_duration                                  = 1.25;
             parameters.m_reportInterval                            = 0.125;
             mockDcgmOps.m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();
@@ -2274,7 +2274,7 @@ SCENARIO_METHOD(PhysicalGpuFixture, "PhysicalGpu processes fake worker ticks for
         {
             parameters.m_noDcgmValidation                          = true;
             parameters.m_report                                    = false;
-            parameters.m_fieldId                                   = DCGM_FI_PROF_PCIE_RX_BYTES;
+            parameters.m_fieldId                                   = DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND;
             parameters.m_duration                                  = 1.25;
             parameters.m_reportInterval                            = 0.125;
             mockDcgmOps.m_deviceAttributesState.overrideAttributes = DcgmNs::MockDcgmOps::MakeDefaultDeviceAttributes();

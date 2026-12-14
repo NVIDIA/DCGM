@@ -15,9 +15,10 @@
  */
 #pragma once
 
+#include <atomic>
 #include <set>
+#include <span>
 #include <stdexcept>
-#include <string_view>
 #include <vector>
 
 #include "DcgmDiagCallers.h"
@@ -35,16 +36,17 @@
 
 #define NVVS_PLUGIN_DIR "NVVS_PLUGIN_DIR"
 
-namespace
+namespace DcgmNs::Diag
 {
 
+/** Whether a privileged diagnostic rerun was executed. */
 enum class WasExecuted_t : bool
 {
     WAS_NOT_EXECUTED,
     WAS_EXECUTED
 };
 
-} //namespace
+} // namespace DcgmNs::Diag
 
 struct DetachedGpuInfo
 {
@@ -109,15 +111,27 @@ public:
      * @param[in,out] drd Diagnostic request; NVVS and EUD handling may update it.
      * @param[in,out] response Diagnostic results.
      * @param[in] connectionId Calling connection.
-     * @param[in] debugLogPath Diagnostic log path. If empty, use drd->debugLogFile; if both are empty, omit the log.
-     * @return DCGM_ST_OK on success; DCGM_ST_GROUP_IS_EMPTY, DCGM_ST_GROUP_INCOMPATIBLE, DCGM_ST_BADPARAM,
-     *         DCGM_ST_CALLER_ALREADY_STOPPED, or an error returned by group queries, running-state checks, NVVS, or
-     * EUD.
+     * @param[in] statsPath Host-selected statistics directory. Empty leaves the NVVS default unchanged.
+     * @return
+     * - DCGM_ST_OK on success.
+     * - DCGM_ST_GROUP_IS_EMPTY or DCGM_ST_GROUP_INCOMPATIBLE for an unsuitable group.
+     * - DCGM_ST_BADPARAM for invalid diagnostic parameters.
+     * - DCGM_ST_CALLER_ALREADY_STOPPED if the caller has stopped the diagnostic.
+     * - An error from group queries, running-state checks, NVVS or EUD.
      */
-    dcgmReturn_t RunDiag(dcgmRunDiag_v10 *drd,
+    dcgmReturn_t RunDiag(dcgmRunDiag_v12 *drd,
                          DcgmDiagResponseWrapper &response,
                          dcgm_connection_id_t connectionId,
-                         std::string_view debugLogPath = {});
+                         std::string_view statsPath = {});
+
+    /** Adds exact full-GPU profile guidance to a current diagnostic's incompatible-MIG system error.
+     *
+     * @param[in,out] response Response whose current errors are checked against the GPU's MIG hierarchy.
+     * @note Leaves the error unchanged unless a partial layout and complete trustworthy names are verified.
+     *       Preserves the original error prefix, error code, and other entries. Invoke after the diagnostic's
+     *       resource reservation has been released and without holding a lock across the core/NVML requests.
+     */
+    void EnrichMigConfigurationError(DcgmDiagResponseWrapper &response);
 
     /**
      * Run the diagnostic and requested policy action.
@@ -125,15 +139,15 @@ public:
      * @param[in] action Policy action to perform.
      * @param[in,out] response Diagnostic results.
      * @param[in] connectionId Calling connection.
-     * @param[in] debugLogPath Diagnostic log path. If empty, use drd->debugLogFile; if both are empty, omit the log.
+     * @param[in] statsPath Host-selected statistics directory. Empty leaves the NVVS default unchanged.
      * @return DCGM_ST_OK on success; DCGM_ST_CALLER_ALREADY_STOPPED, or an error returned by resource initialization,
      *         group queries, running-state checks, policy action, or RunDiag.
      */
-    dcgmReturn_t RunDiagAndAction(dcgmRunDiag_v10 *drd,
+    dcgmReturn_t RunDiagAndAction(dcgmRunDiag_v12 *drd,
                                   dcgmPolicyAction_t action,
                                   DcgmDiagResponseWrapper &response,
                                   dcgm_connection_id_t connectionId,
-                                  std::string_view debugLogPath = {});
+                                  std::string_view statsPath = {});
 
     /*
      * Stops a running diagnostic if any. Does not stop diagnostics that are not launched by nv-hostengine .
@@ -165,13 +179,13 @@ public:
      */
     dcgmReturn_t PerformNVVSExecute(std::string *stdoutStr,
                                     std::string *stderrStr,
-                                    dcgmRunDiag_v10 *drd,
+                                    dcgmRunDiag_v12 *drd,
                                     DcgmDiagResponseWrapper &response,
                                     dcgm_connection_id_t connectionId,
                                     std::string const &fakeGpuIds               = "",
                                     std::string const &entityIds                = "",
                                     ExecuteWithServiceAccount useServiceAccount = ExecuteWithServiceAccount::Yes,
-                                    std::string_view debugLogPath               = {});
+                                    std::string_view statsPath                  = {});
 
     /* Should not be made public... for testing purposes only */
     dcgmReturn_t PerformDummyTestExecute(std::string *stdoutStr, std::string *stderrStr);
@@ -185,6 +199,7 @@ public:
      * The executable to run and its arguments are placed in the cmds vector.
      *
      * @param cmdArgs: vector in which the args will be stored
+     * @param statsPath: host-selected statistics directory; empty preserves the NVVS configuration.
      * @param drd: struct containing details for the diag to run
      * @param diagResponseVersion: expected diag response version to be returned from nvvs.
      * @param configFileGuard: guard for the config file cleanup
@@ -196,13 +211,13 @@ public:
      *
      */
     dcgmReturn_t CreateNvvsCommand(std::vector<std::string> &cmdArgs,
-                                   dcgmRunDiag_v10 *drd,
+                                   dcgmRunDiag_v12 *drd,
                                    unsigned int diagResponseVersion,
                                    ConfigFileGuard &configFileGuard,
                                    std::string const &fakeGpuIds               = "",
                                    std::string const &entityIds                = "",
                                    ExecuteWithServiceAccount useServiceAccount = ExecuteWithServiceAccount::Yes,
-                                   std::string_view debugLogPath               = {});
+                                   std::string_view statsPath                  = {});
 
     /* perform external command - switched to public for testing*/
     dcgmReturn_t PerformExternalCommand(std::vector<std::string> &args,
@@ -252,6 +267,8 @@ protected:
     bool m_amShuttingDown; /* Is the diag manager in the process of shutting down?. This
                               is guarded by m_mutex and only set by ~DcgmDiagManager() */
 
+    mutable std::atomic_size_t m_nextMatrixSeedIndex { 0 }; /* Next matrix seed for a diagnostic NVVS process */
+
     /* Information about the callers of the diag */
     DcgmDiagCallers m_diagCallers;
 
@@ -270,7 +287,8 @@ protected:
             { SW_PLUGIN_NAME, DCGM_FI_DEV_DIAG_SOFTWARE_RESULT },
             { NVBANDWIDTH_PLUGIN_NAME, DCGM_FI_DEV_DIAG_NVBANDWIDTH_RESULT },
             { NCCL_TESTS_PLUGIN_NAME, DCGM_FI_DEV_DIAG_NCCL_TESTS_RESULT },
-            { CPU_SDC_PLUGIN_NAME, DCGM_FI_DEV_DIAG_CPU_SDC_RESULT } };
+            { CPU_SDC_PLUGIN_NAME, DCGM_FI_DEV_DIAG_CPU_SDC_RESULT },
+            { NIC_EUD_PLUGIN_NAME, DCGM_FI_DEV_DIAG_NIC_EUD_RESULT } };
 
     /* User-credential lookup, injectable for unit tests */
     UserCredentialsOpsAnyValue m_userCredentialsOps;
@@ -298,15 +316,19 @@ protected:
     void UpdateRunningNvvsState(pid_t value, uint64_t myTicket, std::optional<dcgm_connection_id_t> connectionId);
 
     /*
-     * Adds the arguments related to the run option based on the contents of the dcgmRunDiag_v10 struct.
+     * Adds the arguments related to the run option based on the contents of the dcgmRunDiag_v12 struct.
      */
-    dcgmReturn_t AddRunOptions(std::vector<std::string> &cmdArgs, dcgmRunDiag_v10 *drd) const;
+    dcgmReturn_t AddRunOptions(std::vector<std::string> &cmdArgs, dcgmRunDiag_v12 *drd) const;
 
-    void AddMiscellaneousNvvsOptions(std::vector<std::string> &cmdArgs,
-                                     dcgmRunDiag_v10 *drd,
-                                     std::string const &fakeGpuIds,
-                                     std::string const &entityIds,
-                                     std::string_view debugLogPath = {}) const;
+    dcgmReturn_t AddDebugLogFile(std::vector<std::string> &cmdArgs,
+                                 dcgmRunDiag_v12 const &drd,
+                                 ExecuteWithServiceAccount useServiceAccount) const;
+
+    dcgmReturn_t AddMiscellaneousNvvsOptions(std::vector<std::string> &cmdArgs,
+                                             dcgmRunDiag_v12 *drd,
+                                             std::string const &fakeGpuIds,
+                                             std::string const &entityIds,
+                                             std::string_view statsPath = {}) const;
 
     /*
      * Kill an active NVVS process within the specified number of retries.
@@ -333,7 +355,7 @@ protected:
      *
      * Returns: DCGM_ST_OK on success, DCGM_ST_GENERIC_ERROR on failure
      */
-    dcgmReturn_t AddConfigFile(dcgmRunDiag_v10 *drd,
+    dcgmReturn_t AddConfigFile(dcgmRunDiag_v12 *drd,
                                std::vector<std::string> &cmdArgs,
                                ConfigFileGuard &configFileGuard) const;
     static void AppendDummyArgs(std::vector<std::string> &args);
@@ -348,14 +370,15 @@ protected:
      */
     dcgmReturn_t PauseResumeHostEngine(bool pause);
 
-    std::tuple<WasExecuted_t, dcgmReturn_t> RerunEudDiagAsRoot(dcgmRunDiag_v10 *drd,
-                                                               std::string const &fakeGpuIds,
-                                                               std::string const &entityIds,
-                                                               std::unordered_set<std::string_view> const &testNames,
-                                                               dcgmReturn_t lastRunRet,
-                                                               DcgmDiagResponseWrapper &response,
-                                                               dcgm_connection_id_t connectionId,
-                                                               std::string_view debugLogPath);
+    std::tuple<DcgmNs::Diag::WasExecuted_t, dcgmReturn_t> RerunEudDiagAsRoot(
+        dcgmRunDiag_v12 *drd,
+        std::string const &fakeGpuIds,
+        std::string const &entityIds,
+        std::unordered_set<std::string> const &testNames,
+        dcgmReturn_t lastRunRet,
+        DcgmDiagResponseWrapper &response,
+        dcgm_connection_id_t connectionId,
+        std::string_view statsPath);
 
     /**
      * Update the diag status field in the Cache Manager.

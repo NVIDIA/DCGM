@@ -19,9 +19,9 @@
 #include <DcgmModuleCommandValidation.h>
 #include <DcgmProtocol.h>
 #include <dcgm_core_structs.h>
-#include <dcgm_diag_structs.h>
 #include <dcgm_health_structs.h>
 #include <dcgm_policy_structs.h>
+#include <diag/dcgm_diag_structs.h>
 
 #include <array>
 #include <cstddef>
@@ -63,41 +63,43 @@ TEST_CASE("DcgmModuleCommandValidation: full-sized exact-version command dispatc
     REQUIRE(header->length == sizeof(dcgm_core_msg_get_gpu_status_t));
 }
 
-TEST_CASE("DcgmModuleCommandValidation: version 13 diagnostic uses the version 12 message size")
+TEST_CASE("DcgmModuleCommandValidation: version 14 diagnostic uses the version 14 message size")
 {
     auto buffer = MakeModuleCommand(
-        DcgmModuleIdDiag, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version13, sizeof(dcgm_diag_msg_run_v12));
+        DcgmModuleIdDiag, DCGM_DIAG_SR_RUN, dcgm_diag_msg_run_version14, sizeof(dcgm_diag_msg_run_v14));
 
     auto const validation = PrepareModuleCommandForDispatch(buffer, DCGM_PROTO_MAX_MESSAGE_SIZE);
 
     CHECK(validation.status == DCGM_ST_OK);
     CHECK(validation.shouldDispatch);
-    CHECK(validation.dispatchBufferLength == sizeof(dcgm_diag_msg_run_v12));
+    CHECK(validation.dispatchBufferLength == sizeof(dcgm_diag_msg_run_v14));
 }
 
-TEST_CASE("DcgmModuleCommandValidation: prior diagnostic run messages are rejected")
+TEST_CASE("DcgmModuleCommandValidation: legacy diagnostic run messages remain supported")
 {
     struct VersionAndSize
     {
         unsigned int version;
         std::size_t size;
     };
-    for (auto const [version, size] : { VersionAndSize { dcgm_diag_msg_run_version5, sizeof(dcgm_diag_msg_run_v5) },
-                                        VersionAndSize { dcgm_diag_msg_run_version6, sizeof(dcgm_diag_msg_run_v6) },
-                                        VersionAndSize { dcgm_diag_msg_run_version7, sizeof(dcgm_diag_msg_run_v7) },
-                                        VersionAndSize { dcgm_diag_msg_run_version8, sizeof(dcgm_diag_msg_run_v8) },
-                                        VersionAndSize { dcgm_diag_msg_run_version9, sizeof(dcgm_diag_msg_run_v9) },
-                                        VersionAndSize { dcgm_diag_msg_run_version10, sizeof(dcgm_diag_msg_run_v10) },
-                                        VersionAndSize { dcgm_diag_msg_run_version11, sizeof(dcgm_diag_msg_run_v11) },
-                                        VersionAndSize { dcgm_diag_msg_run_version12, sizeof(dcgm_diag_msg_run_v12) } })
+    for (auto const &[version, size] :
+         { VersionAndSize { dcgm_diag_msg_run_version5, sizeof(dcgm_diag_msg_run_v5) },
+           VersionAndSize { dcgm_diag_msg_run_version6, sizeof(dcgm_diag_msg_run_v6) },
+           VersionAndSize { dcgm_diag_msg_run_version7, sizeof(dcgm_diag_msg_run_v7) },
+           VersionAndSize { dcgm_diag_msg_run_version8, sizeof(dcgm_diag_msg_run_v8) },
+           VersionAndSize { dcgm_diag_msg_run_version9, sizeof(dcgm_diag_msg_run_v9) },
+           VersionAndSize { dcgm_diag_msg_run_version10, sizeof(dcgm_diag_msg_run_v10) },
+           VersionAndSize { dcgm_diag_msg_run_version11, sizeof(dcgm_diag_msg_run_v11) },
+           VersionAndSize { dcgm_diag_msg_run_version12, sizeof(dcgm_diag_msg_run_v12) },
+           VersionAndSize { dcgm_diag_msg_run_version13, sizeof(dcgm_diag_msg_run_v12) } })
     {
         DYNAMIC_SECTION("version " << (version >> 24U))
         {
             auto buffer           = MakeModuleCommand(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN, version, size);
             auto const validation = PrepareModuleCommandForDispatch(buffer, DCGM_PROTO_MAX_MESSAGE_SIZE);
-            CHECK(validation.status == DCGM_ST_VER_MISMATCH);
-            CHECK_FALSE(validation.shouldDispatch);
-            CHECK(validation.shouldRespond);
+            CHECK(validation.status == DCGM_ST_OK);
+            CHECK(validation.shouldDispatch);
+            CHECK_FALSE(validation.shouldRespond);
             CHECK(buffer.size() == size);
         }
     }
@@ -186,7 +188,10 @@ TEST_CASE("DcgmModuleCommandValidation: field-policy commands dispatch")
             DCGM_POLICY_SR_GET_ONE, dcgm_policy_msg_get_one_version, sizeof(dcgm_policy_msg_get_one_t) },
         FieldPolicyCommand {
             DCGM_POLICY_SR_GET_ALL, dcgm_policy_msg_get_all_version, sizeof(dcgm_policy_msg_get_all_t) },
-        FieldPolicyCommand { DCGM_POLICY_SR_IMPORT, dcgm_policy_msg_import_version, sizeof(dcgm_policy_msg_import_t) },
+        FieldPolicyCommand {
+            DCGM_POLICY_SR_IMPORT, dcgm_policy_msg_import_version1, sizeof(dcgm_policy_msg_import_v1) },
+        FieldPolicyCommand {
+            DCGM_POLICY_SR_IMPORT, dcgm_policy_msg_import_version2, sizeof(dcgm_policy_msg_import_v2) },
         FieldPolicyCommand { DCGM_POLICY_SR_GET_VIOLATIONS,
                              dcgm_policy_msg_get_violations_version,
                              sizeof(dcgm_policy_msg_get_violations_t) },
@@ -244,6 +249,33 @@ TEST_CASE("DcgmModuleCommandValidation: health capability commands dispatch")
     }
 }
 
+TEST_CASE("DcgmModuleCommandValidation: entity-group entities commands dispatch for v2 and v3")
+{
+    struct VersionAndSize
+    {
+        unsigned int version;
+        std::size_t size;
+    };
+
+    for (auto const [version, size] : { VersionAndSize { dcgm_core_msg_get_entity_group_entities_version2,
+                                                         sizeof(dcgm_core_msg_get_entity_group_entities_v2) },
+                                        VersionAndSize { dcgm_core_msg_get_entity_group_entities_version3,
+                                                         sizeof(dcgm_core_msg_get_entity_group_entities_v3) } })
+    {
+        DYNAMIC_SECTION("version " << (version >> 24U))
+        {
+            auto buffer = MakeModuleCommand(DcgmModuleIdCore, DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES, version, size);
+            auto const validation = PrepareModuleCommandForDispatch(buffer, DCGM_PROTO_MAX_MESSAGE_SIZE);
+
+            CHECK(validation.status == DCGM_ST_OK);
+            CHECK(validation.shouldDispatch);
+            CHECK_FALSE(validation.shouldRespond);
+            CHECK(validation.dispatchBufferLength == size);
+            CHECK(buffer.size() == size);
+        }
+    }
+}
+
 TEST_CASE("DcgmModuleCommandValidation: variable-response command accepts request prefix and resizes")
 {
     auto constexpr prefixLength = offsetof(dcgm_core_msg_get_multiple_values_for_field_v2, fv.buffer);
@@ -297,4 +329,39 @@ TEST_CASE("DcgmModuleCommandValidation: resize is capped to max message size")
     REQUIRE(buffer.size() == maxSize);
     auto const *header = reinterpret_cast<dcgm_module_command_header_t const *>(buffer.data());
     REQUIRE(header->length == maxSize);
+}
+
+SCENARIO("DcgmModuleCommandValidation: supported diagnostic wire versions retain dispatch and size checks")
+{
+    struct Version
+    {
+        unsigned int value;
+        std::size_t size;
+    };
+    std::array const versions { Version { dcgm_diag_msg_run_version5, sizeof(dcgm_diag_msg_run_v5) },
+                                Version { dcgm_diag_msg_run_version6, sizeof(dcgm_diag_msg_run_v6) },
+                                Version { dcgm_diag_msg_run_version7, sizeof(dcgm_diag_msg_run_v7) },
+                                Version { dcgm_diag_msg_run_version8, sizeof(dcgm_diag_msg_run_v8) },
+                                Version { dcgm_diag_msg_run_version9, sizeof(dcgm_diag_msg_run_v9) },
+                                Version { dcgm_diag_msg_run_version10, sizeof(dcgm_diag_msg_run_v10) },
+                                Version { dcgm_diag_msg_run_version11, sizeof(dcgm_diag_msg_run_v11) },
+                                Version { dcgm_diag_msg_run_version12, sizeof(dcgm_diag_msg_run_v12) },
+                                Version { MAKE_DCGM_VERSION(dcgm_diag_msg_run_v12, 13),
+                                          sizeof(dcgm_diag_msg_run_v12) } };
+    for (auto const &version : versions)
+    {
+        CAPTURE(version.value);
+        auto complete       = MakeModuleCommand(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN, version.value, version.size);
+        auto const accepted = PrepareModuleCommandForDispatch(complete, DCGM_PROTO_MAX_MESSAGE_SIZE);
+        CHECK(accepted.status == DCGM_ST_OK);
+        CHECK(accepted.shouldDispatch);
+        CHECK_FALSE(accepted.shouldRespond);
+        CHECK(accepted.dispatchBufferLength == version.size);
+        CHECK(complete.size() == version.size);
+
+        auto truncated      = MakeModuleCommand(DcgmModuleIdDiag, DCGM_DIAG_SR_RUN, version.value, version.size - 1);
+        auto const rejected = PrepareModuleCommandForDispatch(truncated, DCGM_PROTO_MAX_MESSAGE_SIZE);
+        CHECK(rejected.status == DCGM_ST_BADPARAM);
+        CHECK_FALSE(rejected.shouldDispatch);
+    }
 }

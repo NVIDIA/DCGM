@@ -18,7 +18,7 @@
 #include "dcgm_structs.h"
 
 #include <CudaCompatibility.h>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <DcgmStringHelpers.h>
 #include <HangDetectMonitor.h>
@@ -41,8 +41,8 @@ namespace DcgmNs::Nvvs::Plugins::NVBandwidth
 
 constexpr int DEFAULT_CUDA_DRIVER_MAJOR_VERSION = 12;
 
-NVBandwidthPlugin::NVBandwidthPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon *nvvsCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+NVBandwidthPlugin::NVBandwidthPlugin(dcgmHandle_t handle, DcgmNs::DcgmOpsAnyUniquePtr dcgmOps, NvvsCommon &nvvsCommon)
+    : Plugin(dcgmOps.AsAnyRef())
     , m_dcgmOpsUnique(std::move(dcgmOps))
     , m_dcgmRecorder(handle, m_dcgmOps, nvvsCommon)
     , m_handle(handle)

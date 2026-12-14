@@ -17,6 +17,7 @@
 #include "MnDiagMpiRunner.h"
 #include "MnDiagCommon.h"
 #include "MnDiagProcessUtils.h"
+#include "MnDiagStateMachine.h"
 #include "MnDiagTempDir.h"
 #include <DcgmBuildInfo.hpp>
 #include <DcgmLogging.h>
@@ -549,6 +550,29 @@ void MnDiagMpiRunner::ParseDcgmMnDiagToMpiCommand(dcgmRunMnDiag_v2 const &drmnd)
         m_lastCommand.insert(m_lastCommand.begin(), "--allow-run-as-root");
     }
 
+    auto paramsMap = MergeParamsMap(drmnd, m_totalProcessCount);
+    if (!paramsMap.has_value())
+    {
+        m_lastCommand.clear();
+        return;
+    }
+
+    // Convert parameters to command-line arguments
+    std::vector<std::string> paramArgs
+        = ConvertParamsMapToArgs(*paramsMap, [this](std::string_view key) { return IsMultiTokenParameter(key); });
+
+    // Add all parameter arguments
+    m_lastCommand.insert(m_lastCommand.end(), paramArgs.begin(), paramArgs.end());
+
+    log_debug("MnDiagMpiRunner generated command with {} arguments from dcgmRunMnDiag_t: [{}]",
+              m_lastCommand.size(),
+              fmt::join(m_lastCommand, " "));
+}
+
+std::expected<std::unordered_map<std::string, std::string>, dcgmReturn_t> MnDiagMpiRunner::MergeParamsMap(
+    dcgmRunMnDiag_v2 const &drmnd,
+    unsigned int processCount) const
+{
     // Process user-supplied parameters before merging defaults. This lets derived
     // runners distinguish conflicting user parameters from values they supply by default.
     std::unordered_map<std::string, std::string> paramsMap;
@@ -565,8 +589,7 @@ void MnDiagMpiRunner::ParseDcgmMnDiagToMpiCommand(dcgmRunMnDiag_v2 const &drmnd)
                       drmnd.testParms[i],
                       testPrefix,
                       errorString(updateResult.error()));
-            m_lastCommand.clear();
-            return;
+            return std::unexpected(updateResult.error());
         }
     }
 
@@ -575,18 +598,19 @@ void MnDiagMpiRunner::ParseDcgmMnDiagToMpiCommand(dcgmRunMnDiag_v2 const &drmnd)
         paramsMap.try_emplace(key, value);
     }
 
-    AdjustParamsMap(paramsMap, m_totalProcessCount);
+    AdjustParamsMap(paramsMap, processCount);
+    return paramsMap;
+}
 
-    // Convert parameters to command-line arguments
-    std::vector<std::string> paramArgs
-        = ConvertParamsMapToArgs(paramsMap, [this](std::string_view key) { return IsMultiTokenParameter(key); });
-
-    // Add all parameter arguments
-    m_lastCommand.insert(m_lastCommand.end(), paramArgs.begin(), paramArgs.end());
-
-    log_debug("MnDiagMpiRunner generated command with {} arguments from dcgmRunMnDiag_t: [{}]",
-              m_lastCommand.size(),
-              fmt::join(m_lastCommand, " "));
+unsigned int MnDiagMpiRunner::GetTotalProcessCount(dcgmRunMnDiag_v2 const &drmnd) const
+{
+    unsigned int hostCount = 0;
+    int hostListSize       = std::min(static_cast<size_t>(DCGM_MNDIAG_MAX_NUM_HOSTS), std::size(drmnd.hostList));
+    for (int i = 0; i < hostListSize && drmnd.hostList[i][0] != '\0'; i++)
+    {
+        hostCount++;
+    }
+    return hostCount * m_coreProxy.GetGpuCount(GpuTypes::ActiveOnly);
 }
 
 std::expected<void, dcgmReturn_t> MnDiagMpiRunner::UpdateParamsMapFromRunParameter(
@@ -633,6 +657,11 @@ std::expected<std::chrono::milliseconds, dcgmReturn_t> MnDiagMpiRunner::GetTestR
         return std::chrono::seconds(*result);
     }
     return MnDiagConstants::DEFAULT_TIME_TO_RUN_SECONDS;
+}
+
+std::chrono::seconds MnDiagMpiRunner::GetStartupAllowance() const noexcept
+{
+    return MnDiagStateMachine::TimeoutValues::DEFAULT_STARTUP_ALLOWANCE_SEC;
 }
 
 dcgmReturn_t MnDiagMpiRunner::MnDiagOutputCallback(int fd, void *responseStruct, nodeInfoMap_t const &nodeInfo)

@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-set -ex
+set -eux
 
 HOST_TRIPLE=x86_64-unknown-linux-gnu
 RUST_TARGET=$ARCHITECTURE-unknown-linux-gnu
@@ -26,7 +26,7 @@ if [[ $RUST_TARGET != "$HOST_TRIPLE" ]]; then
 fi
 
 mkdir rust
-tar xf /tmp/downloads/rust.tar.xz -C rust --strip-components=1
+tar xf /downloads/rust.tar.xz -C rust --strip-components=1
 cd rust
 
 # Use Rust's distribution profile, but install only the tools needed by the build image.
@@ -107,15 +107,16 @@ fi
 cd ..
 rm -rf rust
 
-mkdir -p /.cargo
-cat <<EOF > /.cargo/config.toml
+export CARGO_HOME=/opt/install/.cargo
+mkdir -p "$CARGO_HOME"
+cat <<EOF > "$CARGO_HOME/config.toml"
 [target.$ARCHITECTURE-unknown-linux-gnu]
 linker = "/opt/cross/bin/$ARCHITECTURE-linux-gnu-gcc"
 EOF
 
 if [[ $ARCHITECTURE != "x86_64" ]]
 then
-cat <<EOF >> /.cargo/config.toml
+cat <<EOF >> "$CARGO_HOME/config.toml"
 runner = "/usr/bin/qemu-$ARCHITECTURE -L /opt/cross/$ARCHITECTURE-linux-gnu/sysroot"
 
 [target.x86_64-unknown-linux-gnu]

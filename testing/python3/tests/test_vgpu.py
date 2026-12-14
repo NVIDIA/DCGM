@@ -422,10 +422,11 @@ def test_dcgm_vgpu_default_status_handler(handle, gpuIds):
     newPolicy.parms[2].tag = 1
     newPolicy.parms[2].val.llval = 5
 
-    ret = dcgm_agent.dcgmPolicySet(handle, groupObj.GetId(), newPolicy, 0)
+    dcgmPolicy = GroupPolicy(handle, groupObj.GetId(), len(gpuIds))
+    ret = dcgmPolicy.Set(newPolicy, 0)
     assert (ret != dcgm_structs.DCGM_ST_BADPARAM), "Failed to work with NULL status handle: %d" % ret
 
-    policy = dcgm_agent.dcgmPolicyGet(handle, groupObj.GetId(), len(gpuIds), 0)
+    policy = dcgmPolicy.PolicyArray()
 '''
 
 

@@ -46,7 +46,7 @@ ignore=CVS
 # ignore-list. The regex matches against paths and can be in Posix or Windows
 # format. Because '\\' represents the directory delimiter on Windows systems,
 # it can't be used as an escape character.
-ignore-paths=
+ignore-paths=^libs_3rdparty/.*$
 
 # Files or directories matching the regular expression patterns are skipped.
 # The regex matches against base names, not paths. The default value ignores
@@ -82,7 +82,7 @@ persistent=yes
 
 # Minimum Python version to use for version dependent checks. Will default to
 # the version used to run pylint.
-py-version=3.12
+py-version=3.6
 
 # Discover python modules and packages in the file system subtree.
 recursive=no
@@ -92,10 +92,6 @@ recursive=no
 # directory used to determine a package namespace for modules located under the
 # source root.
 source-roots=.
-
-# When enabled, pylint would attempt to guess common misconfiguration and emit
-# user-friendly hints instead of false-positive error messages.
-suggestion-mode=yes
 
 # Allow loading of arbitrary C extensions. Extensions are imported into the
 # active Python interpreter and may run arbitrary code.
@@ -596,6 +592,7 @@ disable=abstract-method,
         too-many-lines,
         too-many-locals,
         too-many-nested-blocks,
+        too-many-positional-arguments,
         too-many-public-methods,
         too-many-return-statements,
         too-many-statements,
@@ -652,8 +649,6 @@ disable=abstract-method,
         use-sequence-for-iteration,
         use-symbolic-message-instead,
         using-constant-test,
-        using-final-decorator-in-unsupported-version,
-        using-f-string-in-unsupported-version,
         wildcard-import,
         wrong-exception-operation,
         wrong-import-order,

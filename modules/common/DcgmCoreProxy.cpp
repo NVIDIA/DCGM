@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
 #include <cstring>
 #include <fmt/format.h>
 
@@ -1151,26 +1152,6 @@ dcgmReturn_t DcgmCoreProxy::GetServiceAccount(std::string &serviceAccount) const
     return DCGM_ST_OK;
 }
 
-dcgmReturn_t DcgmCoreProxy::GetConfiguredLogFilePath(std::string &logFile) const
-{
-    dcgmCoreGetConfiguredLogFilePath_v1 query {};
-    initializeCoreHeader(
-        query.header, DcgmCoreReqIdGetConfiguredLogFilePath, dcgmCoreGetConfiguredLogFilePath_version1, sizeof(query));
-
-    if (auto const ret = m_coreCallbacks.postfunc(&query.header, m_coreCallbacks.poster); ret != DCGM_ST_OK)
-    {
-        return ret;
-    }
-
-    auto const length = strnlen(query.logFile, sizeof(query.logFile));
-    if (length == 0 || length == sizeof(query.logFile))
-    {
-        return DCGM_ST_BADPARAM;
-    }
-    logFile.assign(query.logFile, length);
-    return DCGM_ST_OK;
-}
-
 dcgmReturn_t DcgmCoreProxy::ReserveResources(unsigned int &token)
 {
     dcgmCoreResourceReserve_t query = {};
@@ -1450,4 +1431,85 @@ dcgmReturn_t DcgmCoreProxy::GetCudaComputeCapabilityMajorVersion(dcgm_field_eid_
     }
 
     return ret;
+}
+
+dcgmReturn_t DcgmCoreProxy::GetErrorThresholds(std::vector<DcgmNs::ErrorThresholds::Threshold> &thresholds) const
+{
+    /* The response may carry up to DCGM_CORE_MAX_THRESHOLDS entries, which is too large for the
+       stack, hence heap allocated. */
+    auto query = std::make_unique<dcgmCoreGetErrorThresholds_t>();
+    initializeCoreHeader(
+        query->header, DcgmCoreReqIdGetErrorThresholds, dcgmCoreGetErrorThresholds_version1, sizeof(*query));
+
+    // coverity[overrun-buffer-val]
+    dcgmReturn_t ret = m_coreCallbacks.postfunc(&query->header, m_coreCallbacks.poster);
+    if (ret != DCGM_ST_OK)
+    {
+        DCGM_LOG_ERROR << "[CoreProxy] Got error: " << errorString(ret) << " while getting the error thresholds";
+        return ret;
+    }
+
+    auto const count = std::min(query->response.count, static_cast<unsigned int>(DCGM_CORE_MAX_THRESHOLDS));
+
+    thresholds.clear();
+    thresholds.reserve(count);
+    for (unsigned int i = 0; i < count; i++)
+    {
+        auto const &entry = query->response.thresholds[i];
+        auto const fieldIdCount
+            = std::min(entry.fieldIdCount, static_cast<unsigned int>(DCGM_CORE_THRESHOLD_MAX_FIELD_IDS));
+
+        DcgmNs::ErrorThresholds::Threshold threshold;
+        threshold.name  = std::string(entry.name, strnlen(entry.name, sizeof(entry.name) - 1));
+        threshold.value = entry.value;
+        threshold.fieldIds.assign(entry.fieldIds, entry.fieldIds + fieldIdCount);
+        threshold.comparison = static_cast<DcgmNs::ErrorThresholds::Comparison>(entry.comparison);
+        threshold.system     = static_cast<dcgmErrorCategory_t>(entry.system);
+        threshold.severity   = static_cast<dcgmErrorSeverity_t>(entry.severity);
+
+        thresholds.push_back(std::move(threshold));
+    }
+
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t DcgmCoreProxy::GetErrorThresholdsChecksum(std::string &checksum) const
+{
+    dcgmCoreGetErrorThresholdsChecksum_t query {};
+    initializeCoreHeader(query.header,
+                         DcgmCoreReqIdGetErrorThresholdsChecksum,
+                         dcgmCoreGetErrorThresholdsChecksum_version1,
+                         sizeof(query));
+
+    dcgmReturn_t ret = m_coreCallbacks.postfunc(&query.header, m_coreCallbacks.poster);
+    if (ret != DCGM_ST_OK)
+    {
+        log_error("Error '{}' while getting the error-threshold checksum", errorString(ret));
+        return ret;
+    }
+
+    checksum
+        = std::string(query.response.checksum, strnlen(query.response.checksum, sizeof(query.response.checksum) - 1));
+
+    return DCGM_ST_OK;
+}
+
+dcgmReturn_t DcgmCoreProxy::GetConfiguredLogFilePath(std::string &logFile) const
+{
+    dcgmCoreGetConfiguredLogFilePath_v1 query {};
+    initializeCoreHeader(
+        query.header, DcgmCoreReqIdGetConfiguredLogFilePath, dcgmCoreGetConfiguredLogFilePath_version1, sizeof(query));
+
+    if (auto const ret = m_coreCallbacks.postfunc(&query.header, m_coreCallbacks.poster); ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
+    auto const length = strnlen(query.logFile, sizeof(query.logFile));
+    if (length == 0 || length == sizeof(query.logFile))
+    {
+        return DCGM_ST_BADPARAM;
+    }
+    logFile.assign(query.logFile, length);
+    return DCGM_ST_OK;
 }

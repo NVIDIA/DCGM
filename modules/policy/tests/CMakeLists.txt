@@ -34,6 +34,7 @@ target_sources(policyModuleTests
         ../DcgmPolicyCallbackRAII.cpp
         DcgmPolicyUtilsTests.cpp
         ../DcgmPolicyUtils.cpp
+        ../DcgmPolicyUtilsCore.cpp
         DcgmPolicyPersistentTests.cpp
         ../DcgmPolicyPersistent.cpp
 )
@@ -59,7 +60,7 @@ target_link_libraries(policyModuleTests
 )
 
 # Pulled in by DcgmPolicyPersistent (yaml-cpp) and DcgmPolicyNotificationRouter (jsoncpp)
-target_link_libraries(policyModuleTests PRIVATE yaml-cpp::yaml-cpp jsoncpp_static)
+target_link_libraries(policyModuleTests PRIVATE yaml-cpp::yaml-cpp jsoncpp_static Boost::iostreams)
 
 if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     catch_discover_tests(policyModuleTests EXTRA_ARGS --colour-mode ansi)

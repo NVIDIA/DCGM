@@ -42,6 +42,11 @@ x-node: &node
     - ${DCGM_INSTALL_DIR}/nv-hostengine:/usr/bin/nv-hostengine
     - ${DCGM_INSTALL_DIR}/dcgmi:/usr/bin/dcgmi
     - ${DCGM_INSTALL_DIR}/:/opt/dcgm/lib/
+    # Mount package data as a sibling of lib/ so the host engine and modules
+    # find data files via their moduleDir/../share/ search paths. Add new
+    # siblings here (e.g. ../etc/:/opt/dcgm/etc/:ro) when new package
+    # directories are needed at runtime.
+    - ../share/:/opt/dcgm/share/:ro
     - ../:/workspace/testing/
     # File generated dynamically at runtime by run_tests.sh based on -n NUM_WORKERS
     - ./dcgm_mndiag_test_config.json:/workspace/testing/dcgm_mndiag_test_config.json

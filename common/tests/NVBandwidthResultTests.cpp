@@ -159,6 +159,62 @@ TEST_CASE("NVBandwidthResult: Deserialize bandwidth_matrix rejects malformed JSO
             CHECK_THROWS_AS(DcgmNs::JsonSerialize::Deserialize<Matrix>(matrix), std::bad_optional_access);
         }
 
+        SECTION("matrix is an empty array")
+        {
+            Json::Value matrix(Json::arrayValue);
+
+            CHECK_FALSE(DcgmNs::JsonSerialize::TryDeserialize<Matrix>(matrix).has_value());
+        }
+
+        SECTION("matrix row is not an array")
+        {
+            Json::Value matrix(Json::arrayValue);
+            matrix.append(Json::Value(Json::objectValue));
+
+            CHECK_FALSE(DcgmNs::JsonSerialize::TryDeserialize<Matrix>(matrix).has_value());
+        }
+
+        SECTION("matrix row is empty")
+        {
+            Json::Value matrix(Json::arrayValue);
+            matrix.append(Json::Value(Json::arrayValue));
+
+            CHECK_FALSE(DcgmNs::JsonSerialize::TryDeserialize<Matrix>(matrix).has_value());
+        }
+
+        SECTION("matrix contains a non-string cell")
+        {
+            std::array<Json::Value, 6> const invalidCells {
+                Json::Value(12.5),
+                Json::Value(Json::objectValue),
+                Json::Value(Json::arrayValue),
+                Json::Value(),
+                Json::Value(true),
+                Json::Value(7),
+            };
+
+            for (auto const &invalidCell : invalidCells)
+            {
+                Json::Value row(Json::arrayValue);
+                row.append(invalidCell);
+                Json::Value matrix(Json::arrayValue);
+                matrix.append(row);
+
+                CAPTURE(invalidCell);
+                CHECK_FALSE(DcgmNs::JsonSerialize::TryDeserialize<Matrix>(matrix).has_value());
+            }
+        }
+
+        SECTION("matrix contains a partially numeric string")
+        {
+            Json::Value row(Json::arrayValue);
+            row.append("12.5junk");
+            Json::Value matrix(Json::arrayValue);
+            matrix.append(row);
+
+            CHECK_FALSE(DcgmNs::JsonSerialize::TryDeserialize<Matrix>(matrix).has_value());
+        }
+
         SECTION("matrix contains an out-of-range float")
         {
             Json::Value row(Json::arrayValue);
@@ -403,6 +459,41 @@ TEST_CASE("NVBandwidthResult: Deserialize TestCase with invalid bandwidth_matrix
     // Invalid TestCase parsing throws exceptions with Deserialize(...)
     REQUIRE_THROWS_AS(DcgmNs::JsonSerialize::Deserialize<TestCase>(root["nvbandwidth"]["testcases"][1]),
                       std::bad_optional_access);
+}
+
+TEST_CASE("NVBandwidthResult: Deserialize TestCase rejects malformed bandwidth_matrix shapes")
+{
+    using namespace DcgmNs::NvBandwidth;
+
+    Json::Value emptyMatrix(Json::arrayValue);
+
+    Json::Value objectRowMatrix(Json::arrayValue);
+    objectRowMatrix.append(Json::Value(Json::objectValue));
+
+    Json::Value nonStringCellRow(Json::arrayValue);
+    nonStringCellRow.append(true);
+    Json::Value nonStringCellMatrix(Json::arrayValue);
+    nonStringCellMatrix.append(nonStringCellRow);
+
+    Json::Value partialNumberRow(Json::arrayValue);
+    partialNumberRow.append("12.5junk");
+    Json::Value partialNumberMatrix(Json::arrayValue);
+    partialNumberMatrix.append(partialNumberRow);
+
+    std::array<Json::Value, 5> const invalidMatrices {
+        emptyMatrix, Json::Value(Json::objectValue), objectRowMatrix, nonStringCellMatrix, partialNumberMatrix,
+    };
+
+    for (auto const &invalidMatrix : invalidMatrices)
+    {
+        Json::Value testCase(Json::objectValue);
+        testCase["name"]             = "malformed matrix";
+        testCase["status"]           = "passed";
+        testCase["bandwidth_matrix"] = invalidMatrix;
+
+        CAPTURE(invalidMatrix);
+        CHECK_FALSE(DcgmNs::JsonSerialize::TryDeserialize<TestCase>(testCase).has_value());
+    }
 }
 
 TEST_CASE("NVBandwidthResult: Deserialize TestCase")

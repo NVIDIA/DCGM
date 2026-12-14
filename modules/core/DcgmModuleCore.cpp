@@ -22,6 +22,7 @@
 #include <DcgmGroupManager.h>
 #include <DcgmHostEngineHandler.h>
 #include <DcgmStringHelpers.h>
+#include <DcgmStructConversions.hpp>
 #include <DcgmTopology.hpp>
 #include <DcgmUtilities.h>
 #include <DcgmVersion.hpp>
@@ -53,7 +54,13 @@ dcgmReturn_t DcgmModuleCore::ProcessEntitiesGetLatestValuesImpl(MsgT &msg, unsig
         return ret;
     }
 
-    msg.header.length = sizeof(MsgT) - sizeof(msg.ev.buffer);
+    auto constexpr responsePrefixLength = sizeof(MsgT) - sizeof(msg.ev.buffer);
+    auto const messageLength            = static_cast<std::size_t>(msg.header.length);
+    auto const responseBufferCapacity   = messageLength > responsePrefixLength
+                                              ? std::min(messageLength - responsePrefixLength, sizeof(msg.ev.buffer))
+                                              : sizeof(msg.ev.buffer);
+
+    msg.header.length = static_cast<unsigned int>(responsePrefixLength);
 
     std::vector<dcgmGroupEntityPair_t> entities;
     std::vector<unsigned short> fieldIds;
@@ -148,17 +155,17 @@ dcgmReturn_t DcgmModuleCore::ProcessEntitiesGetLatestValuesImpl(MsgT &msg, unsig
         return DCGM_ST_OK;
     }
 
-    if (msg.ev.bufferSize > sizeof(msg.ev.buffer))
+    if (msg.ev.bufferSize > responseBufferCapacity)
     {
-        log_error("Buffer size too small, consider smaller request: {}>{}", msg.ev.bufferSize, sizeof(msg.ev.buffer));
-        msg.ev.bufferSize = sizeof(msg.ev.buffer);
+        log_error("Buffer size too small, consider smaller request: {}>{}", msg.ev.bufferSize, responseBufferCapacity);
+        msg.ev.bufferSize = static_cast<unsigned int>(responseBufferCapacity);
         msg.ev.cmdRet     = DCGM_ST_INSUFFICIENT_SIZE;
         return DCGM_ST_OK;
     }
 
     memcpy(&msg.ev.buffer, fvBufferBytes, (size_t)msg.ev.bufferSize);
 
-    msg.header.length = sizeof(MsgT) - sizeof(msg.ev.buffer) + msg.ev.bufferSize;
+    msg.header.length = static_cast<unsigned int>(responsePrefixLength + msg.ev.bufferSize);
     msg.ev.cmdRet     = DCGM_ST_OK;
 
     return DCGM_ST_OK;
@@ -224,7 +231,16 @@ dcgmReturn_t DcgmModuleCore::ProcessMessage(dcgm_module_command_header_t *module
                 dcgmReturn = ProcessGroupDestroy(*(dcgm_core_msg_group_destroy_t *)moduleCommand);
                 break;
             case DCGM_CORE_SR_GET_ENTITY_GROUP_ENTITIES:
-                dcgmReturn = ProcessGetEntityGroupEntities(*(dcgm_core_msg_get_entity_group_entities_t *)moduleCommand);
+                if (moduleCommand->version == dcgm_core_msg_get_entity_group_entities_version2)
+                {
+                    dcgmReturn
+                        = ProcessGetEntityGroupEntities(*(dcgm_core_msg_get_entity_group_entities_v2 *)moduleCommand);
+                }
+                else
+                {
+                    dcgmReturn
+                        = ProcessGetEntityGroupEntities(*(dcgm_core_msg_get_entity_group_entities_v3 *)moduleCommand);
+                }
                 break;
             case DCGM_CORE_SR_GROUP_GET_ALL_IDS:
                 dcgmReturn = ProcessGroupGetAllIds(*(dcgm_core_msg_group_get_all_ids_t *)moduleCommand);
@@ -346,7 +362,14 @@ dcgmReturn_t DcgmModuleCore::ProcessMessage(dcgm_module_command_header_t *module
                 dcgmReturn = ProcessGetFieldSummary(*(dcgm_core_msg_get_field_summary_t *)moduleCommand);
                 break;
             case DCGM_CORE_SR_PID_GET_INFO:
-                dcgmReturn = ProcessPidGetInfo(*(dcgm_core_msg_pid_get_info_t *)moduleCommand);
+                if (moduleCommand->version == dcgm_core_msg_pid_get_info_version1)
+                {
+                    dcgmReturn = ProcessPidGetInfo(*reinterpret_cast<dcgm_core_msg_pid_get_info_v1 *>(moduleCommand));
+                }
+                else
+                {
+                    dcgmReturn = ProcessPidGetInfo(*reinterpret_cast<dcgm_core_msg_pid_get_info_t *>(moduleCommand));
+                }
                 break;
             case DCGM_CORE_SR_CREATE_FAKE_ENTITIES:
                 dcgmReturn = ProcessCreateFakeEntities(*(dcgm_core_msg_create_fake_entities_t *)moduleCommand);
@@ -376,16 +399,16 @@ dcgmReturn_t DcgmModuleCore::ProcessMessage(dcgm_module_command_header_t *module
                 dcgmReturn
                     = ProcessGetGpuInstanceHierarchy(*(dcgm_core_msg_get_gpu_instance_hierarchy_t *)moduleCommand);
                 break;
+            case DCGM_CORE_SR_GET_FULL_GPU_MIG_PROFILE_NAMES:
+                dcgmReturn = ProcessGetFullGpuMigProfileNames(
+                    *(dcgm_core_msg_get_full_gpu_mig_profile_names_v1 *)moduleCommand);
+                break;
             case DCGM_CORE_SR_PROF_GET_METRIC_GROUPS:
                 dcgmReturn = ProcessProfGetMetricGroups(*(dcgm_core_msg_get_metric_groups_t *)moduleCommand);
                 break;
 
             case DCGM_CORE_SR_NVML_INJECT_FIELD_VALUE:
                 dcgmReturn = ProcessNvmlInjectFieldValue(*(dcgm_core_msg_nvml_inject_field_value_t *)moduleCommand);
-                break;
-
-            case DCGM_CORE_SR_NVML_CREATE_FAKE_ENTITY:
-                dcgmReturn = ProcessNvmlCreateFakeEntity(*(dcgm_core_msg_nvml_create_injection_gpu_t *)moduleCommand);
                 break;
 
             case DCGM_CORE_SR_PAUSE_RESUME:
@@ -591,11 +614,14 @@ dcgmReturn_t DcgmModuleCore::ProcessGroupDestroy(dcgm_core_msg_group_destroy_t &
     return DCGM_ST_OK;
 }
 
-dcgmReturn_t DcgmModuleCore::ProcessGetEntityGroupEntities(dcgm_core_msg_get_entity_group_entities_t &msg)
+template <typename MsgT>
+dcgmReturn_t DcgmModuleCore::ProcessGetEntityGroupEntitiesImpl(MsgT &msg,
+                                                               unsigned int versionMagic,
+                                                               dcgmReturn_t overflowStatus)
 {
     std::vector<dcgmGroupEntityPair_t> entities;
 
-    dcgmReturn_t ret = CheckVersion(&msg.header, dcgm_core_msg_get_entity_group_entities_version);
+    dcgmReturn_t ret = CheckVersion(&msg.header, versionMagic);
     if (DCGM_ST_OK != ret)
     {
         DCGM_LOG_ERROR << "Version mismatch";
@@ -613,12 +639,12 @@ dcgmReturn_t DcgmModuleCore::ProcessGetEntityGroupEntities(dcgm_core_msg_get_ent
         return DCGM_ST_OK;
     }
 
-    if (entities.size() > DCGM_ENTITY_GROUP_ENTITIES_MAX)
+    if (entities.size() > std::size(msg.entities.entities))
     {
         log_error("Entity group enumeration returned {} entities, exceeding the internal maximum of {}",
                   entities.size(),
-                  DCGM_ENTITY_GROUP_ENTITIES_MAX);
-        msg.entities.cmdRet = DCGM_ST_GENERIC_ERROR;
+                  std::size(msg.entities.entities));
+        msg.entities.cmdRet = overflowStatus;
         return DCGM_ST_OK;
     }
 
@@ -632,6 +658,18 @@ dcgmReturn_t DcgmModuleCore::ProcessGetEntityGroupEntities(dcgm_core_msg_get_ent
     msg.entities.cmdRet      = DCGM_ST_OK;
 
     return DCGM_ST_OK;
+}
+
+dcgmReturn_t DcgmModuleCore::ProcessGetEntityGroupEntities(dcgm_core_msg_get_entity_group_entities_v2 &msg)
+{
+    return ProcessGetEntityGroupEntitiesImpl(
+        msg, dcgm_core_msg_get_entity_group_entities_version2, DCGM_ST_INSUFFICIENT_SIZE);
+}
+
+dcgmReturn_t DcgmModuleCore::ProcessGetEntityGroupEntities(dcgm_core_msg_get_entity_group_entities_v3 &msg)
+{
+    return ProcessGetEntityGroupEntitiesImpl(
+        msg, dcgm_core_msg_get_entity_group_entities_version3, DCGM_ST_GENERIC_ERROR);
 }
 
 dcgmReturn_t DcgmModuleCore::ProcessGroupGetAllIds(dcgm_core_msg_group_get_all_ids_t &msg)
@@ -2006,6 +2044,33 @@ dcgmReturn_t DcgmModuleCore::ProcessFieldgroupOp(dcgm_core_msg_fieldgroup_op_t &
     return DCGM_ST_OK;
 }
 
+dcgmReturn_t DcgmModuleCore::ProcessPidGetInfo(dcgm_core_msg_pid_get_info_v1 &msg)
+{
+    auto ret = CheckVersion(&msg.header, dcgm_core_msg_pid_get_info_version1);
+    if (ret != DCGM_ST_OK)
+    {
+        log_error(
+            "PidGetInfo message version mismatch {} != {}", msg.header.version, dcgm_core_msg_pid_get_info_version1);
+        return ret;
+    }
+    if (msg.info.pidInfo.version != dcgmPidInfo_version2)
+    {
+        log_error("PidGetInfo version mismatch {} != {}", msg.info.pidInfo.version, dcgmPidInfo_version2);
+        msg.info.cmdRet = DCGM_ST_VER_MISMATCH;
+        return DCGM_ST_OK;
+    }
+
+    dcgmPidInfo_t info {};
+    info.version    = dcgmPidInfo_version;
+    info.pid        = msg.info.pidInfo.pid;
+    msg.info.cmdRet = DcgmHostEngineHandler::Instance()->GetProcessInfo(msg.info.groupId, &info);
+    if (msg.info.cmdRet == DCGM_ST_OK)
+    {
+        msg.info.cmdRet = DcgmNs::PopulateLegacyPidInfo(info, msg.info.pidInfo);
+    }
+    return DCGM_ST_OK;
+}
+
 dcgmReturn_t DcgmModuleCore::ProcessPidGetInfo(dcgm_core_msg_pid_get_info_t &msg)
 {
     dcgmReturn_t ret = CheckVersion(&msg.header, dcgm_core_msg_pid_get_info_version);
@@ -2228,6 +2293,24 @@ dcgmReturn_t DcgmModuleCore::ProcessGetGpuInstanceHierarchy(dcgm_core_msg_get_gp
     return DCGM_ST_OK;
 }
 
+dcgmReturn_t DcgmModuleCore::ProcessGetFullGpuMigProfileNames(dcgm_core_msg_get_full_gpu_mig_profile_names_v1 &msg)
+{
+    dcgmReturn_t const ret = CheckVersion(&msg.header, dcgm_core_msg_get_full_gpu_mig_profile_names_version1);
+    if (ret != DCGM_ST_OK)
+    {
+        return ret;
+    }
+
+    if (msg.profiles.version != dcgmMigProfileNameList_version1)
+    {
+        msg.cmdRet = DCGM_ST_VER_MISMATCH;
+        return DCGM_ST_OK;
+    }
+
+    msg.cmdRet = m_cacheManager->GetFullGpuMigProfileNames(msg.gpuId, msg.fullGpuSliceCount, msg.profiles);
+    return DCGM_ST_OK;
+}
+
 dcgmReturn_t DcgmModuleCore::ProcessProfGetMetricGroups(dcgm_core_msg_get_metric_groups_t &msg)
 {
     dcgmReturn_t dcgmReturn = CheckVersion(&msg.header, dcgm_core_msg_get_metric_groups_version);
@@ -2274,8 +2357,9 @@ dcgmReturn_t DcgmModuleCore::ProcessProfGetMetricGroups(dcgm_core_msg_get_metric
     mg->minorId                    = 0;
     mg->numFieldIds                = 0;
 
-    using FirstGroupRange
-        = DcgmStaticRange<DCGM_FI_PROF_FIRST_ID, DCGM_FI_PROF_NVOFA_UTIL_1_RATIO, DCGM_PROF_MAX_FIELD_IDS_PER_GROUP_V2>;
+    using FirstGroupRange = DcgmStaticRange<DCGM_FI_PROF_FIELD_FIRST_ID,
+                                            DCGM_FI_PROF_NVOFA_UTIL_1_RATIO,
+                                            DCGM_PROF_MAX_FIELD_IDS_PER_GROUP_V2>;
     for (unsigned int fieldId = FirstGroupRange::start; fieldId <= FirstGroupRange::end; fieldId++)
     {
         mg->fieldIds[mg->numFieldIds] = fieldId;
@@ -2287,7 +2371,7 @@ dcgmReturn_t DcgmModuleCore::ProcessProfGetMetricGroups(dcgm_core_msg_get_metric
     mg->minorId     = 0;
     mg->numFieldIds = 0;
 
-    using SecondGroupRange = DcgmStaticRange<DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST,
+    using SecondGroupRange = DcgmStaticRange<DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID,
                                              DCGM_FI_PROF_PEERMEM_CACHE_MISS,
                                              DCGM_PROF_MAX_FIELD_IDS_PER_GROUP_V2>;
     for (unsigned int fieldId = SecondGroupRange::start; fieldId <= SecondGroupRange::end; fieldId++)
@@ -2300,6 +2384,16 @@ dcgmReturn_t DcgmModuleCore::ProcessProfGetMetricGroups(dcgm_core_msg_get_metric
        are not contiguous with the legacy L0-L17 range above, so advertise them explicitly. */
     mg->fieldIds[mg->numFieldIds++] = DCGM_FI_PROF_NVLINK_TX_BYTES_PER_LINK_ID;
     mg->fieldIds[mg->numFieldIds++] = DCGM_FI_PROF_NVLINK_RX_BYTES_PER_LINK_ID;
+
+    static_assert((DCGM_FI_PROF_PEERMEM_CACHE_MISS - DCGM_FI_PROF_NVLINK_THROUGHPUT_LEGACY_FIRST_ID + 1) + 2
+                      + (DCGM_FI_PROF_FIELD_CACHE_RATIO_LAST_ID - DCGM_FI_PROF_FIELD_CACHE_RATIO_FIRST_ID + 1)
+                  <= DCGM_PROF_MAX_FIELD_IDS_PER_GROUP_V2);
+    for (unsigned int fieldId = DCGM_FI_PROF_FIELD_CACHE_RATIO_FIRST_ID;
+         fieldId <= DCGM_FI_PROF_FIELD_CACHE_RATIO_LAST_ID;
+         ++fieldId)
+    {
+        mg->fieldIds[mg->numFieldIds++] = fieldId;
+    }
 
     mg              = &msg.metricGroups.metricGroups[2]; /* Shortcut pointer */
     mg->majorId     = 2;
@@ -2635,29 +2729,6 @@ dcgmReturn_t DcgmModuleCore::ProcessRestoreNvmlInjectedGpu(dcgm_core_msg_remove_
     return DCGM_ST_OK;
 }
 #endif
-
-dcgmReturn_t DcgmModuleCore::ProcessNvmlCreateFakeEntity(dcgm_core_msg_nvml_create_injection_gpu_t &msg)
-{
-    dcgmReturn_t ret = CheckVersion(&msg.header, dcgm_core_msg_nvml_create_injection_gpu_version);
-    if (DCGM_ST_OK != ret)
-    {
-        DCGM_LOG_ERROR << "Version mismatch";
-        return ret;
-    }
-
-    if (!DcgmHostEngineHandler::Instance()->UsingInjectionNvml())
-    {
-        DCGM_LOG_ERROR << "Cannot create injection NVML device because we are using live NVML. "
-                       << " Set the environment variable " << INJECTION_MODE_ENV_VAR
-                       << " before starting the hostengine in order to use injection NVML.";
-        msg.info.cmdRet = DCGM_ST_NOT_SUPPORTED;
-        return DCGM_ST_OK;
-    }
-
-    msg.info.cmdRet = m_cacheManager->CreateNvmlInjectionDevice(msg.info.index);
-
-    return DCGM_ST_OK;
-}
 
 dcgmReturn_t DcgmModuleCore::ProcessSetLoggingSeverity(dcgm_core_msg_set_severity_t &msg)
 {

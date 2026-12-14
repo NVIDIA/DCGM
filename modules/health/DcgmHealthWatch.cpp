@@ -25,11 +25,15 @@
 #include <dcgm_structs_internal.h>
 #include <dcgm_test_apis.h>
 
+#include <fmt/format.h>
 #include <timelib.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <expected>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 //! Minimum field update interval (30 s in microseconds) enforced by most health watch subsystems.
@@ -38,6 +42,8 @@ static constexpr long long MIN_HEALTH_WATCH_UPDATE_INTERVAL_US
 
 // Forward declaration; definition lives further down at file scope.
 const char *EntityToString(dcgm_field_entity_group_t entityGroupId);
+
+namespace ErrorThresholds = DcgmNs::ErrorThresholds;
 
 namespace
 {
@@ -138,9 +144,13 @@ const char *EntityToString(dcgm_field_entity_group_t entityGroupId)
     } while (0)
 
 /*****************************************************************************/
-DcgmHealthWatch::DcgmHealthWatch(dcgmCoreCallbacks_t &dcc)
+DcgmHealthWatch::DcgmHealthWatch(dcgmCoreCallbacks_t &dcc, std::vector<DcgmNs::ErrorThresholds::Threshold> thresholds)
     : mpCoreProxy(dcc)
 {
+    /* Runs before anything is allocated: it throws when a required threshold is missing, and a
+       constructor that throws leaves the destructor unrun. */
+    BuildThresholds(std::move(thresholds));
+
     m_mutex = new DcgmMutex(0);
 
     mGroupWatchState.clear();
@@ -157,6 +167,35 @@ DcgmHealthWatch::~DcgmHealthWatch()
         delete (m_mutex);
         m_mutex = 0;
     }
+}
+
+/*****************************************************************************/
+void DcgmHealthWatch::BuildThresholds(std::vector<DcgmNs::ErrorThresholds::Threshold> thresholds)
+{
+    for (auto const name : c_requiredThresholds)
+    {
+        auto const it = std::ranges::find(thresholds, name, &DcgmNs::ErrorThresholds::Threshold::name);
+        if (it == thresholds.end())
+        {
+            throw std::runtime_error(
+                fmt::format("The DCGM error-threshold YAML file is missing the '{}' threshold.", name));
+        }
+
+        m_thresholds.emplace(std::string(name), std::move(*it));
+    }
+}
+
+/*****************************************************************************/
+double DcgmHealthWatch::ThresholdValue(std::string_view name) const
+{
+    auto const it = m_thresholds.find(name);
+    if (it == m_thresholds.end())
+    {
+        // BuildThresholds validates every threshold the health watches use, so this is unreachable.
+        log_error("No '{}' threshold was loaded.", name);
+        return 0.0;
+    }
+    return it->second.value;
 }
 
 /*****************************************************************************/
@@ -460,7 +499,15 @@ dcgmReturn_t DcgmHealthWatch::SetWatches(unsigned int groupId,
 
     if (groupSwitchIds.size() > 0)
     {
-        ret = SetNvSwitchWatches(groupSwitchIds, systems, watcher, updateInterval, maxKeepAge);
+        tmpRet = SetNvSwitchWatches(groupSwitchIds, systems, watcher, updateInterval, maxKeepAge);
+        if (tmpRet != DCGM_ST_OK)
+        {
+            log_error("Error {} from SetNvSwitchWatches", errorString(tmpRet));
+            if (ret == DCGM_ST_OK)
+            {
+                ret = tmpRet;
+            }
+        }
     }
 
     /* Make sure every field has updated */
@@ -468,7 +515,10 @@ dcgmReturn_t DcgmHealthWatch::SetWatches(unsigned int groupId,
     if (tmpRet != DCGM_ST_OK)
     {
         DCGM_LOG_ERROR << "UpdateAllFields() returned " << tmpRet;
-        ret = tmpRet;
+        if (ret == DCGM_ST_OK)
+        {
+            ret = tmpRet;
+        }
     }
 
     return ret;
@@ -693,76 +743,79 @@ dcgmReturn_t DcgmHealthWatch::MonitorWatches(unsigned int groupId,
 
         for (index = 0; index < DCGM_HEALTH_WATCH_COUNT_V4; index++)
         {
-            unsigned int bit = 1 << index;
+            unsigned int bit    = 1 << index;
+            dcgmReturn_t tmpRet = DCGM_ST_OK;
 
             switch (bit)
             {
                 case DCGM_HEALTH_WATCH_PCIE:
                     if (bit & healthSystemsMask && FitsGpuHardwareCheck(entityGroupId))
-                        ret = MonitorPcie(entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet = MonitorPcie(entityGroupId, entityId, startTime, endTime, response);
                     break;
                 case DCGM_HEALTH_WATCH_MEM:
                     if (bit & healthSystemsMask && FitsGpuHardwareCheck(entityGroupId))
-                        ret = MonitorMem(entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet = MonitorMem(entityGroupId, entityId, startTime, endTime, response);
                     break;
                 case DCGM_HEALTH_WATCH_INFOROM:
                     if (bit & healthSystemsMask && FitsGpuHardwareCheck(entityGroupId))
-                        ret = MonitorInforom(entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet = MonitorInforom(entityGroupId, entityId, startTime, endTime, response);
                     break;
                 case DCGM_HEALTH_WATCH_THERMAL:
                     if (bit & healthSystemsMask && FitsGpuHardwareCheck(entityGroupId))
                     {
-                        ret = MonitorThermal(entityGroupId, entityId, startTime, endTime, response);
-                        if (ret != DCGM_ST_OK)
+                        tmpRet = MonitorThermal(entityGroupId, entityId, startTime, endTime, response);
+                        if (tmpRet != DCGM_ST_OK)
                         {
                             break;
                         }
                     }
                     if (bit & healthSystemsMask && entityGroupId == DCGM_FE_CPU)
                     {
-                        ret = MonitorCpuThermal(entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet = MonitorCpuThermal(entityGroupId, entityId, startTime, endTime, response);
                     }
                     break;
                 case DCGM_HEALTH_WATCH_POWER:
                     if (bit & healthSystemsMask && FitsGpuHardwareCheck(entityGroupId))
                     {
-                        ret = MonitorPower(entityGroupId, entityId, startTime, endTime, response);
-                        if (ret != DCGM_ST_OK)
+                        tmpRet = MonitorPower(entityGroupId, entityId, startTime, endTime, response);
+                        if (tmpRet != DCGM_ST_OK)
                         {
                             break;
                         }
                     }
                     if (bit & healthSystemsMask && entityGroupId == DCGM_FE_CPU)
                     {
-                        ret = MonitorCpuPower(entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet = MonitorCpuPower(entityGroupId, entityId, startTime, endTime, response);
                     }
                     break;
                 case DCGM_HEALTH_WATCH_NVLINK:
                     if (bit & healthSystemsMask && FitsGpuHardwareCheck(entityGroupId))
                     {
-                        ret = MonitorNVLink(entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet = MonitorNVLink(entityGroupId, entityId, startTime, endTime, response);
                     }
                     break;
                 case DCGM_HEALTH_WATCH_DRIVER:
                     if (bit & healthSystemsMask && FitsGpuHardwareCheck(entityGroupId))
-                        ret = MonitorGpuRecoveryAction(entityGroupId, entityId, response);
+                        tmpRet = MonitorGpuRecoveryAction(entityGroupId, entityId, response);
                     break;
                 case DCGM_HEALTH_WATCH_NVSWITCH_NONFATAL:
                     if (bit & healthSystemsMask && entityGroupId == DCGM_FE_SWITCH)
                     {
-                        ret = MonitorNvSwitchErrorCounts(false, entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet
+                            = MonitorNvSwitchErrorCounts(false, entityGroupId, entityId, startTime, endTime, response);
                     }
                     break;
                 case DCGM_HEALTH_WATCH_NVSWITCH_FATAL:
                     if (bit & healthSystemsMask && entityGroupId == DCGM_FE_SWITCH)
                     {
-                        ret = MonitorNvSwitchErrorCounts(true, entityGroupId, entityId, startTime, endTime, response);
+                        tmpRet
+                            = MonitorNvSwitchErrorCounts(true, entityGroupId, entityId, startTime, endTime, response);
                     }
                     break;
                 case DCGM_HEALTH_WATCH_CONNECTX:
                     if (bit & healthSystemsMask && entityGroupId == DCGM_FE_CONNECTX)
                     {
-                        ret = MonitorConnectX(entityGroupId, entityId, response);
+                        tmpRet = MonitorConnectX(entityGroupId, entityId, response);
                     }
                     break;
                 default:
@@ -770,6 +823,11 @@ dcgmReturn_t DcgmHealthWatch::MonitorWatches(unsigned int groupId,
                     // continuously.
                     log_debug("Unhandled health bit {}", bit);
                     break;
+            }
+
+            if ((ret == DCGM_ST_OK) && (tmpRet != DCGM_ST_OK))
+            {
+                ret = tmpRet;
             }
         }
     }
@@ -1446,7 +1504,6 @@ dcgmReturn_t DcgmHealthWatch::SetNVLink(dcgm_field_entity_group_t entityGroupId,
     if (isBlackwellOrNewer)
     {
         // New NVLink recovery fields (Blackwell+ only)
-        ADD_WATCH(DCGM_FI_DEV_NVLINK_RECOVERY_SUCCESSFUL_TOTAL);
         ADD_WATCH(DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL);
     }
     else
@@ -1723,7 +1780,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorMemVolatileDbes(dcgm_field_entity_group_t e
     }
 
     // Fail for any volatile DBEs
-    if (sample.val.i64 > 0)
+    if (static_cast<double>(sample.val.i64) > ThresholdValue(ErrorThresholds::c_volatileDbe))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(
@@ -1758,7 +1815,8 @@ dcgmReturn_t DcgmHealthWatch::MonitorMemRetiredPending(dcgm_field_entity_group_t
         return ret;
     }
 
-    if (!DCGM_INT64_IS_BLANK(retiredPending.val.i64) && retiredPending.val.i64 != 0)
+    if (!DCGM_INT64_IS_BLANK(retiredPending.val.i64)
+        && static_cast<double>(retiredPending.val.i64) > ThresholdValue(ErrorThresholds::c_pendingPageRetirements))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_PENDING_PAGE_RETIREMENTS, d, entityId);
@@ -1821,21 +1879,23 @@ dcgmReturn_t DcgmHealthWatch::MonitorMemSbeDbeRetiredPages(dcgm_field_entity_gro
         totalRetiredPages += dbeRetiredPage.val.i64;
     }
 
-    // the combined total of retired pages should not be more than or equal to DCGM_LIMIT_MAX_RETIRED_PAGES
+    // the combined total of retired pages should not be more than or equal to max_retired_pages YAML threshold
     // which is set via bug 1665722
-    if (totalRetiredPages >= DCGM_LIMIT_MAX_RETIRED_PAGES)
+    auto const maxRetiredPages = ThresholdValue(ErrorThresholds::c_maxRetiredPages);
+    if (static_cast<double>(totalRetiredPages) >= maxRetiredPages)
     {
         DcgmError d { entityId };
-        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_RETIRED_PAGES_LIMIT, d, DCGM_LIMIT_MAX_RETIRED_PAGES, entityId);
+        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_RETIRED_PAGES_LIMIT, d, static_cast<int>(maxRetiredPages), entityId);
         SetResponse(entityGroupId, entityId, DCGM_HEALTH_RESULT_FAIL, DCGM_HEALTH_WATCH_MEM, d, response);
         return ret;
     }
 
-    // The dbe retired pages should not be more than DCGM_LIMIT_MAX_RETIRED_PAGES_SOFT_LIMIT
+    // The dbe retired pages should not be more than max_dbe_retired_pages_soft_limit YAML threshold
     // *AND* be accumulating more than 1 per week after the limit has been met
     // JIRA DCGM-458
+    auto const dbeRetiredPagesSoftLimit = ThresholdValue(ErrorThresholds::c_maxDbeRetiredPagesSoftLimit);
     if (!DCGM_INT64_IS_BLANK(dbeRetiredPage.val.i64)
-        && dbeRetiredPage.val.i64 > DCGM_LIMIT_MAX_RETIRED_PAGES_SOFT_LIMIT)
+        && static_cast<double>(dbeRetiredPage.val.i64) > dbeRetiredPagesSoftLimit)
     {
         // Check whether the rate of continuing page retirments (after the SOFT_LIMIT) meets the failure condition.
         dcgmReturn_t localReturn                  = DCGM_ST_OK;
@@ -1866,12 +1926,12 @@ dcgmReturn_t DcgmHealthWatch::MonitorMemSbeDbeRetiredPages(dcgm_field_entity_gro
         }
 
         int64_t dbePagesRetiredThisWeek = dbeRetiredPage.val.i64 - oneWeekAgoDbeRetiredPages.val.i64;
-        if (dbePagesRetiredThisWeek > 1)
+        if (static_cast<double>(dbePagesRetiredThisWeek) > ThresholdValue(ErrorThresholds::c_maxDbeRetiredPagesPerWeek))
         {
             // More than one page retired due to DBE in the past week, failure condition met.
             DcgmError d { entityId };
             DCGM_ERROR_FORMAT_MESSAGE(
-                DCGM_FR_RETIRED_PAGES_DBE_LIMIT, d, DCGM_LIMIT_MAX_RETIRED_PAGES_SOFT_LIMIT, entityId);
+                DCGM_FR_RETIRED_PAGES_DBE_LIMIT, d, static_cast<int>(dbeRetiredPagesSoftLimit), entityId);
             SetResponse(entityGroupId, entityId, DCGM_HEALTH_RESULT_FAIL, DCGM_HEALTH_WATCH_MEM, d, response);
         }
     }
@@ -1915,7 +1975,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorMemRowRemapFailures(dcgm_field_entity_group
     }
 
     // Fail for any volatile DBEs
-    if (sample.val.i64 > 0)
+    if (static_cast<double>(sample.val.i64) > ThresholdValue(ErrorThresholds::c_rowRemapFailure))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ROW_REMAP_FAILURE, d, entityId);
@@ -1953,7 +2013,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorMemRowRemapUncorrectable(dcgm_field_entity_
     }
 
     // Warn if uncorrectable row remaps meets or exceeds threshold
-    if (sample.val.i64 >= DCGM_LIMIT_MAX_ROW_REMAP_UNCORRECTABLE)
+    if (static_cast<double>(sample.val.i64) >= ThresholdValue(ErrorThresholds::c_maxRowRemapUncorrectable))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_UNCORRECTABLE_ROW_REMAP_LIMIT, d, entityId, sample.val.i64);
@@ -1995,7 +2055,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorMemUnrepairableFlag(dcgm_field_entity_group
     }
 
     // Fail if unrepairable memory flag is set (non-zero)
-    if (sample.val.i64 != 0)
+    if (static_cast<double>(sample.val.i64) != ThresholdValue(ErrorThresholds::c_faultyMemory))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_FAULTY_MEMORY, d, sample.val.i64, entityId);
@@ -2325,7 +2385,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorInforom(dcgm_field_entity_group_t entityGro
 
     auto const &sample = result.value().value();
 
-    if (!(sample.val.i64))
+    if (static_cast<double>(sample.val.i64) == ThresholdValue(ErrorThresholds::c_inforomValid))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CORRUPT_INFOROM, d, entityId);
@@ -2398,7 +2458,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorThermal(dcgm_field_entity_group_t entityGro
     violationTime = startValue.val.i64 >= endValue.val.i64 ? (startValue.val.i64 - endValue.val.i64)
                                                            : (endValue.val.i64 - startValue.val.i64);
 
-    if (violationTime)
+    if (static_cast<double>(violationTime) > ThresholdValue(ErrorThresholds::c_thermalViolation))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CLOCKS_EVENT_THERMAL, d, entityId);
@@ -2487,7 +2547,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorPower(dcgm_field_entity_group_t entityGroup
     violationTime = startValue.val.i64 >= endValue.val.i64 ? (startValue.val.i64 - endValue.val.i64)
                                                            : (endValue.val.i64 - startValue.val.i64);
 
-    if (violationTime)
+    if (static_cast<double>(violationTime) > ThresholdValue(ErrorThresholds::c_powerViolation))
     {
         DcgmError d { entityId };
         DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_CLOCKS_EVENT_POWER, d, entityId);
@@ -2706,6 +2766,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLink4Fields(dcgm_field_entity_group_t ent
 
     /* Note: Allow endTime to be in the future. 0 = blank = most recent record in time series */
 
+    auto const maxNvLinkError = ThresholdValue(ErrorThresholds::c_maxNvLink4Error);
     for (auto const field : fieldIds)
     {
         count = 1;
@@ -2738,7 +2799,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLink4Fields(dcgm_field_entity_group_t ent
         int64_t nvLinkError = (startValue.val.i64 >= endValue.val.i64) ? (startValue.val.i64 - endValue.val.i64)
                                                                        : (endValue.val.i64 - startValue.val.i64);
 
-        if (nvLinkError >= DCGM_LIMIT_MAX_NVLINK_ERROR)
+        if (static_cast<double>(nvLinkError) >= maxNvLinkError)
         {
             dcgm_field_meta_p fm = DcgmFieldGetById(field);
             char fieldTag[128];
@@ -2775,7 +2836,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLink4Fields(dcgm_field_entity_group_t ent
                     timeDiffInSec = (endTime - startTime) / 1000000.0;
                 }
                 double perSec = static_cast<double>(nvLinkError) / timeDiffInSec;
-                if (perSec >= DCGM_LIMIT_MAX_NVLINK_CRC_ERROR)
+                if (perSec >= ThresholdValue(ErrorThresholds::c_maxNvLinkCrcErrorRate))
                 {
                     res = DCGM_HEALTH_RESULT_FAIL;
                     DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_NVLINK_CRC_ERROR_THRESHOLD, d, perSec, fieldTag, entityId);
@@ -2787,7 +2848,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLink4Fields(dcgm_field_entity_group_t ent
                                               nvLinkError,
                                               fieldTag,
                                               entityId,
-                                              DCGM_LIMIT_MAX_NVLINK_ERROR);
+                                              static_cast<int>(maxNvLinkError));
                 }
             }
 
@@ -2824,6 +2885,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLink5Fields(dcgm_field_entity_group_t ent
         startTime = now - oneMinuteInUsec.count();
     }
 
+    auto const maxNvLinkError = ThresholdValue(ErrorThresholds::c_maxNvLink5Error);
     for (auto const field : fieldIds)
     {
         dcgm_field_meta_p fm = DcgmFieldGetById(field);
@@ -2876,7 +2938,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLink5Fields(dcgm_field_entity_group_t ent
         int64_t const nvLinkError = (startValue.val.i64 >= endValue.val.i64) ? (startValue.val.i64 - endValue.val.i64)
                                                                              : (endValue.val.i64 - startValue.val.i64);
 
-        if (nvLinkError >= DCGM_LIMIT_MAX_NVLINK_ERROR)
+        if (static_cast<double>(nvLinkError) >= maxNvLinkError)
         {
             DcgmError d { entityId };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_NVLINK_ERROR_CRITICAL, d, nvLinkError, fieldTag.c_str(), entityId);
@@ -3024,7 +3086,9 @@ dcgmReturn_t DcgmHealthWatch::MonitorNvSwitchErrorCounts(bool fatal,
             continue;
         }
 
-        if (!DCGM_INT64_IS_BLANK(sample.val.i64) && sample.val.i64 > 0)
+        auto const nvSwitchThreshold
+            = ThresholdValue(fatal ? ErrorThresholds::c_nvSwitchFatalError : ErrorThresholds::c_nvSwitchNonFatalError);
+        if (!DCGM_INT64_IS_BLANK(sample.val.i64) && static_cast<double>(sample.val.i64) > nvSwitchThreshold)
         {
             unsigned int linkId = (*fieldIdIter) - fieldIds->at(0);
             DcgmError d { entityId };
@@ -3199,6 +3263,45 @@ void DcgmHealthWatch::OnGroupRemove(unsigned int groupId)
     }
 
     dcgm_mutex_unlock(m_mutex);
+}
+
+/*****************************************************************************/
+void DcgmHealthWatch::ClearXidHistory(dcgm_field_eid_t gpuId)
+{
+    ClearXidHistory(std::span<dcgm_field_eid_t const>(&gpuId, 1));
+}
+
+/*****************************************************************************/
+void DcgmHealthWatch::ClearXidHistory(std::span<dcgm_field_eid_t const> gpuIds)
+{
+    log_debug("Cleared XID history for {} gpuId(s)", gpuIds.size());
+
+    // Allocating and freeing nodes can block, so the matching nodes are moved out under the lock into storage
+    // prepared before it, and freed after the lock is released. The keys of m_gpuXidHistory are XIDs that are in
+    // m_devastatingXids or m_subsystemXids, which are const after construction, so there are at most that many
+    // nodes per GPU to move, and the storage cannot fill up.
+    size_t maxXids = m_devastatingXids.size();
+    for (auto const &[subsystem, xidMap] : m_subsystemXids)
+    {
+        maxXids += xidMap.size();
+    }
+
+    using HistoryNode = std::unordered_set<dcgm_field_eid_t>::node_type;
+    std::vector<HistoryNode> removed;
+    removed.reserve(maxXids * gpuIds.size());
+
+    // One lock for all of the GPUs, so that no health check sees only some of them cleared.
+    DcgmLockGuard dlg(m_mutex);
+    for (auto &[xid, xidGpuIds] : m_gpuXidHistory)
+    {
+        for (auto const gpuId : gpuIds)
+        {
+            if (auto node = xidGpuIds.extract(gpuId); !node.empty())
+            {
+                removed.push_back(std::move(node));
+            }
+        }
+    }
 }
 
 /*****************************************************************************/
@@ -3684,6 +3787,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLinkErrorFields(dcgm_field_entity_group_t
 {
     // Lambda to check a single NVLink error field and report incidents
     auto checkNVLinkErrorField = [&](unsigned short fieldId,
+                                     double threshold,
                                      std::string_view errorDescription,
                                      dcgmHealthWatchResults_t severity) {
         auto result = CollectLatestInt64Sample(mpCoreProxy, entityGroupId, entityId, fieldId);
@@ -3691,7 +3795,7 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLinkErrorFields(dcgm_field_entity_group_t
         if (result.has_value() && result.value().has_value())
         {
             auto const &sample = result.value().value();
-            if (sample.val.i64 > 0)
+            if (static_cast<double>(sample.val.i64) > threshold)
             {
                 DcgmError d { entityId };
                 DCGM_ERROR_FORMAT_MESSAGE(
@@ -3728,21 +3832,28 @@ dcgmReturn_t DcgmHealthWatch::MonitorNVLinkErrorFields(dcgm_field_entity_group_t
     if (isBlackwellOrNewer)
     {
         // New NVLink recovery fields (Blackwell+ only)
-        checkNVLinkErrorField(DCGM_FI_DEV_NVLINK_RECOVERY_SUCCESSFUL_TOTAL,
-                              "link recovery successful events counter",
-                              DCGM_HEALTH_RESULT_WARN);
-        checkNVLinkErrorField(
-            DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL, "link recovery failed events counter", DCGM_HEALTH_RESULT_FAIL);
+        auto const maxNvLinkError = ThresholdValue(ErrorThresholds::c_nvLinkBlackwellError);
+        checkNVLinkErrorField(DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL,
+                              maxNvLinkError,
+                              "link recovery failed events counter",
+                              DCGM_HEALTH_RESULT_FAIL);
     }
     else
     {
         // Old NVLink error fields (Pre-Blackwell only, deprecated on Blackwell+)
-        checkNVLinkErrorField(
-            DCGM_FI_DEV_NVLINK_CRC_ERROR_TOTAL, "datalink layer CRC error counter", DCGM_HEALTH_RESULT_FAIL);
-        checkNVLinkErrorField(
-            DCGM_FI_DEV_NVLINK_RECOVERY_TOTAL, "datalink layer recovery error counter", DCGM_HEALTH_RESULT_FAIL);
-        checkNVLinkErrorField(
-            DCGM_FI_DEV_NVLINK_REPLAY_TOTAL, "datalink layer replay error counter", DCGM_HEALTH_RESULT_FAIL);
+        auto const maxNvLinkError = ThresholdValue(ErrorThresholds::c_nvLinkPreBlackwellError);
+        checkNVLinkErrorField(DCGM_FI_DEV_NVLINK_CRC_ERROR_TOTAL,
+                              maxNvLinkError,
+                              "datalink layer CRC error counter",
+                              DCGM_HEALTH_RESULT_FAIL);
+        checkNVLinkErrorField(DCGM_FI_DEV_NVLINK_RECOVERY_TOTAL,
+                              maxNvLinkError,
+                              "datalink layer recovery error counter",
+                              DCGM_HEALTH_RESULT_FAIL);
+        checkNVLinkErrorField(DCGM_FI_DEV_NVLINK_REPLAY_TOTAL,
+                              maxNvLinkError,
+                              "datalink layer replay error counter",
+                              DCGM_HEALTH_RESULT_FAIL);
     }
 
     return DCGM_ST_OK;

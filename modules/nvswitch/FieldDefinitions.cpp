@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,6 +20,9 @@
 
 #include "FieldIds.h"
 
+#include <limits>
+#include <type_traits>
+
 namespace DcgmNs
 {
 
@@ -39,6 +42,8 @@ const FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN> *FieldIdFind(unsigned sho
             map_entry(DCGM_FI_DEV_NVSWITCH_TEMP_SHUTDOWN_CELSIUS),
             map_entry(DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX),
             map_entry(DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX),
+            map_entry(DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL),
+            map_entry(DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL),
             map_entry(DCGM_FI_DEV_SXID_FATAL_ERROR),
             map_entry(DCGM_FI_DEV_SXID_NON_FATAL_ERROR),
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_REPLAY_ERROR_TOTAL),
@@ -48,6 +53,8 @@ const FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN> *FieldIdFind(unsigned sho
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_ECC_ERROR_TOTAL),
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX),
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX),
+            map_entry(DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL),
+            map_entry(DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL),
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_FATAL_ERRORS),
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_NON_FATAL_ERRORS),
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_CRC_ERROR_L0_TOTAL),
@@ -94,11 +101,14 @@ const FieldIdControlType<DCGM_FI_SYSTEM_FIELD_UNKNOWN> *FieldIdFind(unsigned sho
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_REMOTE_LINK_ID),
             map_entry(DCGM_FI_DEV_NVSWITCH_LINK_REMOTE_LINK_SID),
             map_entry(DCGM_FI_DEV_NVSWITCH_UUID),
-            map_entry(DCGM_FI_DEV_GPU_UUID),
             map_entry(DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT),
+            map_entry(DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS),
             map_entry(DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ),
             map_entry(DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_REV),
             map_entry(DCGM_FI_DEV_NVSWITCH_CURRENT_IDDQ_DVDD),
+            map_entry(DCGM_FI_DEV_NVSWITCH_IDDQ_AMPS),
+            map_entry(DCGM_FI_DEV_NVSWITCH_IDDQ_REV_AMPS),
+            map_entry(DCGM_FI_DEV_NVSWITCH_IDDQ_DVDD_AMPS),
             map_entry(DCGM_FI_DEV_NVSWITCH_POWER_VDD_WATTS),
             map_entry(DCGM_FI_DEV_NVSWITCH_POWER_DVDD_WATTS),
             map_entry(DCGM_FI_DEV_NVSWITCH_POWER_HVDD_WATTS) };
@@ -159,6 +169,24 @@ dcgmReturn_t DcgmNscqManager::UpdateFields(unsigned short fieldId,
             return;
         }
 
+        if constexpr (std::is_same_v<std::remove_cv_t<nscqFieldType>, nscq_link_throughput_t>)
+        {
+            bool const isTxByteTotal = dest->fieldId == DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL
+                                       || dest->fieldId == DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL;
+            bool const isRxByteTotal = dest->fieldId == DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL
+                                       || dest->fieldId == DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL;
+            if (isTxByteTotal || isRxByteTotal)
+            {
+                uint64_t const rawValue = isTxByteTotal ? in.tx : in.rx;
+                if (rawValue > (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) >> 17))
+                {
+                    log_error("NSCQ byte-total value [{}] cannot be represented after scaling.", rawValue);
+                    dest->status = DCGM_ST_MAX_LIMIT;
+                    return;
+                }
+            }
+        }
+
         TempData<nscqFieldType, storageType, is_vector, indexTypes...> item;
 
         item.CollectFunc(dest, std::move(in), indicies...);
@@ -173,6 +201,10 @@ dcgmReturn_t DcgmNscqManager::UpdateFields(unsigned short fieldId,
         log_error("Could not read fieldId {}, fatal errors. NSCQ ret: {}", fieldId, ret);
 
         return DCGM_ST_3RD_PARTY_LIBRARY_ERROR;
+    }
+    else if (collector.status != DCGM_ST_OK)
+    {
+        return collector.status;
     }
     else if (collector.callCounter == 0)
     {

@@ -48,7 +48,7 @@ struct DistributedCudaContextTestFixture
 {
     DistributedCudaContextRuntime runtime;
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps { &mockDcgmOps };
+    DcgmNs::DcgmOpsAnyRef dcgmOps { mockDcgmOps };
     MockCudaOps mockCudaOps;
     MockPhysicalGpu mockPhysicalGpu;
     MockCudaWorkerThreadFactory cudaWorkerFactory;
@@ -67,7 +67,7 @@ struct DistributedCudaContextTestFixture
                                       entity,
                                       device,
                                       dcgmOps,
-                                      &mockCudaOps,
+                                      mockCudaOps,
                                       &runtime,
                                       cudaWorkerFactory.Create());
     }
@@ -199,7 +199,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext::Han
         dcgmGroupEntityPair_t entity = { DCGM_FE_GPU, 0 };
 
         DistributedCudaContext context(
-            &mockGpu, std::move(entities), entity, "1", dcgmOps, &mockCudaOps, &runtime, cudaWorkerFactory.Create());
+            &mockGpu, std::move(entities), entity, "1", dcgmOps, mockCudaOps, &runtime, cudaWorkerFactory.Create());
         BindContext(context);
         SetTestFieldId(DCGM_FI_PROF_SM_UTIL_RATIO);
 
@@ -220,7 +220,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext::Han
         dcgmGroupEntityPair_t entity = { DCGM_FE_GPU, 0 };
 
         DistributedCudaContext context(
-            &mockGpu, std::move(entities), entity, "1", dcgmOps, &mockCudaOps, &runtime, cudaWorkerFactory.Create());
+            &mockGpu, std::move(entities), entity, "1", dcgmOps, mockCudaOps, &runtime, cudaWorkerFactory.Create());
         BindContext(context);
         SetTestFieldId(DCGM_FI_PROF_SM_UTIL_RATIO);
 
@@ -241,7 +241,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext::Han
         dcgmGroupEntityPair_t entity = { DCGM_FE_GPU, 0 };
 
         DistributedCudaContext context(
-            &mockGpu, std::move(entities), entity, "1", dcgmOps, &mockCudaOps, &runtime, cudaWorkerFactory.Create());
+            &mockGpu, std::move(entities), entity, "1", dcgmOps, mockCudaOps, &runtime, cudaWorkerFactory.Create());
         BindContext(context);
         SetTestFieldId(DCGM_FI_PROF_SM_UTIL_RATIO);
 
@@ -267,7 +267,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext::Han
                                        entity,
                                        "MIG-12345678-1234-1234-1234-123456789abc",
                                        dcgmOps,
-                                       &mockCudaOps,
+                                       mockCudaOps,
                                        &runtime,
                                        cudaWorkerFactory.Create());
         BindContext(context);
@@ -291,9 +291,9 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext::Han
         dcgmGroupEntityPair_t entity = { DCGM_FE_GPU, 0 };
 
         DistributedCudaContext context(
-            &mockGpu, std::move(entities), entity, "0,1", dcgmOps, &mockCudaOps, &runtime, cudaWorkerFactory.Create());
+            &mockGpu, std::move(entities), entity, "0,1", dcgmOps, mockCudaOps, &runtime, cudaWorkerFactory.Create());
         BindContext(context);
-        SetTestFieldId(DCGM_FI_PROF_NVLINK_RX_BYTES);
+        SetTestFieldId(DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND);
 
         dcgmReturn_t result = HandleCudaVisibleDevices();
 
@@ -313,7 +313,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext::Han
         dcgmGroupEntityPair_t entity = { DCGM_FE_GPU, 0 };
 
         DistributedCudaContext context(
-            &mockGpu, std::move(entities), entity, "0,1", dcgmOps, &mockCudaOps, &runtime, cudaWorkerFactory.Create());
+            &mockGpu, std::move(entities), entity, "0,1", dcgmOps, mockCudaOps, &runtime, cudaWorkerFactory.Create());
         BindContext(context);
         SetTestFieldId(DCGM_FI_PROF_SM_UTIL_RATIO);
 
@@ -382,7 +382,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext stat
                                        entity,
                                        "MIG-test-device",
                                        dcgmOps,
-                                       &mockCudaOps,
+                                       mockCudaOps,
                                        &runtime,
                                        cudaWorkerFactory.Create());
 
@@ -584,7 +584,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext work
                                        { DCGM_FE_GPU, 0 },
                                        "0",
                                        dcgmOps,
-                                       &mockCudaOps,
+                                       mockCudaOps,
                                        &runtime,
                                        std::move(failingWorker));
         BindContext(context);
@@ -598,7 +598,7 @@ TEST_CASE_METHOD(DistributedCudaContextTestFixture, "DistributedCudaContext work
     {
         auto context = MakeContext();
         BindContext(context);
-        SetTestFieldId(DCGM_FI_MAX_FIELDS);
+        SetTestFieldId(DCGM_FI_SYSTEM_FIELD_MAX_IDS);
         SetAttributes(MakePopulatedAttributes());
         SetStreams("R request\n", "", "");
 

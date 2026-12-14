@@ -16,6 +16,7 @@
 
 #include <DcgmFvBuffer.h>
 #include <DcgmModulePolicy.h>
+#include <DcgmSettings.h>
 #include <DcgmStringHelpers.h>
 #include <ScopedDcgmFields.hpp>
 #include <ScopedEnvVars.hpp>
@@ -112,6 +113,11 @@ static constexpr dcgmPolicyCondition_t kAllConditions = static_cast<dcgmPolicyCo
     DCGM_POLICY_COND_DBE | DCGM_POLICY_COND_PCI | DCGM_POLICY_COND_MAX_PAGES_RETIRED | DCGM_POLICY_COND_THERMAL
     | DCGM_POLICY_COND_POWER | DCGM_POLICY_COND_NVLINK | DCGM_POLICY_COND_XID);
 
+static std::string const kGpuUuid0           = "GPU-00000000-0000-0000-0000-000000000000";
+static std::string const kGpuUuid1           = "GPU-00000000-0000-0000-0000-000000000001";
+static std::string const kGpuUuidReplacement = "GPU-00000000-0000-0000-0000-0000000000aa";
+static std::string const kGpuUuidNew         = "GPU-00000000-0000-0000-0000-0000000000bb";
+
 struct PolicyModuleTestContext
 {
     dcgmReturn_t verifyGroupRet { DCGM_ST_OK };               //!< Return code reported by group verification.
@@ -184,7 +190,7 @@ static dcgm_core_msg_detach_gpus_t MakeDetachGpusMessage()
  * @param[in] bufferSize Field-value buffer size in bytes.
  * @return Initialized field-values-updated message.
  */
-static dcgm_core_msg_field_values_updated_t MakeFieldValuesUpdatedMessage(char *buffer, size_t bufferSize)
+static dcgm_core_msg_field_values_updated_t MakeFieldValuesUpdatedMessage(char const *buffer, size_t bufferSize)
 {
     dcgm_core_msg_field_values_updated_t msg {};
     msg.header.length          = sizeof(msg);
@@ -235,7 +241,39 @@ static dcgm_policy_msg_get_policies_t MakeGetPoliciesMessage()
 static dcgmCoreCallbacks_t MakePolicyModuleCallbacks()
 {
     return { .version  = dcgmCoreCallbacks_version,
-             .postfunc = [](dcgm_module_command_header_t *, void *) -> dcgmReturn_t { return DCGM_ST_OK; },
+             .postfunc = [](dcgm_module_command_header_t *header, void *) -> dcgmReturn_t {
+                 switch (header->subCommand)
+                 {
+                     case DcgmCoreReqIdCMGetGpuCount:
+                     {
+                         auto *msg                = reinterpret_cast<dcgmCoreGetGpuCount_t *>(header);
+                         msg->response.ret        = DCGM_ST_OK;
+                         msg->response.uintAnswer = 1;
+                         break;
+                     }
+                     case DcgmCoreReqIdCMGetGpuIds:
+                     {
+                         auto *msg               = reinterpret_cast<dcgmCoreGetGpuList_t *>(header);
+                         msg->response.ret       = DCGM_ST_OK;
+                         msg->response.gpuCount  = 1;
+                         msg->response.gpuIds[0] = kGpuId;
+                         break;
+                     }
+                     case DcgmCoreReqIdCMGetAllGpuInfo:
+                     {
+                         auto *msg                    = reinterpret_cast<dcgmCoreQueryGpuInfo_t *>(header);
+                         msg->response.ret            = DCGM_ST_OK;
+                         msg->response.infoCount      = 1;
+                         msg->response.info[0].gpuId  = kGpuId;
+                         msg->response.info[0].status = DcgmEntityStatusOk;
+                         SafeCopyTo(msg->response.info[0].uuid, kGpuUuid0.c_str());
+                         break;
+                     }
+                     default:
+                         break;
+                 }
+                 return DCGM_ST_OK;
+             },
              .poster     = nullptr,
              .loggerfunc = [](void const *) { /* do nothing */ } };
 }
@@ -267,6 +305,16 @@ static dcgmCoreCallbacks_t MakePolicyModuleCallbacks(PolicyModuleTestContext &ct
                     msg->response.ret       = DCGM_ST_OK;
                     msg->response.gpuCount  = 1;
                     msg->response.gpuIds[0] = kGpuId;
+                    return DCGM_ST_OK;
+                }
+                case DcgmCoreReqIdCMGetAllGpuInfo:
+                {
+                    auto *msg                    = reinterpret_cast<dcgmCoreQueryGpuInfo_t *>(header);
+                    msg->response.ret            = DCGM_ST_OK;
+                    msg->response.infoCount      = 1;
+                    msg->response.info[0].gpuId  = kGpuId;
+                    msg->response.info[0].status = DcgmEntityStatusOk;
+                    SafeCopyTo(msg->response.info[0].uuid, kGpuUuid0.c_str());
                     return DCGM_ST_OK;
                 }
                 case DcgmCoreReqIdGMVerifyAndUpdateGroupId:
@@ -400,6 +448,9 @@ struct PolicyWatchTestContext
 {
     std::vector<std::pair<unsigned int, unsigned short>> addedWatches;
     std::vector<std::pair<unsigned int, unsigned short>> removedWatches;
+    std::vector<unsigned int> gpuIds  = { 0, 1 };
+    std::vector<std::string> gpuUuids = { kGpuUuid0, kGpuUuid1 };
+    dcgmReturn_t getAllGpuInfoResult  = DCGM_ST_OK;
 };
 
 /**
@@ -429,13 +480,57 @@ static dcgmCoreCallbacks_t MakePolicyModuleCallbacks(PolicyWatchTestContext &ctx
                          msg->ret = DCGM_ST_OK;
                          return DCGM_ST_OK;
                      }
+                     case DcgmCoreReqIdCMGetGpuCount:
+                     {
+                         auto *msg                = reinterpret_cast<dcgmCoreGetGpuCount_t *>(header);
+                         msg->response.ret        = DCGM_ST_OK;
+                         msg->response.uintAnswer = static_cast<unsigned int>(ctx->gpuIds.size());
+                         return DCGM_ST_OK;
+                     }
                      case DcgmCoreReqIdCMGetGpuIds:
                      {
-                         auto *msg               = reinterpret_cast<dcgmCoreGetGpuList_t *>(header);
-                         msg->response.ret       = DCGM_ST_OK;
-                         msg->response.gpuCount  = 2;
-                         msg->response.gpuIds[0] = 0;
-                         msg->response.gpuIds[1] = 1;
+                         auto *msg         = reinterpret_cast<dcgmCoreGetGpuList_t *>(header);
+                         msg->response.ret = DCGM_ST_OK;
+                         msg->response.gpuCount
+                             = static_cast<unsigned int>(std::min(ctx->gpuIds.size(), std::size(msg->response.gpuIds)));
+                         std::copy_n(ctx->gpuIds.begin(), msg->response.gpuCount, msg->response.gpuIds);
+                         return DCGM_ST_OK;
+                     }
+                     case DcgmCoreReqIdCMGetAllGpuInfo:
+                     {
+                         auto *msg         = reinterpret_cast<dcgmCoreQueryGpuInfo_t *>(header);
+                         msg->response.ret = ctx->getAllGpuInfoResult;
+                         if (msg->response.ret != DCGM_ST_OK)
+                         {
+                             return DCGM_ST_OK;
+                         }
+                         msg->response.infoCount
+                             = static_cast<unsigned int>(std::min(ctx->gpuIds.size(), std::size(msg->response.info)));
+                         for (unsigned int i = 0; i < msg->response.infoCount; ++i)
+                         {
+                             msg->response.info[i].gpuId  = ctx->gpuIds[i];
+                             msg->response.info[i].status = DcgmEntityStatusOk;
+                             SafeCopyTo(msg->response.info[i].uuid, ctx->gpuUuids[i].c_str());
+                         }
+                         return DCGM_ST_OK;
+                     }
+                     case DcgmCoreReqIdGMVerifyAndUpdateGroupId:
+                     {
+                         auto *msg                = reinterpret_cast<dcgmCoreBasicQuery_t *>(header);
+                         msg->response.ret        = DCGM_ST_OK;
+                         msg->response.uintAnswer = msg->request.entityId;
+                         return DCGM_ST_OK;
+                     }
+                     case DcgmCoreReqIdGMGetGroupEntities:
+                     {
+                         auto *msg                      = reinterpret_cast<dcgmCoreGetGroupEntities_t *>(header);
+                         msg->response.ret              = DCGM_ST_OK;
+                         msg->response.entityPairsCount = static_cast<unsigned int>(
+                             std::min(ctx->gpuIds.size(), std::size(msg->response.entityPairs)));
+                         for (unsigned int i = 0; i < msg->response.entityPairsCount; ++i)
+                         {
+                             msg->response.entityPairs[i] = { DCGM_FE_GPU, ctx->gpuIds[i] };
+                         }
                          return DCGM_ST_OK;
                      }
                      default:
@@ -931,6 +1026,13 @@ TEST_CASE("DcgmModulePolicy::rejects invalid field-policy specifications")
         auto policy = MakePolicyInfo(DCGM_FI_DEV_GPU_UUID);
         REQUIRE(createPolicy(policy) == DCGM_ST_BADPARAM);
     }
+
+    SECTION("unsupported entity group")
+    {
+        auto policy                      = MakePolicyInfo(DCGM_FI_DEV_GPU_TEMP_CELSIUS);
+        policy.entities[0].entityGroupId = DCGM_FE_SWITCH;
+        REQUIRE(createPolicy(policy) == DCGM_ST_BADPARAM);
+    }
 }
 
 TEST_CASE("DcgmModulePolicy::serializes concurrent field-based creates")
@@ -1040,6 +1142,265 @@ TEST_CASE("DcgmModulePolicy::owns new policy field watches")
                 { 1, DCGM_FI_DEV_GPU_TEMP_CELSIUS },
                 { 1, DCGM_FI_DEV_GPU_TEMP_CELSIUS },
             }));
+}
+
+TEST_CASE("DcgmModulePolicy::reconciles policy entity IDs after detach and attach")
+{
+    TestPolicyConfigGuard policyConfigGuard;
+    PolicyWatchTestContext ctx;
+    auto dcc = MakePolicyModuleCallbacks(ctx);
+    DcgmModulePolicy policyModule(dcc);
+
+    dcgm_policy_msg_create_t createMsg {};
+    PopulateFieldPolicyHeader(createMsg.header, DCGM_POLICY_SR_CREATE, dcgm_policy_msg_create_version);
+    createMsg.header.length = sizeof(createMsg);
+    createMsg.policy        = MakePolicyInfo(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 70.0);
+    REQUIRE(policyModule.ProcessMessage(&createMsg.header) == DCGM_ST_OK);
+
+    auto detachMsg = MakeDetachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&detachMsg.header) == DCGM_ST_OK);
+    CHECK(std::ranges::find(ctx.removedWatches,
+                            std::pair<unsigned int, unsigned short> { 0, DCGM_FI_DEV_GPU_TEMP_CELSIUS })
+          != ctx.removedWatches.end());
+
+    dcgm_policy_msg_get_one_t getOneMsg {};
+    PopulateFieldPolicyHeader(getOneMsg.header, DCGM_POLICY_SR_GET_ONE, dcgm_policy_msg_get_one_version);
+    getOneMsg.header.length  = sizeof(getOneMsg);
+    getOneMsg.fieldId        = createMsg.created.fieldId;
+    getOneMsg.policyId       = createMsg.created.policyId;
+    getOneMsg.policy.version = dcgmPolicyInfo_version;
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    REQUIRE(getOneMsg.policy.entityCount == 1);
+    CHECK(getOneMsg.policy.entities[0].entityId == DCGM_ENTITY_ID_BAD);
+    CHECK(getOneMsg.policy.violationCount == 0);
+
+    dcgm_policy_msg_modify_t modifyMsg {};
+    PopulateFieldPolicyHeader(modifyMsg.header, DCGM_POLICY_SR_MODIFY, dcgm_policy_msg_modify_version);
+    modifyMsg.header.length      = sizeof(modifyMsg);
+    modifyMsg.policyId           = createMsg.created.policyId;
+    modifyMsg.policy             = MakePolicyInfo(getOneMsg.policy.fieldId, 75.0);
+    modifyMsg.policy.entities[0] = getOneMsg.policy.entities[0];
+    REQUIRE(policyModule.ProcessMessage(&modifyMsg.header) == DCGM_ST_OK);
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.threshold == 75.0);
+    CHECK(getOneMsg.policy.entities[0].entityId == DCGM_ENTITY_ID_BAD);
+
+    DcgmFvBuffer staleFvBuffer;
+    REQUIRE(staleFvBuffer.AddInt64Value(DCGM_FE_GPU, 0, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 80, 12345, DCGM_ST_OK)
+            != nullptr);
+    size_t staleBufferSize = 0;
+    REQUIRE(staleFvBuffer.GetSize(&staleBufferSize, nullptr) == DCGM_ST_OK);
+    auto staleUpdateMsg = MakeFieldValuesUpdatedMessage(staleFvBuffer.GetBuffer(), staleBufferSize);
+    REQUIRE(policyModule.ProcessMessage(&staleUpdateMsg.header) == DCGM_ST_OK);
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.violationCount == 0);
+
+    ctx.addedWatches.clear();
+    ctx.gpuIds   = { 0, 1 };
+    ctx.gpuUuids = { kGpuUuidReplacement, kGpuUuid1 };
+
+    auto attachMsg = MakeAttachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&attachMsg.header) == DCGM_ST_OK);
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.entities[0].entityId == DCGM_ENTITY_ID_BAD);
+    CHECK(ctx.addedWatches.empty());
+
+    detachMsg = MakeDetachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&detachMsg.header) == DCGM_ST_OK);
+
+    ctx.gpuIds   = { 0, 2, 1 };
+    ctx.gpuUuids = { kGpuUuidReplacement, kGpuUuid0, kGpuUuid1 };
+
+    attachMsg = MakeAttachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&attachMsg.header) == DCGM_ST_OK);
+
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    REQUIRE(getOneMsg.policy.entityCount == 1);
+    CHECK(getOneMsg.policy.entities[0].entityId == 2);
+    CHECK(
+        std::ranges::find(ctx.addedWatches, std::pair<unsigned int, unsigned short> { 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS })
+        != ctx.addedWatches.end());
+
+    REQUIRE(policyModule.ProcessMessage(&staleUpdateMsg.header) == DCGM_ST_OK);
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.violationCount == 0);
+
+    DcgmFvBuffer reboundFvBuffer;
+    REQUIRE(reboundFvBuffer.AddInt64Value(DCGM_FE_GPU, 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS, 80, 12346, DCGM_ST_OK)
+            != nullptr);
+    size_t reboundBufferSize = 0;
+    REQUIRE(reboundFvBuffer.GetSize(&reboundBufferSize, nullptr) == DCGM_ST_OK);
+    auto reboundUpdateMsg = MakeFieldValuesUpdatedMessage(reboundFvBuffer.GetBuffer(), reboundBufferSize);
+    REQUIRE(policyModule.ProcessMessage(&reboundUpdateMsg.header) == DCGM_ST_OK);
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.violationCount == 1);
+}
+
+TEST_CASE("DcgmModulePolicy::reconciles partially available policy targets")
+{
+    TestPolicyConfigGuard policyConfigGuard;
+    PolicyWatchTestContext ctx;
+    auto dcc = MakePolicyModuleCallbacks(ctx);
+    DcgmModulePolicy policyModule(dcc);
+
+    dcgm_policy_msg_create_t createMsg {};
+    PopulateFieldPolicyHeader(createMsg.header, DCGM_POLICY_SR_CREATE, dcgm_policy_msg_create_version);
+    createMsg.header.length      = sizeof(createMsg);
+    createMsg.policy             = MakePolicyInfo(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 70.0);
+    createMsg.policy.entities[1] = { .entityGroupId = DCGM_FE_GPU, .entityId = 1 };
+    createMsg.policy.entityCount = 2;
+    REQUIRE(policyModule.ProcessMessage(&createMsg.header) == DCGM_ST_OK);
+
+    auto detachMsg = MakeDetachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&detachMsg.header) == DCGM_ST_OK);
+
+    dcgm_policy_msg_get_one_t getOneMsg {};
+    PopulateFieldPolicyHeader(getOneMsg.header, DCGM_POLICY_SR_GET_ONE, dcgm_policy_msg_get_one_version);
+    getOneMsg.header.length  = sizeof(getOneMsg);
+    getOneMsg.fieldId        = createMsg.created.fieldId;
+    getOneMsg.policyId       = createMsg.created.policyId;
+    getOneMsg.policy.version = dcgmPolicyInfo_version;
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    REQUIRE(getOneMsg.policy.entityCount == 2);
+    REQUIRE(getOneMsg.policy.entities[0].entityId == DCGM_ENTITY_ID_BAD);
+    REQUIRE(getOneMsg.policy.entities[1].entityId == DCGM_ENTITY_ID_BAD);
+
+    dcgm_policy_msg_modify_t ambiguousModifyMsg {};
+    PopulateFieldPolicyHeader(ambiguousModifyMsg.header, DCGM_POLICY_SR_MODIFY, dcgm_policy_msg_modify_version);
+    ambiguousModifyMsg.header.length      = sizeof(ambiguousModifyMsg);
+    ambiguousModifyMsg.policyId           = createMsg.created.policyId;
+    ambiguousModifyMsg.policy             = MakePolicyInfo(getOneMsg.policy.fieldId, 75.0);
+    ambiguousModifyMsg.policy.entityCount = 1;
+    ambiguousModifyMsg.policy.entities[0] = getOneMsg.policy.entities[0];
+    REQUIRE(policyModule.ProcessMessage(&ambiguousModifyMsg.header) == DCGM_ST_BADPARAM);
+
+    ctx.addedWatches.clear();
+
+    ctx.gpuIds     = { 0, 2 };
+    ctx.gpuUuids   = { kGpuUuidReplacement, kGpuUuid0 };
+    auto attachMsg = MakeAttachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&attachMsg.header) == DCGM_ST_OK);
+
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    REQUIRE(getOneMsg.policy.entityCount == 2);
+    CHECK(getOneMsg.policy.entities[0].entityId == 2);
+    CHECK(getOneMsg.policy.entities[1].entityId == DCGM_ENTITY_ID_BAD);
+    CHECK(ctx.addedWatches
+          == std::vector<std::pair<unsigned int, unsigned short>> {
+              { 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS },
+          });
+
+    dcgm_policy_msg_modify_t modifyMsg {};
+    PopulateFieldPolicyHeader(modifyMsg.header, DCGM_POLICY_SR_MODIFY, dcgm_policy_msg_modify_version);
+    modifyMsg.header.length      = sizeof(modifyMsg);
+    modifyMsg.policyId           = createMsg.created.policyId;
+    modifyMsg.policy             = MakePolicyInfo(getOneMsg.policy.fieldId, 75.0);
+    modifyMsg.policy.entityCount = 2;
+    modifyMsg.policy.entities[0] = getOneMsg.policy.entities[1];
+    modifyMsg.policy.entities[1] = getOneMsg.policy.entities[0];
+    REQUIRE(policyModule.ProcessMessage(&modifyMsg.header) == DCGM_ST_OK);
+
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.threshold == 75.0);
+    CHECK(getOneMsg.policy.entities[0].entityId == DCGM_ENTITY_ID_BAD);
+    CHECK(getOneMsg.policy.entities[1].entityId == 2);
+}
+
+TEST_CASE("DcgmModulePolicy::completes attach while keeping targets unavailable when reconciliation fails")
+{
+    TestPolicyConfigGuard policyConfigGuard;
+    PolicyWatchTestContext ctx;
+    auto dcc = MakePolicyModuleCallbacks(ctx);
+    DcgmModulePolicy policyModule(dcc);
+
+    dcgm_policy_msg_create_t createMsg {};
+    PopulateFieldPolicyHeader(createMsg.header, DCGM_POLICY_SR_CREATE, dcgm_policy_msg_create_version);
+    createMsg.header.length = sizeof(createMsg);
+    createMsg.policy        = MakePolicyInfo(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 70.0);
+    REQUIRE(policyModule.ProcessMessage(&createMsg.header) == DCGM_ST_OK);
+
+    auto detachMsg = MakeDetachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&detachMsg.header) == DCGM_ST_OK);
+    ctx.addedWatches.clear();
+    ctx.getAllGpuInfoResult = DCGM_ST_GENERIC_ERROR;
+
+    auto attachMsg = MakeAttachGpusMessage();
+    CHECK(policyModule.ProcessMessage(&attachMsg.header) == DCGM_ST_OK);
+
+    dcgm_policy_msg_get_one_t getOneMsg {};
+    PopulateFieldPolicyHeader(getOneMsg.header, DCGM_POLICY_SR_GET_ONE, dcgm_policy_msg_get_one_version);
+    getOneMsg.header.length  = sizeof(getOneMsg);
+    getOneMsg.fieldId        = createMsg.created.fieldId;
+    getOneMsg.policyId       = createMsg.created.policyId;
+    getOneMsg.policy.version = dcgmPolicyInfo_version;
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.entities[0].entityId == DCGM_ENTITY_ID_BAD);
+    CHECK(ctx.addedWatches.empty());
+}
+
+TEST_CASE("DcgmModulePolicy::preserves active policy targets when reconciliation fails")
+{
+    TestPolicyConfigGuard policyConfigGuard;
+    PolicyWatchTestContext ctx;
+    auto dcc = MakePolicyModuleCallbacks(ctx);
+    DcgmModulePolicy policyModule(dcc);
+
+    dcgm_policy_msg_create_t createMsg {};
+    PopulateFieldPolicyHeader(createMsg.header, DCGM_POLICY_SR_CREATE, dcgm_policy_msg_create_version);
+    createMsg.header.length = sizeof(createMsg);
+    createMsg.policy        = MakePolicyInfo(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 70.0);
+    REQUIRE(policyModule.ProcessMessage(&createMsg.header) == DCGM_ST_OK);
+
+    ctx.addedWatches.clear();
+    ctx.removedWatches.clear();
+    ctx.getAllGpuInfoResult = DCGM_ST_GENERIC_ERROR;
+
+    auto attachMsg = MakeAttachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&attachMsg.header) == DCGM_ST_OK);
+
+    dcgm_policy_msg_get_one_t getOneMsg {};
+    PopulateFieldPolicyHeader(getOneMsg.header, DCGM_POLICY_SR_GET_ONE, dcgm_policy_msg_get_one_version);
+    getOneMsg.header.length  = sizeof(getOneMsg);
+    getOneMsg.fieldId        = createMsg.created.fieldId;
+    getOneMsg.policyId       = createMsg.created.policyId;
+    getOneMsg.policy.version = dcgmPolicyInfo_version;
+    REQUIRE(policyModule.ProcessMessage(&getOneMsg.header) == DCGM_ST_OK);
+    CHECK(getOneMsg.policy.entities[0].entityId == 0);
+    CHECK(ctx.addedWatches.empty());
+    CHECK(ctx.removedWatches.empty());
+}
+
+TEST_CASE("DcgmModulePolicy::restores all-GPU policy watches after detach and attach")
+{
+    TestPolicyConfigGuard policyConfigGuard;
+    PolicyWatchTestContext ctx;
+    auto dcc = MakePolicyModuleCallbacks(ctx);
+    DcgmModulePolicy policyModule(dcc);
+
+    dcgm_policy_msg_create_t createMsg {};
+    PopulateFieldPolicyHeader(createMsg.header, DCGM_POLICY_SR_CREATE, dcgm_policy_msg_create_version);
+    createMsg.header.length      = sizeof(createMsg);
+    createMsg.policy             = MakePolicyInfo(DCGM_FI_DEV_GPU_TEMP_CELSIUS, 70.0);
+    createMsg.policy.entityCount = 0;
+    REQUIRE(policyModule.ProcessMessage(&createMsg.header) == DCGM_ST_OK);
+    CHECK(SortedWatches(ctx.addedWatches)
+          == SortedWatches(std::vector<std::pair<unsigned int, unsigned short>> {
+              { 0, DCGM_FI_DEV_GPU_TEMP_CELSIUS },
+              { 1, DCGM_FI_DEV_GPU_TEMP_CELSIUS },
+          }));
+
+    auto detachMsg = MakeDetachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&detachMsg.header) == DCGM_ST_OK);
+    ctx.addedWatches.clear();
+
+    ctx.gpuIds     = { 2 };
+    ctx.gpuUuids   = { kGpuUuidNew };
+    auto attachMsg = MakeAttachGpusMessage();
+    REQUIRE(policyModule.ProcessMessage(&attachMsg.header) == DCGM_ST_OK);
+    CHECK(ctx.addedWatches
+          == std::vector<std::pair<unsigned int, unsigned short>> {
+              { 2, DCGM_FI_DEV_GPU_TEMP_CELSIUS },
+          });
 }
 
 TEST_CASE("DcgmModulePolicy::evaluates and records field update violations")

@@ -19,6 +19,7 @@
 #include <MockCudaCommon.h>
 #include <MockCudaOps.h>
 #include <MockDcgmOps.h>
+#include <MockDcgmRecorder.h>
 #include <NvvsCommon.h>
 #include <Plugin.h>
 #include <PluginCommon.h>
@@ -61,36 +62,6 @@ struct TargetedPowerTestFixture
 };
 } // namespace
 
-namespace
-{
-class DcgmRecorderMock : public DcgmRecorderBase
-{
-public:
-    dcgmReturn_t fieldSummaryReturn = DCGM_ST_OK;
-    double maxPower                 = 80.0;
-    double avgPower                 = 80.0;
-    std::string utilizationNote;
-
-    dcgmReturn_t GetFieldSummary(dcgmFieldSummaryRequest_t &request) override final
-    {
-        if (fieldSummaryReturn != DCGM_ST_OK)
-        {
-            return fieldSummaryReturn;
-        }
-
-        request.response.values[0].fp64 = maxPower;
-        request.response.values[1].fp64 = avgPower;
-        return DCGM_ST_OK;
-    }
-
-    std::string GetGpuUtilizationNote(unsigned int /* gpuId */, timelib64_t /* startTime */) override final
-    {
-        return utilizationNote;
-    }
-};
-
-} // namespace
-
 class ConstantPowerTest : public ConstantPower
 {
 public:
@@ -99,7 +70,7 @@ public:
                       std::unique_ptr<MockCudaOps> cudaOps,
                       std::unique_ptr<MockCublasOps> cublasOps,
                       std::unique_ptr<MockCudaCommon> cudaCommon,
-                      NvvsCommon *nvvsCommon)
+                      NvvsCommon &nvvsCommon)
         : ConstantPower(h,
                         std::move(dcgmOps),
                         std::move(cudaOps),
@@ -123,7 +94,7 @@ public:
     {
         for (unsigned int i = 0; auto const &gpuId : gpuIds)
         {
-            m_device.emplace_back(std::make_unique<CPDevice>(m_dcgmOps, m_cudaOps.AsAnyPtr(), m_cublasOps.AsAnyPtr()));
+            m_device.emplace_back(std::make_unique<CPDevice>(m_dcgmOps, m_cudaOps.AsAnyRef(), m_cublasOps.AsAnyRef()));
             m_device[i]->gpuId          = gpuId;
             m_device[i]->maxPowerTarget = maxPowerTargets[i];
             i++;
@@ -261,7 +232,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "TargetedPower_wrapper: Init skips mi
                                                        std::move(mockCudaOpsUnique),
                                                        std::move(mockCublasOpsUnique),
                                                        std::move(mockCudaCommonUnique),
-                                                       &nvvsCommon);
+                                                       nvvsCommon);
 
         SECTION("nullptr entity list is rejected")
         {
@@ -296,7 +267,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "TargetedPower_wrapper: Go handles ea
                                                    std::move(mockCudaOpsUnique),
                                                    std::move(mockCublasOpsUnique),
                                                    std::move(mockCudaCommonUnique),
-                                                   &nvvsCommon);
+                                                   nvvsCommon);
 
         SECTION("unknown test names return before initialization")
         {
@@ -333,7 +304,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
                                                       std::move(mockCudaOpsUnique),
                                                       std::move(mockCublasOpsUnique),
                                                       std::move(mockCudaCommonUnique),
-                                                      &nvvsCommon);
+                                                      nvvsCommon);
     auto entityList = MakeTargetedPowerEntityListPtr(1, DcgmEntityStatusOk, 0);
     std::array<dcgmDiagPluginTestParameter_t, 3> params {
         MakeTargetedPowerStringParameter(TP_STR_IS_ALLOWED, "False"),
@@ -355,7 +326,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
 
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
 
@@ -427,7 +398,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
 
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
 
@@ -480,7 +451,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "TargetedPower_wrapper: CudaInit() in
                               std::move(mockCudaOpsUnique),
                               std::move(mockCublasOpsUnique),
                               std::move(mockCudaCommonUnique),
-                              &nvvsCommon);
+                              nvvsCommon);
         dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(1, DcgmEntityStatusOk, 1);
         cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
         cpt.MockDevices({ 0 }, { 500.0 });
@@ -528,7 +499,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "TargetedPower_wrapper: CudaInit hand
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(1, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
@@ -575,7 +546,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
 
     std::unique_ptr<dcgmDiagPluginEntityList_v1> entityInfo = std::make_unique<dcgmDiagPluginEntityList_v1>();
 
@@ -591,7 +562,8 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
                                        entityInfo->entities[1].entity.entityId };
     std::vector<double> maxPowerTargets { 10.0, 1000.0 };
 
-    auto mockRecorder = std::make_unique<DcgmRecorderMock>();
+    auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+    mockRecorder->SetFieldSummary(DCGM_ST_OK, 80.0, 80.0);
 
     cpt.SetDcgmRecorder(std::move(mockRecorder));
 
@@ -600,7 +572,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
     timelib64_t startTime        = timelib_usecSince1970();
     timelib64_t earliestStopTime = timelib_usecSince1970();
     std::vector<DcgmError> errorList;
-    CPDevice device(mockDcgmOps, mockCudaOps, mockCublasOps);
+    CPDevice device(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
     device.gpuId          = gpuIds[0];
     device.maxPowerTarget = maxPowerTargets[0];
     bool ret              = cpt.CheckGpuPowerUsageWrapper(&device, errorList, startTime, earliestStopTime);
@@ -635,12 +607,12 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
 
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(1, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
 
-    CPDevice device(mockDcgmOps, mockCudaOps, mockCublasOps);
+    CPDevice device(*mockDcgmOps, *mockCudaOps, *mockCublasOps);
     device.gpuId          = 0;
     device.maxPowerTarget = 90.0;
 
@@ -650,8 +622,8 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
 
     SECTION("field summary failure records a cannot-get-stat error")
     {
-        auto mockRecorder                = std::make_unique<DcgmRecorderMock>();
-        mockRecorder->fieldSummaryReturn = DCGM_ST_GENERIC_ERROR;
+        auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+        mockRecorder->SetFieldSummary(DCGM_ST_GENERIC_ERROR);
         cpt.SetDcgmRecorder(std::move(mockRecorder));
         cpt.SetTargetedPower(50.0);
 
@@ -663,9 +635,8 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
 
     SECTION("low power is informational when the enforced limit is too low")
     {
-        auto mockRecorder      = std::make_unique<DcgmRecorderMock>();
-        mockRecorder->maxPower = 70.0;
-        mockRecorder->avgPower = 65.0;
+        auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+        mockRecorder->SetFieldSummary(DCGM_ST_OK, 70.0, 65.0);
         cpt.SetDcgmRecorder(std::move(mockRecorder));
         cpt.SetTargetedPower(200.0);
 
@@ -678,10 +649,9 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
 
     SECTION("low power records utilization details when available")
     {
-        auto mockRecorder             = std::make_unique<DcgmRecorderMock>();
-        mockRecorder->maxPower        = 70.0;
-        mockRecorder->avgPower        = 65.0;
-        mockRecorder->utilizationNote = " GPU utilization was low.";
+        auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+        mockRecorder->SetFieldSummary(DCGM_ST_OK, 70.0, 65.0);
+        mockRecorder->SetGpuUtilizationNote(" GPU utilization was low.");
         cpt.SetDcgmRecorder(std::move(mockRecorder));
         cpt.SetTargetedPower(100.0);
         device.maxPowerTarget = 500.0;
@@ -701,16 +671,15 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: CheckPassFail sets GP
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(2, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
     cpt.MockDevices({ 0, 1 }, { 500.0, 500.0 });
     cpt.SetTargetedPower(100.0);
     cpt.GetTestParams().SetDouble(TP_STR_TEST_DURATION, 5.0);
 
-    auto mockRecorder      = std::make_unique<DcgmRecorderMock>();
-    mockRecorder->maxPower = 125.0;
-    mockRecorder->avgPower = 100.0;
+    auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+    mockRecorder->SetFieldSummary(DCGM_ST_OK, 125.0, 100.0);
     cpt.SetDcgmRecorder(std::move(mockRecorder));
 
     CHECK(cpt.CheckPassFailWrapper(timelib_usecSince1970(), timelib_usecSince1970()));
@@ -726,7 +695,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: RunTest skips when en
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(2, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
     cpt.MockDevices({ 0, 1 }, { 10.0, 20.0 });
@@ -748,7 +717,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(1, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
@@ -761,9 +730,8 @@ TEST_CASE_METHOD(TargetedPowerTestFixture,
     cpt.GetTestParams().SetDouble(TP_STR_OPS_PER_REQUEUE, 1.0);
     cpt.GetTestParams().SetDouble(TP_STR_TARGET_POWER_MIN_RATIO, 0.8);
 
-    auto mockRecorder      = std::make_unique<DcgmRecorderMock>();
-    mockRecorder->maxPower = 125.0;
-    mockRecorder->avgPower = 100.0;
+    auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+    mockRecorder->SetFieldSummary(DCGM_ST_OK, 125.0, 100.0);
     cpt.SetDcgmRecorder(std::move(mockRecorder));
 
     CHECK(cpt.RunTestWrapper(&entityInfo));
@@ -777,7 +745,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: RunTest queues short 
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(1, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
@@ -793,9 +761,8 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: RunTest queues short 
     cpt.GetTestParams().SetDouble(TP_STR_READJUST_INTERVAL, 1000000000000.0);
     cpt.GetTestParams().SetDouble(TP_STR_PRINT_INTERVAL, 1000000000000.0);
 
-    auto mockRecorder      = std::make_unique<DcgmRecorderMock>();
-    mockRecorder->maxPower = 125.0;
-    mockRecorder->avgPower = 100.0;
+    auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+    mockRecorder->SetFieldSummary(DCGM_ST_OK, 125.0, 100.0);
     cpt.SetDcgmRecorder(std::move(mockRecorder));
 
     CHECK(cpt.RunTestWrapper(&entityInfo));
@@ -809,7 +776,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: RunTest queues SGEMM 
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(1, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
@@ -827,9 +794,8 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: RunTest queues SGEMM 
     cpt.GetTestParams().SetDouble(TP_STR_READJUST_INTERVAL, 1000000000000.0);
     cpt.GetTestParams().SetDouble(TP_STR_PRINT_INTERVAL, 1000000000000.0);
 
-    auto mockRecorder      = std::make_unique<DcgmRecorderMock>();
-    mockRecorder->maxPower = 125.0;
-    mockRecorder->avgPower = 100.0;
+    auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+    mockRecorder->SetFieldSummary(DCGM_ST_OK, 125.0, 100.0);
     cpt.SetDcgmRecorder(std::move(mockRecorder));
 
     CHECK(cpt.RunTestWrapper(&entityInfo));
@@ -843,7 +809,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: RunTest queues FP16 w
                           std::move(mockCudaOpsUnique),
                           std::move(mockCublasOpsUnique),
                           std::move(mockCudaCommonUnique),
-                          &nvvsCommon);
+                          nvvsCommon);
     mockCudaOps->cudaStubAllocateMemory    = true;
     dcgmDiagPluginEntityList_v1 entityInfo = MakeTargetedPowerEntityList(1, DcgmEntityStatusOk, 1);
     cpt.InitializeForEntityList(cpt.GetTargetedPowerTestName(), entityInfo);
@@ -862,9 +828,8 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "ConstantPower: RunTest queues FP16 w
     cpt.GetTestParams().SetDouble(TP_STR_READJUST_INTERVAL, 1000000000000.0);
     cpt.GetTestParams().SetDouble(TP_STR_PRINT_INTERVAL, 1000000000000.0);
 
-    auto mockRecorder      = std::make_unique<DcgmRecorderMock>();
-    mockRecorder->maxPower = 125.0;
-    mockRecorder->avgPower = 100.0;
+    auto mockRecorder = std::make_unique<MockDcgmRecorder>();
+    mockRecorder->SetFieldSummary(DCGM_ST_OK, 125.0, 100.0);
     cpt.SetDcgmRecorder(std::move(mockRecorder));
 
     CHECK(cpt.RunTestWrapper(&entityInfo));
@@ -878,7 +843,7 @@ TEST_CASE_METHOD(TargetedPowerTestFixture, "TargetedPower_wrapper: negative test
                                                               std::move(mockCudaOpsUnique),
                                                               std::move(mockCublasOpsUnique),
                                                               std::move(mockCudaCommonUnique),
-                                                              &nvvsCommon);
+                                                              nvvsCommon);
     auto entityList         = std::make_unique<dcgmDiagPluginEntityList_v1>();
     entityList->numEntities = 0;
 

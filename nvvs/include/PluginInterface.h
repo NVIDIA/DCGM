@@ -52,15 +52,17 @@ extern "C" {
 
 #define DCGM_MAX_PLUGIN_FIELD_IDS 96
 
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_1 1
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_2 2 /* 2.4.0 -> 3.1.7 */
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_3 3 /* 3.1.8 -> 3.2.3 */
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_4 4 /* 3.2.5 -> 3.3.6 */
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_5 5 /* 3.3.7 -> 3.3.8 */
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_6 6 /* 4.0.0 -> 4.2.3 */
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_7 7 /* 4.3.0 -> 4.6.1 */
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_8 8 /* 4.7.0 -> Current version */
-#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION   DCGM_DIAG_PLUGIN_INTERFACE_VERSION_8
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_1  1
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_2  2  /* 2.4.0 -> 3.1.7 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_3  3  /* 3.1.8 -> 3.2.3 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_4  4  /* 3.2.5 -> 3.3.6 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_5  5  /* 3.3.7 -> 3.3.8 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_6  6  /* 4.0.0 -> 4.2.3 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_7  7  /* 4.3.0 -> 4.6.1 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_8  8  /* 4.7.0 -> 4.7.0 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_9  9  /* 4.8.0 */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION_10 10 /* Current version */
+#define DCGM_DIAG_PLUGIN_INTERFACE_VERSION    DCGM_DIAG_PLUGIN_INTERFACE_VERSION_10
 
 /* IMPORTANT:
  *
@@ -359,51 +361,68 @@ DCGM_PUBLIC_API dcgmReturn_t ShutdownPlugin(void *userData);
 
 typedef dcgmReturn_t (*dcgmDiagShutdownPlugin_f)(void *userData);
 
-/*
+/**
  * Function called to run the test.
  *
  * @param testName[in]        - target test
  * @param timeout[in]         - the maximum time allowed for running this test.
  * @param numParameters[in]   - the number of parameters populated in testParameters
  * @param testParameters[in]  - an array of parameters to control different functions for the
+ *                              test. May be nullptr when numParameters is 0.
  * @param entityInfo[in]      - information about each entity which should be used for this test
  * @param userData[in]        - the user data set in InitializePlugin()
+ *
+ * @return DCGM_ST_OK         - if the test ran
+ *         DCGM_ST_BADPARAM   - if a required argument is invalid
+ *         DCGM_ST_*          - if the plugin could not run the test
  */
-DCGM_PUBLIC_API void RunTest(char const *testName,
-                             unsigned int timeout,
-                             unsigned int numParameters,
-                             const dcgmDiagPluginTestParameter_t *testParameters,
-                             dcgmDiagPluginEntityList_v1 const *entityInfo,
-                             void *userData);
-typedef void (*dcgmDiagRunTest_f)(char const *testName,
-                                  unsigned int timeout,
-                                  unsigned int numParameters,
-                                  const dcgmDiagPluginTestParameter_t *testParameters,
-                                  dcgmDiagPluginEntityList_v1 const *entityInfo,
-                                  void *userData);
+DCGM_PUBLIC_API dcgmReturn_t RunTest(char const *testName,
+                                     unsigned int timeout,
+                                     unsigned int numParameters,
+                                     const dcgmDiagPluginTestParameter_t *testParameters,
+                                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                                     void *userData);
+typedef dcgmReturn_t (*dcgmDiagRunTest_f)(char const *testName,
+                                          unsigned int timeout,
+                                          unsigned int numParameters,
+                                          const dcgmDiagPluginTestParameter_t *testParameters,
+                                          dcgmDiagPluginEntityList_v1 const *entityInfo,
+                                          void *userData);
 
 /**
- * Pass custom stats (not covered by field ids) to the DCGM diagnostic
+ * Pass custom stats (not covered by field ids) to the DCGM diagnostic.
  *
  * @param testName[in]      - target test
  * @param customStats[out]  - the plugin should write any custom stats to be added to the stats file here
  * @param userData[in]      - the user data set in InitializePlugin()
+ *
+ * @return DCGM_ST_OK on success.
+ *         DCGM_ST_BADPARAM if an argument required by the plugin is invalid.
+ *         DCGM_ST_* if custom stats could not be retrieved.
  */
-DCGM_PUBLIC_API void RetrieveCustomStats(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData);
-typedef void (*dcgmDiagRetrieveCustomStats_f)(char const *testName, dcgmDiagCustomStats_t *customStats, void *userData);
+DCGM_PUBLIC_API dcgmReturn_t RetrieveCustomStats(char const *testName,
+                                                 dcgmDiagCustomStats_t *customStats,
+                                                 void *userData);
+typedef dcgmReturn_t (*dcgmDiagRetrieveCustomStats_f)(char const *testName,
+                                                      dcgmDiagCustomStats_t *customStats,
+                                                      void *userData);
 
 /**
  * Pass results from the plugin to the diagnostic.
  * Also, perform any shutdown and cleanup required by the plugin
  *
- * @param testName[in] - target test
- * @param entityResults[out] - detailed results of entity for the test
- * @param userData[in] - the user data set in InitializePlugin()
+ * @param[in] testName - target test
+ * @param[out] entityResults - detailed results of entity for the test
+ * @param[in] userData - the user data set in InitializePlugin()
+ *
+ * @return DCGM_ST_OK on success, or a DCGM error status on failure.
  */
-DCGM_PUBLIC_API void RetrieveResults(char const *testName, dcgmDiagEntityResults_v2 *entityResults, void *userData);
-typedef void (*dcgmDiagRetrieveResults_f)(char const *testName,
-                                          dcgmDiagEntityResults_v2 *entityResults,
-                                          void *userData);
+DCGM_PUBLIC_API dcgmReturn_t RetrieveResults(char const *testName,
+                                             dcgmDiagEntityResults_v2 *entityResults,
+                                             void *userData);
+typedef dcgmReturn_t (*dcgmDiagRetrieveResults_f)(char const *testName,
+                                                  dcgmDiagEntityResults_v2 *entityResults,
+                                                  void *userData);
 
 #ifdef __cplusplus
 } // END extern "C"

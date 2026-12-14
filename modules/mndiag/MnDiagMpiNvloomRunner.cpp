@@ -503,12 +503,12 @@ void MnDiagMpiNvloomRunner::AdjustParamsMap(std::unordered_map<std::string, std:
     }
 
     // nvloom_cli's --duration controls per-testcase duration, not the total
-    // suite runtime.  The state machine kills the MPI process after
-    // time_to_run + 60 s (STARTUP_LATENCY, applied in
-    // MnDiagStateMachine::SetProcessExecutionTimeout), so the sum of all
-    // per-testcase durations must fit inside time_to_run.  We subtract a
-    // c_durationMarginSeconds (30 s) margin for nvloom startup/teardown
-    // overhead and divide the remainder by the number of testcases.
+    // suite runtime.  The state machine kills the MPI process once time_to_run
+    // plus the runner's startup allowance (nvloom uses the default) has
+    // elapsed, so the sum of all per-testcase durations must fit inside
+    // time_to_run.  We subtract a c_durationMarginSeconds (30 s) margin for
+    // nvloom startup/teardown overhead and divide the remainder by the number
+    // of testcases.
     if (auto ttrIt = paramsMap.find(std::string(c_paramTimeToRun)); ttrIt != paramsMap.end())
     {
         unsigned int timeToRun = 0;

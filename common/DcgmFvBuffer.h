@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,11 +26,12 @@
  * their values are small enums.
  *
  * Each field should start on a multiple of its size. For instance, timestamp is 8 bytes and
- * starts at offset 16.
+ * starts at offset 8.
  *
  * This structure starts with a length so that the buffer can be walked regardless
  * of understanding a specific version of this struct.
  */
+#pragma pack(push, 1)
 typedef struct
 {
     unsigned short length;       //!< Length of this entry.
@@ -54,6 +55,7 @@ typedef struct
         char blob[DCGM_MAX_BLOB_LENGTH]; //!< Binary blob
     } value;                             //!< Value
 } dcgmBufferedFv_v1, dcgmBufferedFv_t;
+#pragma pack(pop)
 
 #define DCGM_BUFFERED_FV1_MIN_ENTRY_SIZE 32 /* Size of the dcgmBufferedFv_v1 struct if the value is an i64/dbl */
 

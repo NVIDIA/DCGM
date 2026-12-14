@@ -591,8 +591,6 @@ def test_dcgm_mndiag_basic_success(handle, gpuIds):
     helper_dcgm_mndiag_basic_success(handle, gpuIds)
 
 
-# NO HARDWARE
-
 @test_utils.run_if_mpirun_exists()
 @test_utils.run_with_injection_nvml_using_specific_sku(test_helpers.helper_dcgm_mndiag.get_injection_values()["INJECTION_YAML"])
 @test_utils.run_with_standalone_host_engine(120, heEnv=test_helpers.helper_dcgm_mndiag.HE_Env)
@@ -1337,8 +1335,6 @@ def helper_dcgm_mndiag_backwards_compatibility_v1(handle, gpuIds):
     logger.info("Backwards compatibility v1 test completed successfully")
 
 
-# NO HARDWARE
-
 @test_utils.run_if_mpirun_exists()
 @test_utils.run_with_injection_nvml_using_specific_sku(test_helpers.helper_dcgm_mndiag.get_injection_values()["INJECTION_YAML"])
 @test_utils.run_with_standalone_host_engine(120, heEnv=test_helpers.helper_dcgm_mndiag.HE_Env)
@@ -1997,6 +1993,45 @@ def test_dcgm_mndiag_mnnvbandwidth_text_success(handle, gpuIds):
     helper_set_mnnvbandwidth_success_output(
         config, "device_to_device_memcpy_read_ce")
     response = helper_execute_mnnvbandwidth(handle, config)
+    expected_entities = helper_expected_mnnvbandwidth_entities(config)
+
+    helper_validate_mnnvbandwidth_response(
+        response,
+        dcgm_structs.DCGM_DIAG_RESULT_PASS,
+        expected_entities,
+        dict.fromkeys(
+            expected_entities, dcgm_structs.DCGM_DIAG_RESULT_PASS),
+        0)
+
+
+# NO HARDWARE
+
+
+@test_utils.run_if_mpirun_exists()
+@test_utils.run_with_injection_nvml_using_specific_sku(test_helpers.helper_dcgm_mndiag.get_injection_values()["INJECTION_YAML"])
+@test_utils.run_with_standalone_host_engine(120, heEnv=test_helpers.helper_dcgm_mndiag.HE_Env)
+@test_utils.run_with_nvml_injected_gpus()
+def test_dcgm_mndiag_mnnvbandwidth_forwards_boolean_flags(handle, gpuIds):
+    """Verify bare mnnvbandwidth boolean parameters are forwarded as flags."""
+    config = helper_mnnvbandwidth_config(gpuIds)
+    config["required_args"] = [
+        "--skipVerification",
+        "--disableAffinity",
+        "--useHugePages",
+        "--useMean",
+    ]
+    helper_set_mnnvbandwidth_success_output(
+        config, "device_to_device_memcpy_read_ce")
+
+    response = helper_execute_mnnvbandwidth(
+        handle,
+        config,
+        parameters=[
+            "mnnvbandwidth.skipVerification",
+            "mnnvbandwidth.disableAffinity",
+            "mnnvbandwidth.useHugePages",
+            "mnnvbandwidth.useMean",
+        ])
     expected_entities = helper_expected_mnnvbandwidth_entities(config)
 
     helper_validate_mnnvbandwidth_response(

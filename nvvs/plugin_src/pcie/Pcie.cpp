@@ -28,6 +28,7 @@
 #include <PluginStrings.h>
 #include <TimeLib.hpp>
 #include <dcgm_fields.h>
+#include <fmt/format.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -50,8 +51,8 @@ BusGrind::BusGrind(dcgmHandle_t handle,
                    CudaOpsAnyUniquePtr cudaOps,
                    CublasOpsAnyUniquePtr cublasOps,
                    CudaCommonAnyUniquePtr cudaCommon,
-                   NvvsCommon *nvvsCommon)
-    : Plugin(dcgmOps.AsAnyPtr())
+                   NvvsCommon &nvvsCommon)
+    : Plugin(dcgmOps.AsAnyRef())
     , test_pinned(true)
     , test_unpinned(true)
     , test_p2p_on(true)
@@ -82,6 +83,7 @@ BusGrind::BusGrind(dcgmHandle_t handle,
     , m_cublasOps(std::move(cublasOps))
     , m_cudaCommon(std::move(cudaCommon))
     , m_dcgmRecorder(handle, m_dcgmOps, nvvsCommon)
+    , m_nvvsCommon(nvvsCommon)
     , m_testDuration(.0)
     , m_gpuNvlinksExpectedUp(0)
     , m_nvSwitchNvlinksExpectedUp(0)
@@ -245,7 +247,7 @@ void BusGrind::Go(std::string const &testName,
 
     m_testParameters->SetFromStruct(numParameters, tpStruct);
 
-    if (main_init(*this, *entityInfo, m_dcgmOps, m_handle, m_cudaOps.AsAnyPtr()) != DCGM_ST_OK)
+    if (main_init(*this, *entityInfo, m_dcgmOps, m_handle, m_cudaOps.AsAnyRef()) != DCGM_ST_OK)
     {
         // The error has been logged by main_init()
         log_error("Failed while initializing the PCIe plugin.");
@@ -273,13 +275,10 @@ void BusGrind::Go(std::string const &testName,
     ParseIgnoreErrorCodesParam(testName, m_testParameters->GetString(PS_IGNORE_ERROR_CODES));
     m_dcgmRecorder.SetIgnoreErrorCodes(GetIgnoreErrorCodes(testName));
 
-    st = main_entry(this, *entityInfo, m_dcgmOps, m_handle, m_cudaOps.AsAnyPtr());
+    st = main_entry(this, *entityInfo, m_dcgmOps, m_handle, m_cudaOps.AsAnyRef());
     if (main_should_stop)
     {
-        DcgmError d { DcgmError::GpuIdTag::Unknown };
-        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, d);
-        AddError(testName, d);
-        SetResult(testName, NVVS_RESULT_SKIP);
+        SetResultForStop(testName);
         return;
     }
     else if (st)
@@ -302,10 +301,7 @@ void BusGrind::Go(std::string const &testName,
         bool result = RunTest_sm(entityInfo);
         if (main_should_stop)
         {
-            DcgmError d { DcgmError::GpuIdTag::Unknown };
-            DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_ABORTED, d);
-            AddError(testName, d);
-            SetResult(testName, NVVS_RESULT_SKIP);
+            SetResultForStop(testName);
         }
         else if (!result)
         {
@@ -337,7 +333,7 @@ void BusGrind::Cleanup(void)
     for (size_t deviceIdx = 0; deviceIdx < m_device.size(); deviceIdx++)
     {
         smDevice = m_device[deviceIdx];
-        m_cudaOps->cudaSetDevice(smDevice->cudaDeviceIdx);
+        m_cudaOps.cudaSetDevice(smDevice->cudaDeviceIdx);
         delete smDevice;
     }
 
@@ -393,8 +389,8 @@ bool BusGrind::Init(dcgmDiagPluginEntityList_v1 const *entityInfo)
                                         this,
                                         m_dcgmOps,
                                         m_handle,
-                                        m_cudaOps.AsAnyPtr(),
-                                        m_cublasOps.AsAnyPtr());
+                                        m_cudaOps.AsAnyRef(),
+                                        m_cublasOps.AsAnyRef());
         }
         catch (DcgmError &d)
         {
@@ -477,7 +473,7 @@ int BusGrind::CudaInit(void)
     cublasStatus_t cubSt;
     unsigned int hostAllocFlags = 0;
 
-    cuSt = m_cudaOps->cudaGetDeviceCount(&count);
+    cuSt = m_cudaOps.cudaGetDeviceCount(&count);
     if (cuSt != cudaSuccess)
     {
         LOG_CUDA_ERROR(m_cudaCommon, GetPcieTestName(), "cudaGetDeviceCount", cuSt, 0, 0, false);
@@ -508,24 +504,24 @@ int BusGrind::CudaInit(void)
         }
 
         /* Make all subsequent cuda calls link to this device */
-        m_cudaOps->cudaSetDevice(device->cudaDeviceIdx);
+        m_cudaOps.cudaSetDevice(device->cudaDeviceIdx);
 
         /* Fill the arrays with random values */
         srand(time(NULL));
 
-        cuSt = m_cudaOps->cudaHostAlloc(&device->hostA, arrayByteSize, hostAllocFlags);
+        cuSt = m_cudaOps.cudaHostAlloc(&device->hostA, arrayByteSize, hostAllocFlags);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetPcieTestName(), "cudaHostAlloc", cuSt, device->gpuId, arrayByteSize);
             return -1;
         }
-        cuSt = m_cudaOps->cudaHostAlloc(&device->hostB, arrayByteSize, hostAllocFlags);
+        cuSt = m_cudaOps.cudaHostAlloc(&device->hostB, arrayByteSize, hostAllocFlags);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetPcieTestName(), "cudaHostAlloc", cuSt, device->gpuId, arrayByteSize);
             return -1;
         }
-        cuSt = m_cudaOps->cudaHostAlloc(&device->hostC, arrayByteSize, hostAllocFlags);
+        cuSt = m_cudaOps.cudaHostAlloc(&device->hostC, arrayByteSize, hostAllocFlags);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetPcieTestName(), "cudaHostAlloc", cuSt, device->gpuId, arrayByteSize);
@@ -561,7 +557,7 @@ int BusGrind::CudaInit(void)
         }
 
         /* Initialize cublas */
-        cubSt = m_cublasOps->cublasCreate_v2(&device->cublasHandle);
+        cubSt = m_cublasOps.cublasCreate_v2(&device->cublasHandle);
         if (cubSt != CUBLAS_STATUS_SUCCESS)
         {
             LOG_CUBLAS_ERROR(m_cudaCommon, GetPcieTestName(), "cublasCreate_v2", cubSt, device->gpuId);
@@ -571,19 +567,19 @@ int BusGrind::CudaInit(void)
         device->allocatedCublasHandle = 1;
 
         /* Allocate device memory */
-        cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceA, arrayByteSize);
+        cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceA, arrayByteSize);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetPcieTestName(), "cudaMalloc", cuSt, device->gpuId, arrayByteSize);
             return -1;
         }
-        cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceB, arrayByteSize);
+        cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceB, arrayByteSize);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetPcieTestName(), "cudaMalloc", cuSt, device->gpuId, arrayByteSize);
             return -1;
         }
-        cuSt = m_cudaOps->cudaMalloc((void **)&device->deviceC, arrayByteSize);
+        cuSt = m_cudaOps.cudaMalloc((void **)&device->deviceC, arrayByteSize);
         if (cuSt != cudaSuccess)
         {
             LOG_CUDA_ERROR(m_cudaCommon, GetPcieTestName(), "cudaMalloc", cuSt, device->gpuId, arrayByteSize);
@@ -978,7 +974,7 @@ bool BusGrind::RunTest_sm(dcgmDiagPluginEntityList_v1 const *entityInfo)
         while (Nrunning > 0)
         {
             log_info("Launching PCIe tests while running background sm stress");
-            main_entry(this, *entityInfo, m_dcgmOps, m_handle, m_cudaOps.AsAnyPtr());
+            main_entry(this, *entityInfo, m_dcgmOps, m_handle, m_cudaOps.AsAnyRef());
             Nrunning = 0;
             /* Just go in a round-robin loop around our workers until
              * they have all exited. These calls will return immediately
@@ -1111,23 +1107,23 @@ int SmPerfWorker::DoOneMatrixMultiplication(float *floatAlpha,
 
     if (m_useDgemm)
     {
-        cublasSt = m_device->cublasOps->cublasDgemm_v2(m_device->cublasHandle,
-                                                       CUBLAS_OP_N,
-                                                       CUBLAS_OP_N,
-                                                       m_matrixDim,
-                                                       m_matrixDim,
-                                                       m_matrixDim,
-                                                       doubleAlpha,
-                                                       (double *)m_device->deviceA,
-                                                       m_matrixDim,
-                                                       (double *)m_device->deviceB,
-                                                       m_matrixDim,
-                                                       doubleBeta,
-                                                       (double *)m_device->deviceC,
-                                                       m_matrixDim);
+        cublasSt = m_device->cublasOps.cublasDgemm_v2(m_device->cublasHandle,
+                                                      CUBLAS_OP_N,
+                                                      CUBLAS_OP_N,
+                                                      m_matrixDim,
+                                                      m_matrixDim,
+                                                      m_matrixDim,
+                                                      doubleAlpha,
+                                                      (double *)m_device->deviceA,
+                                                      m_matrixDim,
+                                                      (double *)m_device->deviceB,
+                                                      m_matrixDim,
+                                                      doubleBeta,
+                                                      (double *)m_device->deviceC,
+                                                      m_matrixDim);
         if (cublasSt != CUBLAS_STATUS_SUCCESS)
         {
-            LOG_CUBLAS_ERROR_FOR_PLUGIN(m_plugin.m_cudaCommon.AsAnyPtr(),
+            LOG_CUBLAS_ERROR_FOR_PLUGIN(m_plugin.m_cudaCommon.AsAnyRef(),
                                         &m_plugin,
                                         m_plugin.GetPcieTestName(),
                                         "cublasDgemm_v2",
@@ -1139,23 +1135,23 @@ int SmPerfWorker::DoOneMatrixMultiplication(float *floatAlpha,
     }
     else
     {
-        cublasSt = m_device->cublasOps->cublasSgemm_v2(m_device->cublasHandle,
-                                                       CUBLAS_OP_N,
-                                                       CUBLAS_OP_N,
-                                                       m_matrixDim,
-                                                       m_matrixDim,
-                                                       m_matrixDim,
-                                                       floatAlpha,
-                                                       (float *)m_device->deviceA,
-                                                       m_matrixDim,
-                                                       (float *)m_device->deviceB,
-                                                       m_matrixDim,
-                                                       floatBeta,
-                                                       (float *)m_device->deviceC,
-                                                       m_matrixDim);
+        cublasSt = m_device->cublasOps.cublasSgemm_v2(m_device->cublasHandle,
+                                                      CUBLAS_OP_N,
+                                                      CUBLAS_OP_N,
+                                                      m_matrixDim,
+                                                      m_matrixDim,
+                                                      m_matrixDim,
+                                                      floatAlpha,
+                                                      (float *)m_device->deviceA,
+                                                      m_matrixDim,
+                                                      (float *)m_device->deviceB,
+                                                      m_matrixDim,
+                                                      floatBeta,
+                                                      (float *)m_device->deviceC,
+                                                      m_matrixDim);
         if (cublasSt != CUBLAS_STATUS_SUCCESS)
         {
-            LOG_CUBLAS_ERROR_FOR_PLUGIN(m_plugin.m_cudaCommon.AsAnyPtr(),
+            LOG_CUBLAS_ERROR_FOR_PLUGIN(m_plugin.m_cudaCommon.AsAnyRef(),
                                         &m_plugin,
                                         m_plugin.GetPcieTestName(),
                                         "cublasSgemm_v2",
@@ -1188,7 +1184,7 @@ void SmPerfWorker::run(void)
     double now, elapsed;
     long long Nops = 0, NopsBefore;
     cudaError_t cuSt;
-    CudaOpsAnyPtr cudaOps = m_device->cudaOps;
+    CudaOpsAnyRef cudaOps = m_device->cudaOps;
     int valueSize, arrayByteSize;
     int st;
 
@@ -1210,7 +1206,7 @@ void SmPerfWorker::run(void)
     arrayByteSize = valueSize * m_matrixDim * m_matrixDim;
 
     /* Copy the host arrays to the device arrays */
-    cuSt = cudaOps->cudaMemcpyAsync(m_device->deviceA, m_device->hostA, arrayByteSize, cudaMemcpyHostToDevice);
+    cuSt = cudaOps.cudaMemcpyAsync(m_device->deviceA, m_device->hostA, arrayByteSize, cudaMemcpyHostToDevice);
     if (cuSt != cudaSuccess)
     {
         LOG_CUDA_ERROR_FOR_PLUGIN(m_plugin.m_cudaCommon,
@@ -1224,7 +1220,7 @@ void SmPerfWorker::run(void)
         m_stopTime = timelib_usecSince1970();
         return;
     }
-    cuSt = cudaOps->cudaMemcpyAsync(m_device->deviceB, m_device->hostB, arrayByteSize, cudaMemcpyHostToDevice);
+    cuSt = cudaOps.cudaMemcpyAsync(m_device->deviceB, m_device->hostB, arrayByteSize, cudaMemcpyHostToDevice);
     if (cuSt != cudaSuccess)
     {
         LOG_CUDA_ERROR_FOR_PLUGIN(m_plugin.m_cudaCommon,
@@ -1259,7 +1255,7 @@ void SmPerfWorker::run(void)
     recordPciCorrErrorCount();
 
     /* Lock to our assigned GPU */
-    cudaOps->cudaSetDevice(m_device->cudaDeviceIdx);
+    cudaOps.cudaSetDevice(m_device->cudaDeviceIdx);
 
     std::stringstream ss;
     ss << "Running for " << m_testDuration << " seconds";
@@ -1273,6 +1269,11 @@ void SmPerfWorker::run(void)
 
     while (now - startTime < m_testDuration && !ShouldStop())
     {
+        if (m_plugin.CheckGpuTemperature(m_plugin.GetPcieTestName(), m_dcgmRecorder, m_device->gpuId))
+        {
+            break;
+        }
+
         now         = timelib_dsecSince1970();
         elapsed     = now - startTime;
         maxOpsSoFar = (long long)(elapsed * opsPerSec);

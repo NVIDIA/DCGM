@@ -15,6 +15,7 @@
  */
 #include <catch2/catch_all.hpp>
 
+#include <CerrCapture.hpp>
 #include <CoutCapture.hpp>
 #include <DcgmBuildInfo.hpp>
 #include <DcgmStringHelpers.h>
@@ -24,7 +25,9 @@
 #include <dcgm_errors.h>
 #include <dcgm_structs.h>
 
+#include <array>
 #include <fstream>
+#include <string_view>
 #include <vector>
 
 #include <Command.h>
@@ -39,7 +42,7 @@ std::string const defaultPort       = std::to_string(DCGM_HE_PORT_NUMBER);
 std::string const defaultSocketPath = DCGM_DEFAULT_SOCKET_PATH;
 std::string const unixSocketPrefix  = DCGM_UNIX_SOCKET_PREFIX;
 
-using ParserFunction = dcgmReturn_t (*)(int, char const *const *, DcgmNs::DcgmOpsAnyPtr);
+using ParserFunction = dcgmReturn_t (*)(int, char const *const *, DcgmNs::DcgmOpsAnyRef);
 
 /**
  * Test adapter that exposes protected command-line parser helpers.
@@ -106,7 +109,7 @@ private:
 struct CommandLineParserTestFixture
 {
     DcgmNs::MockDcgmOps mockDcgmOps;
-    DcgmNs::DcgmOpsAnyPtr dcgmOps { &mockDcgmOps };
+    DcgmNs::DcgmOpsAnyRef dcgmOps { mockDcgmOps };
 
     void RequireParserThrows(ParserFunction parser, std::vector<char const *> const &argv)
     {
@@ -129,6 +132,23 @@ struct CommandLineParserTestFixture
     dcgmReturn_t ProcessCommandLine(std::vector<char const *> const &argv)
     {
         return TestCommandLineParser::ProcessCommandLine(static_cast<int>(argv.size()), argv.data(), dcgmOps);
+    }
+};
+
+class CommandLineParserLogFilenameTestFixture
+{
+protected:
+    DcgmNs::MockDcgmOps dcgmOpsRecorder;
+    DcgmNs::DcgmOpsAnyRef dcgmOps { dcgmOpsRecorder };
+
+    CommandLineParserLogFilenameTestFixture()
+    {
+        dcgmOpsRecorder.m_actionValidateState.actionValidateReturn = DCGM_ST_NVVS_NO_AVAILABLE_TEST;
+    }
+
+    dcgmReturn_t Parse(std::vector<char const *> const &argv)
+    {
+        return TestCommandLineParser::ProcessDiagCommandLine(static_cast<int>(argv.size()), argv.data(), dcgmOps);
     }
 };
 } //namespace
@@ -339,10 +359,69 @@ TEST_CASE("CommandLineParser: ConcatenateParameters")
 
     SECTION("Missing '='")
     {
-        std::vector<std::string> const params {
-            "test1.param1:arg1",
-        };
+        std::string const parameter = GENERATE(as<std::string> {}, "test1.param1", "test1.param1:arg1");
+        CAPTURE(parameter);
+        std::vector<std::string> const params { parameter };
+
         REQUIRE_THROWS(TestCommandLineParser::ConcatenateParameters(params));
+    }
+
+    SECTION("Bare parameters are preserved only when allowed")
+    {
+        std::array<std::string_view, 1> const parametersAllowingAbsentValues { "test.flag" };
+        std::vector<std::string> const params {
+            "test.flag",
+            "test.empty=",
+            "test.value=1",
+        };
+
+        CHECK(TestCommandLineParser::ConcatenateParameters(params, parametersAllowingAbsentValues)
+              == "test.empty=;test.flag;test.value=1");
+    }
+
+    SECTION("Bare parameters not in the allowlist are rejected")
+    {
+        std::array<std::string_view, 1> const parametersAllowingAbsentValues { "test.flag" };
+        std::vector<std::string> const params { "test.other" };
+
+        CHECK_THROWS_AS(TestCommandLineParser::ConcatenateParameters(params, parametersAllowingAbsentValues),
+                        TCLAP::CmdLineParseException);
+    }
+
+    SECTION("Duplicate bare parameters are rejected")
+    {
+        std::array<std::string_view, 1> const parametersAllowingAbsentValues { "test.flag" };
+        std::vector<std::string> const params {
+            "test.flag",
+            "test.flag",
+        };
+
+        CHECK_THROWS_AS(TestCommandLineParser::ConcatenateParameters(params, parametersAllowingAbsentValues),
+                        TCLAP::CmdLineParseException);
+    }
+
+    SECTION("Bare and assigned forms are duplicate definitions in either order")
+    {
+        std::array<std::string_view, 1> const parametersAllowingAbsentValues { "test.flag" };
+        auto const params = GENERATE(as<std::vector<std::string>> {},
+                                     (std::vector<std::string> { "test.flag", "test.flag=" }),
+                                     (std::vector<std::string> { "test.flag=", "test.flag" }));
+        CAPTURE(params);
+
+        CHECK_THROWS_AS(TestCommandLineParser::ConcatenateParameters(params, parametersAllowingAbsentValues),
+                        TCLAP::CmdLineParseException);
+    }
+
+    SECTION("Bare multi-definition parameters are rejected")
+    {
+        std::array<std::string_view, 1> const parametersAllowingAbsentValues { "test.passthrough_args" };
+        std::vector<std::string> const params {
+            "test.passthrough_args",
+            "test.passthrough_args=arg",
+        };
+
+        CHECK_THROWS_AS(TestCommandLineParser::ConcatenateParameters(params, parametersAllowingAbsentValues),
+                        TCLAP::CmdLineParseException);
     }
 
     SECTION("Missing '.' is accepted")
@@ -670,6 +749,27 @@ SCENARIO("MnDiag Command Line Arguments - invalid arguments")
                           TCLAP::CmdLineParseException);
     }
 
+    SECTION("Only supported mnnvbandwidth parameters may be bare")
+    {
+        std::string const parameter = GENERATE(as<std::string> {},
+                                               "mnubergemm.foo",
+                                               "nvloom.foo",
+                                               "mnnvbandwidth.bufferSize",
+                                               "mnnvbandwidth.unknown",
+                                               "openmpi.detect_interfaces");
+        std::string const testName
+            = parameter.starts_with("openmpi.") ? "mnnvbandwidth" : parameter.substr(0, parameter.find('.'));
+        CAPTURE(testName, parameter);
+
+        char const *argv[] = { "dcgmi",      "mndiag",      "--run",        testName.c_str(),
+                               "--hostList", "host1=0,1,2", "--parameters", parameter.c_str() };
+        int argc           = sizeof(argv) / sizeof(argv[0]);
+
+        CHECK_THROWS_AS(TestCommandLineParser::ProcessAndValidateMnDiagParams(
+                            argc, argv, *drmnd, hostEngineAddressValue, hostAddressWasOverridden, jsonOutput),
+                        TCLAP::CmdLineParseException);
+    }
+
     SECTION("Invalid GPU ID format in hostlist")
     {
         char const *argv[] = { "dcgmi", "mndiag", "--run", "mnubergemm", "--hostList", "localhost=invalid_gpu_id" };
@@ -924,6 +1024,38 @@ SCENARIO("MnDiag Command Line Arguments - Valid Cases")
 
         REQUIRE_NOTHROW(TestCommandLineParser::ProcessAndValidateMnDiagParams(
             argc, argv, *drmnd, hostEngineAddressValue, hostAddressWasOverridden, jsonOutput));
+    }
+
+    SECTION("Bare mnnvbandwidth flags are preserved")
+    {
+        std::string const flag
+            = GENERATE(as<std::string> {}, "skipVerification", "disableAffinity", "useHugePages", "useMean");
+        std::string const parameter = "mnnvbandwidth." + flag;
+        CAPTURE(parameter);
+
+        char const *argv[] = { "dcgmi",      "mndiag",      "--run",        "mnnvbandwidth",
+                               "--hostList", "host1=0,1,2", "--parameters", parameter.c_str() };
+        int argc           = sizeof(argv) / sizeof(argv[0]);
+
+        REQUIRE_NOTHROW(TestCommandLineParser::ProcessAndValidateMnDiagParams(
+            argc, argv, *drmnd, hostEngineAddressValue, hostAddressWasOverridden, jsonOutput));
+        CHECK(std::string_view(drmnd->testParms[0]) == parameter);
+    }
+
+    SECTION("Bare and assigned mnnvbandwidth parameters can be combined")
+    {
+        char const *argv[] = { "dcgmi",        "mndiag",
+                               "--run",        "mnnvbandwidth",
+                               "--hostList",   "host1=0,1,2",
+                               "--parameters", "mnnvbandwidth.skipVerification;mnnvbandwidth.bufferSize=64",
+                               "--parameters", "mnnvbandwidth.useMean" };
+        int argc           = sizeof(argv) / sizeof(argv[0]);
+
+        REQUIRE_NOTHROW(TestCommandLineParser::ProcessAndValidateMnDiagParams(
+            argc, argv, *drmnd, hostEngineAddressValue, hostAddressWasOverridden, jsonOutput));
+        CHECK(std::string_view(drmnd->testParms[0]) == "mnnvbandwidth.bufferSize=64");
+        CHECK(std::string_view(drmnd->testParms[1]) == "mnnvbandwidth.skipVerification");
+        CHECK(std::string_view(drmnd->testParms[2]) == "mnnvbandwidth.useMean");
     }
 
     SECTION("Open MPI parameters are accepted for every test")
@@ -1853,9 +1985,15 @@ TEST_CASE_METHOD(CommandLineParserTestFixture, "CommandLineParser: valid executi
             std::vector<char const *> listArgv { "dcgmi", "dmon", "--list" };
             std::vector<char const *> fieldsArgv { "dcgmi", "dmon",    "--entity-id", "gpu:0",   "--field-id",
                                                    "150",   "--delay", "1",           "--count", "1" };
+            std::vector<char const *> summaryArgv { "dcgmi", "dmon",        "--summary", "--field-id",
+                                                    "230",   "--entity-id", "gpu:0" };
+            std::vector<char const *> jsonSummaryArgv { "dcgmi", "dmon",        "--summary", "--field-id",
+                                                        "230",   "--entity-id", "gpu:0",     "--json" };
 
             RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessDmonCommandLine, listArgv);
             RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessDmonCommandLine, fieldsArgv);
+            RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessDmonCommandLine, summaryArgv);
+            RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessDmonCommandLine, jsonSummaryArgv);
         }
 
         SECTION("profile commands")
@@ -1868,6 +2006,23 @@ TEST_CASE_METHOD(CommandLineParserTestFixture, "CommandLineParser: valid executi
             RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessProfileCommandLine, pauseArgv);
             RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessProfileCommandLine, resumeArgv);
         }
+    }
+}
+
+TEST_CASE_METHOD(CommandLineParserTestFixture, "CommandLineParser: dmon summary rejects incompatible arguments")
+{
+    std::vector<std::vector<char const *>> invalidArguments {
+        { "dcgmi", "dmon", "--summary", "-e", "150", "-i", "gpu:0" },
+        { "dcgmi", "dmon", "--summary", "-e", "230", "-i", "gpu:0", "-c", "1" },
+        { "dcgmi", "dmon", "--summary", "-e", "230", "-i", "gpu:0", "-d", "1000" },
+        { "dcgmi", "dmon", "--summary", "-l" },
+        { "dcgmi", "dmon", "-e", "230", "-i", "gpu:0", "--json" },
+    };
+
+    for (auto const &argv : invalidArguments)
+    {
+        CAPTURE(argv);
+        RequireParserThrows(TestCommandLineParser::ProcessDmonCommandLine, argv);
     }
 }
 
@@ -2086,99 +2241,100 @@ TEST_CASE_METHOD(CommandLineParserTestFixture, "CommandLineParser: ProcessDiagCo
     }
 }
 
-SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag accepts the long log filename option")
+SCENARIO_METHOD(CommandLineParserLogFilenameTestFixture,
+                "CommandLineParser: diagnostic log filename preserves the requested file and severity")
 {
-    ScopedCommandExecutor executeHook;
-
-    WHEN("a diagnostic is requested with a log filename")
+    for (char const *filename : { "diag.log", "-" })
     {
-        std::vector<char const *> const argv { "dcgmi",          "diag",     "--run",        "1",
-                                               "--log-filename", "nvvs.log", "--debugLevel", "DEBUG" };
-
-        THEN("the long option is accepted")
+        DYNAMIC_SECTION("requested log filename " << filename)
         {
-            RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessDiagCommandLine, argv);
-        }
-    }
-    WHEN("a diagnostic is requested with console logging")
-    {
-        std::vector<char const *> const argv { "dcgmi", "diag", "--run", "1", "--log-filename", "-" };
-        THEN("the console sentinel is accepted")
-        {
-            RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessDiagCommandLine, argv);
-        }
-    }
-}
+            std::vector<char const *> const argv { "dcgmi",  "diag",         "--run", "1",     "--log-filename",
+                                                   filename, "--debugLevel", "DEBUG", "--json" };
+            CoutCapture stdoutCapture;
+            CerrCapture stderrCapture;
+            dcgmReturn_t result = DCGM_ST_GENERIC_ERROR;
 
-SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag rejects paths as log filenames")
-{
-    std::vector<std::string> const invalidNames {
-        "/tmp/escape.log", "../escape.log", "sub/escape.log", "..\\escape.log", ".", "..", "a..b", "", "-bad.log", "--",
-        "-/file.log",      "./-",           "/tmp/-"
-    };
+            REQUIRE_NOTHROW(result = Parse(argv));
 
-    for (auto const &name : invalidNames)
-    {
-        DYNAMIC_SECTION("log filename '" << name << "'")
-        {
-            std::vector<char const *> const argv { "dcgmi", "diag", "--run", "1", "--log-filename", name.c_str() };
-            RequireParserThrows(TestCommandLineParser::ProcessDiagCommandLine, argv);
+            CHECK(result == DCGM_ST_NVVS_NO_AVAILABLE_TEST);
+            CHECK(dcgmOpsRecorder.m_actionValidateState.actionValidateCallCount == 1);
+            CHECK(dcgmOpsRecorder.m_actionValidateState.lastRunVersion == dcgmRunDiag_version12);
+            CHECK(dcgmOpsRecorder.m_actionValidateState.lastLogFile == filename);
+            CHECK(dcgmOpsRecorder.m_actionValidateState.lastDebugLevel == DcgmLoggingSeverityDebug);
+            CHECK(stdoutCapture.str().find("--debugLogFile") == std::string::npos);
+            CHECK(stdoutCapture.str().find("deprecated") == std::string::npos);
+            CHECK(stderrCapture.str().empty());
         }
     }
 }
 
-SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag explains the removed debug log path option")
+SCENARIO_METHOD(CommandLineParserLogFilenameTestFixture,
+                "CommandLineParser: diagnostic log filename rejects paths without launching")
 {
-    ScopedCommandExecutor executeHook;
-    std::vector<std::vector<char const *>> const cases {
-        { "dcgmi", "diag", "--run", "1", "--debugLogFile", "/tmp/escape.log" },
-        { "dcgmi", "diag", "--run", "1", "--debugLogFile", "../escape.log" },
-        { "dcgmi", "diag", "--run", "1", "--debugLogFile" },
-        { "dcgmi", "diag", "--run", "1", "--debugLogFile=/tmp/escape.log" }
-    };
-    for (auto const &argv : cases)
+    for (char const *filename : { "/tmp/diag.log", "../diag.log", "./diag.log", "subdir/diag.log", "subdir\\diag.log" })
     {
-        DYNAMIC_SECTION("retired option ending in " << argv.back())
+        DYNAMIC_SECTION("requested path " << filename)
         {
-            try
-            {
-                TestCommandLineParser::ProcessDiagCommandLine(static_cast<int>(argv.size()), argv.data(), dcgmOps);
-                FAIL("Expected the old diagnostic log path option to be rejected");
-            }
-            catch (TCLAP::CmdLineParseException const &exception)
-            {
-                CHECK(exception.error()
-                      == "--debugLogFile is no longer supported; use --log-filename with a filename only");
-            }
-            CHECK(executeHook.CallCount() == 0);
+            std::vector<char const *> const argv { "dcgmi", "diag", "--run", "1", "--log-filename", filename };
+            CerrCapture stderrCapture;
+
+            CHECK_THROWS_AS(Parse(argv), TCLAP::CmdLineParseException);
+            CHECK(dcgmOpsRecorder.m_actionValidateState.actionValidateCallCount == 0);
+            CHECK(stderrCapture.str().empty());
         }
     }
 }
 
-SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag accepts retired option text as a value")
+SCENARIO_METHOD(CommandLineParserLogFilenameTestFixture,
+                "CommandLineParser: retired diagnostic log option directs callers to log filename without launching")
 {
-    ScopedCommandExecutor executeHook;
-
-    for (auto const *value : { "--debugLogFile", "--debugLogFile=literal" })
+    for (char const *filename : { "diag.log", "/tmp/diag.log", "../diag.log", "-", "" })
     {
-        DYNAMIC_SECTION(value)
+        DYNAMIC_SECTION("retired option with value " << filename)
         {
-            std::vector<char const *> const argv { "dcgmi", "diag", "--run", "1", "--statspath", value };
-            RequireParserOkAndExecuted(executeHook, TestCommandLineParser::ProcessDiagCommandLine, argv);
+            std::vector<char const *> const argv { "dcgmi", "diag", "--run", "1", "--debugLogFile", filename };
+            CerrCapture stderrCapture;
+
+            CHECK_THROWS_MATCHES(Parse(argv),
+                                 TCLAP::CmdLineParseException,
+                                 Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("--log-filename")));
+            CHECK(dcgmOpsRecorder.m_actionValidateState.actionValidateCallCount == 0);
+            CHECK(stderrCapture.str().empty());
         }
     }
 }
 
-SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag help omits the removed log path option")
+SCENARIO_METHOD(CommandLineParserLogFilenameTestFixture,
+                "CommandLineParser: retired diagnostic log option without a value directs callers to replacement")
 {
-    std::vector<char const *> const argv { "dcgmi", "diag", "--help" };
-    CoutCapture capture;
+    std::vector<char const *> const argv { "dcgmi", "diag", "--run", "1", "--debugLogFile" };
+    CerrCapture stderrCapture;
 
-    CHECK_THROWS_AS(TestCommandLineParser::ProcessDiagCommandLine(static_cast<int>(argv.size()), argv.data(), dcgmOps),
-                    TCLAP::ExitException);
-    std::string const output = capture.str();
-    CHECK(output.find("--log-filename") != std::string::npos);
-    CHECK(output.find("--debugLogFile") == std::string::npos);
+    CHECK_THROWS_MATCHES(Parse(argv),
+                         TCLAP::CmdLineParseException,
+                         Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("--log-filename")));
+    CHECK(dcgmOpsRecorder.m_actionValidateState.actionValidateCallCount == 0);
+    CHECK(stderrCapture.str().empty());
+}
+
+SCENARIO_METHOD(CommandLineParserLogFilenameTestFixture,
+                "CommandLineParser: diagnostic log options are mutually exclusive")
+{
+    for (char const *filename : { "diag.log", "other.log" })
+    {
+        DYNAMIC_SECTION("both options with second filename " << filename)
+        {
+            std::vector<char const *> const argv { "dcgmi",          "diag",     "--run",          "1",
+                                                   "--log-filename", "diag.log", "--debugLogFile", filename };
+            CerrCapture stderrCapture;
+
+            CHECK_THROWS_MATCHES(Parse(argv),
+                                 TCLAP::CmdLineParseException,
+                                 Catch::Matchers::MessageMatches(Catch::Matchers::ContainsSubstring("--log-filename")));
+            CHECK(dcgmOpsRecorder.m_actionValidateState.actionValidateCallCount == 0);
+            CHECK(stderrCapture.str().empty());
+        }
+    }
 }
 
 TEST_CASE_METHOD(CommandLineParserTestFixture, "CommandLineParser: ProcessDiagCommandLine server-validated arguments")
@@ -2398,4 +2554,65 @@ TEST_CASE_METHOD(CommandLineParserTestFixture,
             RequireParserThrows(TestCommandLineParser::ProcessDiagCommandLine, testCase.argv);
         }
     }
+}
+
+SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag explains the removed statistics path option")
+{
+    ScopedCommandExecutor executeHook;
+    auto const argv = GENERATE(std::vector<char const *> { "dcgmi", "diag", "--run", "1", "--statspath", "/tmp" },
+                               std::vector<char const *> { "dcgmi", "diag", "--run", "1", "--statspath", "." },
+                               std::vector<char const *> { "dcgmi", "diag", "--run", "1", "--statspath" },
+                               std::vector<char const *> { "dcgmi", "diag", "--run", "1", "--statspath=/tmp" });
+    CAPTURE(argv);
+
+    CHECK_THROWS_MATCHES(
+        TestCommandLineParser::ProcessDiagCommandLine(static_cast<int>(argv.size()), argv.data(), dcgmOps),
+        TCLAP::CmdLineParseException,
+        Catch::Matchers::Predicate<TCLAP::CmdLineParseException>(
+            [](auto const &exception) {
+                return exception.error()
+                       == "--statspath is no longer supported; use --stats-prefix with a filename prefix only";
+            },
+            "explains the statistics filename prefix replacement"));
+    CHECK(executeHook.CallCount() == 0);
+}
+
+SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag accepts statistics filename prefixes")
+{
+    auto const name = GENERATE(
+        as<std::string> {}, "a", "ab", "job-123_stats", "stats.json", std::string(126, 'a'), std::string(127, 'a'));
+    auto const withLogFilename = GENERATE(false, true);
+    CAPTURE(name, withLogFilename);
+    std::vector<char const *> argv { "dcgmi", "diag", "--run", "1", "--stats-prefix", name.c_str() };
+    if (withLogFilename)
+    {
+        argv.insert(argv.end(), { "--log-filename", "diag.log" });
+    }
+    mockDcgmOps.m_actionValidateState.actionValidateReturn = DCGM_ST_NVVS_NO_AVAILABLE_TEST;
+    CHECK(TestCommandLineParser::ProcessDiagCommandLine(static_cast<int>(argv.size()), argv.data(), dcgmOps)
+          == DCGM_ST_NVVS_NO_AVAILABLE_TEST);
+    CHECK(mockDcgmOps.m_actionValidateState.actionValidateCallCount == 1);
+    CHECK(mockDcgmOps.m_actionValidateState.lastRunVersion == dcgmRunDiag_version12);
+    CHECK(mockDcgmOps.m_actionValidateState.lastStatsPrefix == name);
+}
+
+SCENARIO_METHOD(CommandLineParserTestFixture, "CommandLineParser: diag rejects unsafe statistics filename prefixes")
+{
+    auto const name = GENERATE(as<std::string> {},
+                               "",
+                               ".",
+                               "..",
+                               "-",
+                               "-bad",
+                               ".hidden",
+                               "a..b",
+                               "/tmp/stats",
+                               "sub/stats",
+                               "sub\\stats",
+                               "a b",
+                               std::string(128, 'a'),
+                               std::string(129, 'a'));
+    CAPTURE(name);
+    std::vector<char const *> const argv { "dcgmi", "diag", "--run", "1", "--stats-prefix", name.c_str() };
+    RequireParserThrows(TestCommandLineParser::ProcessDiagCommandLine, argv);
 }

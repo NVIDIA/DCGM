@@ -22,7 +22,7 @@
 
 #include "Command.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 
 /**
@@ -31,7 +31,7 @@
 class Config
 {
 public:
-    explicit Config(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit Config(DcgmNs::DcgmOpsAnyRef dcgmOps);
     Config(const Config &orig)        = default;
     Config(Config &&)                 = default;
     Config &operator=(Config const &) = default;
@@ -103,7 +103,7 @@ private:
     bool HelperCheckIfAllTheSameWorkloadPowerProfile(dcgmConfig_t const *configs, unsigned int numGpus);
 
 private:
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps;
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps;
     dcgmGpuGrp_t mGroupId;
     dcgmConfig_t mConfigVal;
     dcgmWorkloadPowerProfile_t mWorkloadPowerProfile;
@@ -119,7 +119,7 @@ private:
 class SetConfig : public Command
 {
 public:
-    SetConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    SetConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     /*****************************************************************************
@@ -137,7 +137,7 @@ private:
 class GetConfig : public Command
 {
 public:
-    GetConfig(std::string hostname, Config obj, bool verbose, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    GetConfig(std::string hostname, Config obj, bool verbose, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     /*****************************************************************************
@@ -157,7 +157,7 @@ private:
 class EnforceConfig : public Command
 {
 public:
-    EnforceConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    EnforceConfig(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     /*****************************************************************************
@@ -175,7 +175,7 @@ private:
 class SetConfigWorkloadPowerProfile : public Command
 {
 public:
-    SetConfigWorkloadPowerProfile(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    SetConfigWorkloadPowerProfile(std::string hostname, Config obj, DcgmNs::DcgmOpsAnyRef dcgmOps);
 
 protected:
     /*****************************************************************************

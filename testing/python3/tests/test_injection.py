@@ -24,11 +24,6 @@ from dcgm_structs import dcgmExceptionClass
 import time
 
 
-def get_usec_since_1970():
-    sec = time.time()
-    return int(sec * 1000000.0)
-
-
 def helper_verify_fv_equal(fv1, fv2):
     '''
     Helper function to verify that fv1 == fv2 with useful errors if they are not equal. An
@@ -63,7 +58,7 @@ def test_dcgm_injection_agent(handle, gpuIds):
     fvGood.fieldId = dcgm_fields.DCGM_FI_DEV_ECC_MODE
     fvGood.status = 0
     fvGood.fieldType = ord(dcgm_fields.DCGM_FT_INT64)
-    fvGood.ts = get_usec_since_1970()
+    fvGood.ts = test_utils.get_usec_since_1970()
     fvGood.value.i64 = 1
 
     fieldInfoBefore = dcgm_agent_internal.dcgmGetCacheManagerFieldInfo(
@@ -108,7 +103,7 @@ def test_dcgm_injection_agent(handle, gpuIds):
     fvGood.version = dcgm_structs_internal.dcgmInjectFieldValue_version1
     """
     fvBad = fvGood
-    fvBad.fieldId = dcgm_fields.DCGM_FI_MAX_FIELDS + 100
+    fvBad.fieldId = dcgm_fields.DCGM_FI_SYSTEM_FIELD_MAX_IDS + 100
     with test_utils.assert_raises(dcgmExceptionClass(dcgm_structs.DCGM_ST_BADPARAM)):
         dcgm_agent_internal.dcgmInjectFieldValue(handle, gpuId, fvBad)
 
@@ -129,7 +124,7 @@ def test_dcgm_injection_remote(handle, gpuIds):
     fvGood.fieldId = dcgm_fields.DCGM_FI_DEV_ECC_MODE
     fvGood.status = 0
     fvGood.fieldType = ord(dcgm_fields.DCGM_FT_INT64)
-    fvGood.ts = get_usec_since_1970()
+    fvGood.ts = test_utils.get_usec_since_1970()
     fvGood.value.i64 = 1
 
     fieldInfoBefore = dcgm_agent_internal.dcgmGetCacheManagerFieldInfo(
@@ -174,7 +169,7 @@ def test_dcgm_injection_remote(handle, gpuIds):
     fvGood.version = dcgm_structs_internal.dcgmInjectFieldValue_version1
     """
     fvBad = fvGood
-    fvBad.fieldId = dcgm_fields.DCGM_FI_MAX_FIELDS + 100
+    fvBad.fieldId = dcgm_fields.DCGM_FI_SYSTEM_FIELD_MAX_IDS + 100
     with test_utils.assert_raises(dcgmExceptionClass(dcgm_structs.DCGM_ST_BADPARAM)):
         dcgm_agent_internal.dcgmInjectFieldValue(handle, gpuId, fvBad)
 
@@ -246,7 +241,7 @@ def test_dcgm_injection_multi_fetch_agent(handle, gpuIds):
     gpuId = gpuIds[0]
     NinjectValues = 10
 
-    firstTs = get_usec_since_1970()
+    firstTs = test_utils.get_usec_since_1970()
     lastTs = 0
     injectedValues = []
 
@@ -307,7 +302,7 @@ def test_dcgm_injection_multi_fetch_remote(handle, gpuIds):
     gpuId = gpuIds[0]
     NinjectValues = 10
 
-    firstTs = get_usec_since_1970()
+    firstTs = test_utils.get_usec_since_1970()
     lastTs = 0
     injectedValues = []
 
@@ -373,7 +368,7 @@ def helper_test_dcgm_injection_summaries(handle, gpuIds):
     field.status = 0
     field.fieldType = ord(dcgm_fields.DCGM_FT_INT64)
 
-    baseTime = get_usec_since_1970()
+    baseTime = test_utils.get_usec_since_1970()
 
     for i in range(0, 10):
         field.ts = baseTime + i

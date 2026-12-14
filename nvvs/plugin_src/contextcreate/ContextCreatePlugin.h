@@ -20,7 +20,7 @@
 #include "CudaCommonAnyUniquePtr.hpp"
 #include "Plugin.h"
 #include <CudaOpsAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <NvvsStructs.h>
 

@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "dcgm_structs.h"
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 
 class DcgmGdFieldGroup
 {
@@ -29,7 +29,7 @@ public:
      *
      * @param dcgmOps  IN: Non-owning DCGM ops interface used for field-group create/destroy calls.
      */
-    explicit DcgmGdFieldGroup(DcgmNs::DcgmOpsAnyPtr dcgmOps);
+    explicit DcgmGdFieldGroup(DcgmNs::DcgmOpsAnyRef dcgmOps);
     ~DcgmGdFieldGroup();
 
     /*
@@ -49,5 +49,5 @@ public:
 private:
     dcgmFieldGrp_t m_fieldGroupId;
     dcgmHandle_t m_handle;           // DCGM connection handle.
-    DcgmNs::DcgmOpsAnyPtr m_dcgmOps; // DCGM API interface.
+    DcgmNs::DcgmOpsAnyRef m_dcgmOps; // DCGM API interface.
 };

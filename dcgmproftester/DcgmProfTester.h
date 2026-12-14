@@ -17,9 +17,9 @@
 
 #include "Arguments.h"
 #include "DistributedCudaContextRuntimeFactoryAnyUniquePtr.hpp"
-#include <CudaOpsAnyPtr.hpp>
+#include <CudaOpsAnyRef.hpp>
 #include <CudaWorkerThreadFactoryAnyUniquePtr.hpp>
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <cuda.h>
 #include <dcgm_structs.h>
@@ -57,7 +57,7 @@ public:
     explicit DcgmProfTester(DcgmNs::ProfTester::DistributedCudaContextRuntimeFactoryAnyUniquePtr runtimeFactory,
                             CudaWorkerThreadFactoryAnyUniquePtr cudaWorkerFactory,
                             DcgmNs::DcgmOpsAnyUniquePtr dcgmOps,
-                            CudaOpsAnyPtr cudaOps);
+                            CudaOpsAnyRef cudaOps);
     ~DcgmProfTester();
 
     /*************************************************************************/
@@ -211,7 +211,7 @@ private:
     bool m_dvsOutput; /* Should we generate DVS stdout text? */
 
     DcgmNs::DcgmOpsAnyUniquePtr m_dcgmOps; /* Owned DCGM API interface */
-    CudaOpsAnyPtr m_cudaOps;               //!< Borrowed CUDA API interface.
+    CudaOpsAnyRef m_cudaOps;               //!< Borrowed CUDA API interface.
     DcgmNs::ProfTester::DistributedCudaContextRuntimeFactoryAnyUniquePtr
         m_runtimeFactory; //!< Factory used to create distributed CUDA context runtimes.
     CudaWorkerThreadFactoryAnyUniquePtr m_cudaWorkerFactory; //!< Factory used to create CUDA worker threads.

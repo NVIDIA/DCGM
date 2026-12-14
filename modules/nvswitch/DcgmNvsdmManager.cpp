@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <functional>
@@ -25,6 +26,7 @@
 #include <DcgmLogging.h>
 #include <DcgmSettings.h>
 #include <DcgmStringHelpers.h>
+#include <DcgmUtilities.h>
 #include <nvsdm_loader.hpp>
 
 #include "NvsdmLib.h"
@@ -130,10 +132,14 @@ static unsigned int getNvsdmPortFieldId(unsigned int dcgmFieldId)
         // Throughput counters (64-bit extended versions)
         case DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX:
         case DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX:
+        case DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL:
+        case DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL:
             return NVSDM_PORT_TELEM_CTR_EXT_XMIT_DATA;
 
         case DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX:
         case DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX:
+        case DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL:
+        case DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL:
             return NVSDM_PORT_TELEM_CTR_EXT_RCV_DATA;
 
         // Error counters
@@ -153,6 +159,7 @@ static unsigned int getNvsdmPlatformFieldId(unsigned int dcgmFieldId)
     switch (dcgmFieldId)
     {
         case DCGM_FI_DEV_NVSWITCH_VOLTAGE_MVOLT:
+        case DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS:
             return NVSDM_PLATFORM_TELEM_CTR_VOLTAGE;
 
         case DCGM_FI_DEV_NVSWITCH_POWER_VDD_WATTS:
@@ -172,10 +179,12 @@ static unsigned int getNvsdmConnextXFieldId(unsigned int dcgmFieldId)
         case DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_WIDTH:
             return NVSDM_CONNECTX_TELEM_CTR_ACTIVE_PCIE_LINK_WIDTH;
         case DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_SPEED:
+        case DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND:
             return NVSDM_CONNECTX_TELEM_CTR_ACTIVE_PCIE_LINK_SPEED;
         case DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_WIDTH:
             return NVSDM_CONNECTX_TELEM_CTR_EXPECT_PCIE_LINK_WIDTH;
         case DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_SPEED:
+        case DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND:
             return NVSDM_CONNECTX_TELEM_CTR_EXPECT_PCIE_LINK_SPEED;
         case DCGM_FI_DEV_CONNECTX_CORRECTABLE_ERROR_STATUS:
             return NVSDM_CONNECTX_TELEM_CTR_CORRECTABLE_ERR_STATUS;
@@ -223,9 +232,13 @@ static bool isCompositeFieldId(unsigned short fieldId)
         // Switch-level throughput (already working)
         case DCGM_FI_DEV_NVSWITCH_THROUGHPUT_TX:
         case DCGM_FI_DEV_NVSWITCH_THROUGHPUT_RX:
+        case DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL:
+        case DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL:
         // Link-level throughput - aggregate when queried at switch level
         case DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_TX:
         case DCGM_FI_DEV_NVSWITCH_LINK_THROUGHPUT_RX:
+        case DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL:
+        case DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL:
         // Link-level error counts - aggregate when queried at switch level
         case DCGM_FI_DEV_NVSWITCH_LINK_REPLAY_ERROR_TOTAL:
         case DCGM_FI_DEV_NVSWITCH_LINK_RECOVERY_ERROR_TOTAL:
@@ -250,6 +263,7 @@ static bool isInfoFieldId(unsigned short fieldId)
         case DCGM_FI_DEV_NVSWITCH_PHYSICAL_ID:
         case DCGM_FI_DEV_NVSWITCH_RESET_REQUIRED:
         case DCGM_FI_DEV_NVSWITCH_FIRMWARE_VERSION:
+        case DCGM_FI_DEV_NVSWITCH_NAME:
         case DCGM_FI_DEV_NVSWITCH_PCIE_DOMAIN:
         case DCGM_FI_DEV_NVSWITCH_PCIE_BUS:
         case DCGM_FI_DEV_NVSWITCH_PCIE_DEVICE:
@@ -264,6 +278,10 @@ static bool isInfoFieldId(unsigned short fieldId)
         case DCGM_FI_DEV_NVSWITCH_LINK_REMOTE_PCIE_FUNCTION:
         case DCGM_FI_DEV_NVSWITCH_LINK_REMOTE_LINK_ID:
         case DCGM_FI_DEV_NVSWITCH_LINK_REMOTE_LINK_SID:
+        // ConnectX-level info fields (DCGM_FE_CONNECTX)
+        case DCGM_FI_DEV_CONNECTX_GUID:
+        case DCGM_FI_DEV_CONNECTX_NAME:
+        case DCGM_FI_DEV_CONNECTX_PCI_BUS_ID:
             return true;
     }
     return false;
@@ -398,6 +416,28 @@ static dcgmReturn_t nvsdmAddValToFvBuffer(const dcgm_field_entity_group_t entity
         return DCGM_ST_UNKNOWN_FIELD;
     }
 
+    if (fieldId == DCGM_FI_DEV_CONNECTX_ACTIVE_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND
+        || fieldId == DCGM_FI_DEV_CONNECTX_EXPECT_PCIE_LINK_BANDWIDTH_BYTES_PER_SECOND)
+    {
+        auto const rawValue = nvsdmValToDouble(val, valType);
+        if (!rawValue)
+        {
+            return DCGM_ST_BADPARAM;
+        }
+        // MT/s to bytes/s per lane, removing PCIe 3.0-5.0 encoding overhead.
+        // Multiply by 1e6 for bits/s, retain 128 of every 130 encoded bits, then divide by 8 for bytes/s.
+        double const publishedValue = *rawValue * 1e6 * (128.0 / 130.0) / 8.0;
+        auto const integerValue     = Utils::TryDoubleToNonnegativeInt64(publishedValue);
+        if (!integerValue)
+        {
+            log_error("Invalid NVSDM PCIe bandwidth [{}] for fieldId {}", publishedValue, fieldId);
+            buf.AddBlankValue(entityGroupId, entityId, fieldId, now, DCGM_ST_MAX_LIMIT);
+            return DCGM_ST_OK;
+        }
+        buf.AddInt64Value(entityGroupId, entityId, fieldId, *integerValue, now, DCGM_ST_OK);
+        return DCGM_ST_OK;
+    }
+
     switch (fieldMeta->fieldType)
     {
         case DCGM_FT_INT64:
@@ -408,7 +448,20 @@ static dcgmReturn_t nvsdmAddValToFvBuffer(const dcgm_field_entity_group_t entity
                 log_error("Unknown value with type: [{}]", valType);
                 return DCGM_ST_BADPARAM;
             }
-            buf.AddInt64Value(entityGroupId, entityId, fieldId, valOpt.value(), now, DCGM_ST_OK);
+            // NVSDM EXT_*_DATA counters are octets/4; publish byte totals as value * 4.
+            int64_t publishedValue = *valOpt;
+            if (fieldId == DCGM_FI_DEV_NVSWITCH_LINK_TX_BYTES_TOTAL
+                || fieldId == DCGM_FI_DEV_NVSWITCH_LINK_RX_BYTES_TOTAL || fieldId == DCGM_FI_DEV_NVSWITCH_TX_BYTES_TOTAL
+                || fieldId == DCGM_FI_DEV_NVSWITCH_RX_BYTES_TOTAL)
+            {
+                if (publishedValue < 0 || publishedValue > INT64_MAX / 4)
+                {
+                    log_error("NVSDM byte-total value [{}] cannot be represented after scaling.", publishedValue);
+                    return DCGM_ST_MAX_LIMIT;
+                }
+                publishedValue *= 4;
+            }
+            buf.AddInt64Value(entityGroupId, entityId, fieldId, publishedValue, now, DCGM_ST_OK);
             break;
         }
         case DCGM_FT_DOUBLE:
@@ -419,7 +472,13 @@ static dcgmReturn_t nvsdmAddValToFvBuffer(const dcgm_field_entity_group_t entity
                 log_error("Unknown value with type: [{}]", valType);
                 return DCGM_ST_BADPARAM;
             }
-            buf.AddDoubleValue(entityGroupId, entityId, fieldId, *valOpt, now, DCGM_ST_OK);
+            // NVSDM platform voltage is millivolts; publish the volts field in base units.
+            double publishedValue = *valOpt;
+            if (fieldId == DCGM_FI_DEV_NVSWITCH_VOLTAGE_VOLTS)
+            {
+                publishedValue /= 1000.0;
+            }
+            buf.AddDoubleValue(entityGroupId, entityId, fieldId, publishedValue, now, DCGM_ST_OK);
             break;
         }
 
@@ -624,19 +683,21 @@ dcgmReturn_t DcgmNvsdmManager::HandleCompositeFieldId(const dcgm_field_entity_gr
 /**
  * Handles info/topology fieldIds that return cached values from discovery.
  * These fields use NVSDM info APIs (not telemetry) like nvsdmDeviceGetPCIInfo.
- * Always writes an entry to @p buf; per-entry status is DCGM_ST_NOT_SUPPORTED
- * when the underlying info was unavailable at discovery time.
+ * Always writes an entry to @p buf for supported @p entityGroupId values
+ * (DCGM_FE_SWITCH, DCGM_FE_LINK, and DCGM_FE_CONNECTX); per-entry status is
+ * DCGM_ST_NOT_SUPPORTED when the underlying info was unavailable at discovery
+ * time or the field is not handled for that entity group.
  *
- * @param[in]     entityGroupId  DCGM_FE_SWITCH or DCGM_FE_LINK.
- * @param[in]     entityId       Index into the internal device/port array.
+ * @param[in]     entityGroupId  DCGM_FE_SWITCH, DCGM_FE_LINK, or DCGM_FE_CONNECTX.
+ * @param[in]     entityId       Switch index into m_nvSwitchDevices, packed
+ *                               dcgm_link_t.raw for links, or ConnectX index
+ *                               into m_ibCxDevices.
  * @param[in]     fieldId        Info field ID (isInfoFieldId() == true).
  * @param[in]     now            Timestamp in microseconds since epoch.
  * @param[in,out] buf            Buffer to which the result entry is appended.
  *
  * @return DCGM_ST_OK            Entry written (value or NOT_SUPPORTED sentinel).
  * @return DCGM_ST_BADPARAM      @p entityId out of range; no entry written.
- * @return DCGM_ST_NOT_SUPPORTED Unsupported @p entityGroupId or @p fieldId;
- *                               NOT_SUPPORTED entry written.
  */
 dcgmReturn_t DcgmNvsdmManager::HandleInfoField(dcgm_field_entity_group_t entityGroupId,
                                                unsigned int entityId,
@@ -672,6 +733,14 @@ dcgmReturn_t DcgmNvsdmManager::HandleInfoField(dcgm_field_entity_group_t entityG
                                    device.firmwareVersion.empty() ? DCGM_STR_BLANK : device.firmwareVersion.c_str(),
                                    now,
                                    device.firmwareVersion.empty() ? DCGM_ST_NOT_SUPPORTED : DCGM_ST_OK);
+                return DCGM_ST_OK;
+            case DCGM_FI_DEV_NVSWITCH_NAME:
+                if (!device.name.has_value() || device.name->empty())
+                {
+                    buf.AddBlankValue(entityGroupId, entityId, fieldId, DCGM_ST_NOT_SUPPORTED);
+                    return DCGM_ST_OK;
+                }
+                buf.AddStringValue(entityGroupId, entityId, fieldId, device.name->c_str(), now, DCGM_ST_OK);
                 return DCGM_ST_OK;
             case DCGM_FI_DEV_NVSWITCH_PHYSICAL_ID:
                 value = static_cast<int64_t>(device.id);
@@ -779,6 +848,52 @@ dcgmReturn_t DcgmNvsdmManager::HandleInfoField(dcgm_field_entity_group_t entityG
                 buf.AddInt64Value(entityGroupId, entityId, fieldId, 0, now, DCGM_ST_NOT_SUPPORTED);
                 return DCGM_ST_OK;
         }
+    }
+    else if (entityGroupId == DCGM_FE_CONNECTX)
+    {
+        if (!IsValidConnectXId(entityId))
+        {
+            return DCGM_ST_BADPARAM;
+        }
+
+        auto const &device = m_ibCxDevices[entityId].nvsdmDevice;
+
+        if (fieldId == DCGM_FI_DEV_CONNECTX_GUID)
+        {
+            auto const guid       = device.guid;
+            auto const guidString = fmt::format("0x{:016x}", guid);
+            buf.AddStringValue(entityGroupId, entityId, fieldId, guidString.c_str(), now, DCGM_ST_OK);
+            return DCGM_ST_OK;
+        }
+        if (fieldId == DCGM_FI_DEV_CONNECTX_NAME)
+        {
+            auto const &name = device.name;
+            if (!name.has_value() || name->empty())
+            {
+                buf.AddBlankValue(entityGroupId, entityId, fieldId, DCGM_ST_NOT_SUPPORTED);
+                return DCGM_ST_OK;
+            }
+
+            buf.AddStringValue(entityGroupId, entityId, fieldId, name->c_str(), now, DCGM_ST_OK);
+            return DCGM_ST_OK;
+        }
+        if (fieldId == DCGM_FI_DEV_CONNECTX_PCI_BUS_ID)
+        {
+            if (!device.pci)
+            {
+                buf.AddStringValue(entityGroupId, entityId, fieldId, DCGM_STR_BLANK, now, DCGM_ST_NOT_SUPPORTED);
+                return DCGM_ST_OK;
+            }
+
+            std::string const pciBusId = fmt::format(
+                "{:04x}:{:02x}:{:02x}.{:01x}", device.pci->domain, device.pci->bus, device.pci->dev, device.pci->func);
+            buf.AddStringValue(entityGroupId, entityId, fieldId, pciBusId.c_str(), now, DCGM_ST_OK);
+            return DCGM_ST_OK;
+        }
+
+        log_error("Unhandled ConnectX info fieldId {}", fieldId);
+        buf.AddBlankValue(entityGroupId, entityId, fieldId, DCGM_ST_NOT_SUPPORTED);
+        return DCGM_ST_OK;
     }
     else
     {
@@ -1074,6 +1189,10 @@ dcgmReturn_t DcgmNvsdmManager::DetachFromNvsdm()
         log_warning("Not attached to NVSDM");
         return DCGM_ST_UNINITIALIZED;
     }
+    for (unsigned int i = 0; i < std::min(static_cast<size_t>(m_numNvSwitches), std::size(m_nvSwitches)); i++)
+    {
+        std::ranges::fill(m_nvSwitches[i].nvLinkLinkState, DcgmNvLinkLinkStateNotSupported);
+    }
     m_nvSwitchDevices.clear();
     m_nvSwitchPorts.clear();
     m_portIdToIndex.clear();
@@ -1103,8 +1222,20 @@ std::optional<NvsdmDevice> DcgmNvsdmManager::InitNvsdmDevice(nvsdmDevice_t const
                                  .devID           = 0,
                                  .vendorID        = 0,
                                  .guid            = 0,
+                                 .name            = std::nullopt,
                                  .pci             = std::nullopt,
                                  .firmwareVersion = {} };
+
+    char deviceName[NVSDM_DESC_ARRAY_SIZE] = {};
+    nvsdmRet                               = m_nvsdm->nvsdmDeviceGetName(device, deviceName, sizeof(deviceName));
+    if (nvsdmRet == NVSDM_SUCCESS)
+    {
+        newNvsdmDevice.name = deviceName;
+    }
+    else if (nvsdmRet != NVSDM_ERROR_NOT_SUPPORTED && nvsdmRet != NVSDM_ERROR_FUNCTION_NOT_FOUND)
+    {
+        log_warning("Failed to get name for device {}: NVSDM returned {}", name, nvsdmRet);
+    }
 
     nvsdmRet = m_nvsdm->nvsdmDeviceGetDevID(device, &newNvsdmDevice.devID);
     if (nvsdmRet != NVSDM_SUCCESS)
@@ -1322,12 +1453,6 @@ std::optional<std::vector<NvsdmPort>> DcgmNvsdmManager::ScanPorts(NvsdmDevice co
 
     for (auto &port : collector.data)
     {
-        if (ports.size() >= DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH)
-        {
-            log_info("Max number of ports reached for device {}", dev.id);
-            continue;
-        }
-
         NvsdmPort newPort { .id            = 0,
                             .port          = port,
                             .state         = DcgmNvLinkLinkStateDown,
@@ -1342,6 +1467,27 @@ std::optional<std::vector<NvsdmPort>> DcgmNvsdmManager::ScanPorts(NvsdmDevice co
         {
             log_error("NVSDM returned {}", nvsdmRet);
             return std::nullopt;
+        }
+
+        if (newPort.num == NVSDM_MANAGEMENT_PORT_NUMBER)
+        {
+            log_debug("Skipping management port of device {}.", dev.id);
+            continue;
+        }
+
+        if (newPort.num >= DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH)
+        {
+            log_warning("Skipping port {} of device {}: exceeds max link index {}.",
+                        newPort.num,
+                        dev.id,
+                        DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH - 1);
+            continue;
+        }
+
+        if (ports.size() >= DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH)
+        {
+            log_info("Max number of ports reached for device {}", dev.id);
+            continue;
         }
         nvsdmRet = m_nvsdm->nvsdmPortGetLID(port, &newPort.lid);
         if (nvsdmRet != NVSDM_SUCCESS)
@@ -1723,7 +1869,6 @@ dcgmReturn_t DcgmNvsdmManager::ReadLinkStatesAllSwitches()
         return returnValue;
     }
 
-    unsigned int switchLinkIndex[DCGM_MAX_NUM_SWITCHES] = {};
     for (unsigned int i = 0; i < std::min(static_cast<size_t>(m_numNvSwitchPorts), std::size(m_nvSwitchPorts)); i++)
     {
         if (auto ret = UpdatePortState(m_nvSwitchPorts[i]); ret != DCGM_ST_OK)
@@ -1745,13 +1890,10 @@ dcgmReturn_t DcgmNvsdmManager::ReadLinkStatesAllSwitches()
             continue;
         }
 
-        // Keep a counter per switch
-        unsigned int linkId = switchLinkIndex[switchId];
-        switchLinkIndex[switchId] += 1;
-
-        if (linkId >= m_numNvSwitchPorts)
+        unsigned int const linkId = m_nvSwitchPorts[i].num;
+        if (linkId >= DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH)
         {
-            log_error("link id {} >= num of nvsdm ports {}, skipping.", linkId, m_numNvSwitchPorts);
+            log_error("link id {} >= max links per switch {}, skipping.", linkId, DCGM_NVLINK_MAX_LINKS_PER_NVSWITCH);
             continue;
         }
         m_nvSwitches[switchId].nvLinkLinkState[linkId] = m_nvSwitchPorts[i].state;

@@ -94,7 +94,15 @@ std::string PolicyOperatorToString(dcgmPolicyOperator_t policyOperator)
 
 std::string PolicyStateToString(dcgmPolicyState_t state)
 {
-    return state == DCGM_POLICY_STATE_ENABLED ? "ENABLED" : "DISABLED";
+    if (state == DCGM_POLICY_STATE_ENABLED)
+    {
+        return std::string(DcgmPolicyUtils::POLICY_STATUS_ENABLED);
+    }
+    if (state == DCGM_POLICY_STATE_DISABLED)
+    {
+        return std::string(DcgmPolicyUtils::POLICY_STATUS_DISABLED);
+    }
+    return POLICY_UNKNOWN;
 }
 
 std::string PolicyOperatorDisplay(dcgmPolicyOperator_t policyOperator)
@@ -435,7 +443,7 @@ void PrintRecentViolationsText(std::vector<dcgm_policy_violation_t> const &viola
 
 /*****************************************************************************************/
 
-Policy::Policy(DcgmNs::DcgmOpsAnyPtr dcgmOps)
+Policy::Policy(DcgmNs::DcgmOpsAnyRef dcgmOps)
     : m_dcgmOps(dcgmOps)
 {}
 
@@ -455,7 +463,7 @@ dcgmReturn_t Policy::DisplayCurrentViolationPolicy(dcgmHandle_t mNvcmHandle,
     GPUErrorOutputController gpuErrView(m_dcgmOps);
 
     stNvcmGroupInfo->version = dcgmGroupInfo_version;
-    result = m_dcgmOps->dcgmGroupGetInfo(mNvcmHandle, (dcgmGpuGrp_t)(long long)groupId, stNvcmGroupInfo.get());
+    result = m_dcgmOps.dcgmGroupGetInfo(mNvcmHandle, (dcgmGpuGrp_t)(long long)groupId, stNvcmGroupInfo.get());
     if (DCGM_ST_OK != result)
     {
         std::string error = (result == DCGM_ST_NOT_CONFIGURED) ? "The Group is not found" : errorString(result);
@@ -479,14 +487,14 @@ dcgmReturn_t Policy::DisplayCurrentViolationPolicy(dcgmHandle_t mNvcmHandle,
         pPolicy[i].version = dcgmPolicy_version;
     }
 
-    result = m_dcgmOps->dcgmStatusCreate(&stHandle);
+    result = m_dcgmOps.dcgmStatusCreate(&stHandle);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Cannot create status handler. Return: " << errorString(result) << std::endl;
         goto cleanup;
     }
 
-    result = m_dcgmOps->dcgmPolicyGet(
+    result = m_dcgmOps.dcgmPolicyGet(
         mNvcmHandle, (dcgmGpuGrp_t)(long long)groupId, stNvcmGroupInfo->count, pPolicy, stHandle);
     if (DCGM_ST_OK != result)
     {
@@ -722,7 +730,7 @@ dcgmReturn_t Policy::DisplayCurrentViolationPolicy(dcgmHandle_t mNvcmHandle,
 cleanup:
     if (stHandle)
     {
-        if (DCGM_ST_OK != m_dcgmOps->dcgmStatusDestroy(stHandle))
+        if (DCGM_ST_OK != m_dcgmOps.dcgmStatusDestroy(stHandle))
             std::cout << "Error: Cannot delete status handler. Return: " << errorString(result) << std::endl;
     }
 
@@ -762,14 +770,14 @@ dcgmReturn_t Policy::SetCurrentViolationPolicy(dcgmHandle_t mNvcmHandle, unsigne
     dcgmReturn_t result;
     dcgmStatus_t stHandle = 0;
 
-    result = m_dcgmOps->dcgmStatusCreate(&stHandle);
+    result = m_dcgmOps.dcgmStatusCreate(&stHandle);
     if (DCGM_ST_OK != result)
     {
         std::cout << "Error: Cannot create status handler. Return: " << errorString(result) << std::endl;
         return result;
     }
 
-    result = m_dcgmOps->dcgmPolicySet(mNvcmHandle, (dcgmGpuGrp_t)(long long)groupId, &policy, stHandle);
+    result = m_dcgmOps.dcgmPolicySet(mNvcmHandle, (dcgmGpuGrp_t)(long long)groupId, &policy, stHandle);
     if (DCGM_ST_OK != result)
     {
         /* Look at status to get individual errors */
@@ -791,7 +799,7 @@ cleanup:
 
     if (stHandle)
     {
-        if (DCGM_ST_OK != m_dcgmOps->dcgmStatusDestroy(stHandle))
+        if (DCGM_ST_OK != m_dcgmOps.dcgmStatusDestroy(stHandle))
             std::cout << "Error: Cannot delete status handler. Return: " << errorString(result) << std::endl;
     }
 
@@ -807,7 +815,7 @@ dcgmReturn_t Policy::RegisterForPolicyUpdates(dcgmHandle_t mNvcmHandle, unsigned
     condition = (DCGM_POLICY_COND_DBE | DCGM_POLICY_COND_PCI | DCGM_POLICY_COND_MAX_PAGES_RETIRED
                  | DCGM_POLICY_COND_THERMAL | DCGM_POLICY_COND_POWER | DCGM_POLICY_COND_NVLINK | DCGM_POLICY_COND_XID);
 
-    result = m_dcgmOps->dcgmPolicyRegister_v2(
+    result = m_dcgmOps.dcgmPolicyRegister_v2(
         mNvcmHandle, (dcgmGpuGrp_t)(long long)groupId, (dcgmPolicyCondition_t)condition, &ListenForViolations, 0);
     if (DCGM_ST_OK != result)
     {
@@ -834,7 +842,7 @@ dcgmReturn_t Policy::UnregisterPolicyUpdates(dcgmHandle_t mNvcmHandle, unsigned 
 {
     dcgmReturn_t result = DCGM_ST_OK;
 
-    result = m_dcgmOps->dcgmPolicyUnregister(
+    result = m_dcgmOps.dcgmPolicyUnregister(
         mNvcmHandle, (dcgmGpuGrp_t)(long long)groupId, (dcgmPolicyCondition_t)condition);
     if (DCGM_ST_OK != result)
     {
@@ -939,17 +947,17 @@ std::string Policy::HelperFormatTimestamp(long long timestamp)
 dcgmReturn_t Policy::RunFieldPolicyCreate(dcgmHandle_t dcgmHandle, FieldPolicyOptions const &options, bool json)
 {
     uint64_t policyId = 0;
-    auto const ret    = m_dcgmOps->dcgmPolicyCreate(dcgmHandle,
-                                                    options.fieldId,
-                                                    options.name.c_str(),
-                                                    options.threshold,
-                                                    options.policyOperator,
-                                                    options.entities.empty() ? nullptr : options.entities.data(),
-                                                    static_cast<unsigned int>(options.entities.size()),
-                                                    options.channelMask,
-                                                    options.enabled ? 1 : 0,
-                                                    options.rateLimitSec,
-                                                    &policyId);
+    auto const ret    = m_dcgmOps.dcgmPolicyCreate(dcgmHandle,
+                                                   options.fieldId,
+                                                   options.name.c_str(),
+                                                   options.threshold,
+                                                   options.policyOperator,
+                                                   options.entities.empty() ? nullptr : options.entities.data(),
+                                                   static_cast<unsigned int>(options.entities.size()),
+                                                   options.channelMask,
+                                                   options.enabled ? 1 : 0,
+                                                   options.rateLimitSec,
+                                                   &policyId);
     if (ret != DCGM_ST_OK)
     {
         std::cout << "Error: Cannot create field policy. Return: " << errorString(ret) << std::endl;
@@ -967,7 +975,7 @@ dcgmReturn_t Policy::RunFieldPolicyCreate(dcgmHandle_t dcgmHandle, FieldPolicyOp
         std::cout << "Policy created successfully\n";
         dcgmPolicyInfo_t created {};
         created.version = dcgmPolicyInfo_version;
-        if (m_dcgmOps->dcgmPolicyGetOne(dcgmHandle, options.fieldId, policyId, &created) == DCGM_ST_OK)
+        if (m_dcgmOps.dcgmPolicyGetOne(dcgmHandle, options.fieldId, policyId, &created) == DCGM_ST_OK)
         {
             std::cout << "  Field ID:    " << created.fieldId << '\n'
                       << "  Name:        " << created.name << '\n'
@@ -1008,7 +1016,7 @@ dcgmReturn_t Policy::GetAllFieldPolicies(dcgmHandle_t dcgmHandle, std::vector<dc
         policy.version = dcgmPolicyInfo_version;
     }
     unsigned int count = static_cast<unsigned int>(policies.size());
-    auto const ret     = m_dcgmOps->dcgmPolicyGetAll(dcgmHandle, policies.data(), &count);
+    auto const ret     = m_dcgmOps.dcgmPolicyGetAll(dcgmHandle, policies.data(), &count);
     if (ret != DCGM_ST_OK)
     {
         return ret;
@@ -1024,7 +1032,7 @@ void Policy::PrintFieldPolicyDetails(dcgmHandle_t dcgmHandle, dcgmPolicyInfo_t c
 
     std::vector<dcgm_policy_violation_t> violations(DCGM_POLICY_MAX_VIOLATIONS);
     unsigned int violationCount = static_cast<unsigned int>(violations.size());
-    auto const violationsRet    = m_dcgmOps->dcgmPolicyGetViolations(dcgmHandle, 0, violations.data(), &violationCount);
+    auto const violationsRet    = m_dcgmOps.dcgmPolicyGetViolations(dcgmHandle, 0, violations.data(), &violationCount);
     if (violationsRet != DCGM_ST_OK)
     {
         return;
@@ -1064,7 +1072,7 @@ dcgmReturn_t Policy::RunFieldPolicyGet(dcgmHandle_t dcgmHandle, FieldPolicyOptio
     {
         dcgmPolicyInfo_t policy {};
         policy.version = dcgmPolicyInfo_version;
-        auto const ret = m_dcgmOps->dcgmPolicyGetOne(dcgmHandle, options.fieldId, options.policyId, &policy);
+        auto const ret = m_dcgmOps.dcgmPolicyGetOne(dcgmHandle, options.fieldId, options.policyId, &policy);
         if (ret != DCGM_ST_OK)
         {
             std::cout << "Error: Cannot get field policy. Return: " << errorString(ret) << std::endl;
@@ -1116,7 +1124,7 @@ dcgmReturn_t Policy::RunFieldPolicyModify(dcgmHandle_t dcgmHandle, FieldPolicyOp
 {
     dcgmPolicyInfo_t policy {};
     policy.version = dcgmPolicyInfo_version;
-    auto ret       = m_dcgmOps->dcgmPolicyGetOne(dcgmHandle, options.fieldId, options.policyId, &policy);
+    auto ret       = m_dcgmOps.dcgmPolicyGetOne(dcgmHandle, options.fieldId, options.policyId, &policy);
     if (ret != DCGM_ST_OK)
     {
         std::cout << "Error: Cannot get field policy for modification. Return: " << errorString(ret) << std::endl;
@@ -1163,7 +1171,7 @@ dcgmReturn_t Policy::RunFieldPolicyModify(dcgmHandle_t dcgmHandle, FieldPolicyOp
         policy.rateLimitSec = options.rateLimitSec;
     }
 
-    ret = m_dcgmOps->dcgmPolicyModify(dcgmHandle, &policy);
+    ret = m_dcgmOps.dcgmPolicyModify(dcgmHandle, &policy);
     if (ret != DCGM_ST_OK)
     {
         std::cout << "Error: Cannot modify field policy. Return: " << errorString(ret) << std::endl;
@@ -1202,7 +1210,7 @@ dcgmReturn_t Policy::RunFieldPolicyModify(dcgmHandle_t dcgmHandle, FieldPolicyOp
 dcgmReturn_t Policy::RunFieldPolicyDelete(dcgmHandle_t dcgmHandle, FieldPolicyOptions const &options)
 {
     auto const ret
-        = m_dcgmOps->dcgmPolicyDelete(dcgmHandle, options.fieldId, options.policyId, options.deleteAll ? 1 : 0);
+        = m_dcgmOps.dcgmPolicyDelete(dcgmHandle, options.fieldId, options.policyId, options.deleteAll ? 1 : 0);
     if (ret != DCGM_ST_OK)
     {
         std::cout << "Error: Cannot delete field policy. Return: " << errorString(ret) << std::endl;
@@ -1224,8 +1232,8 @@ dcgmReturn_t Policy::RunFieldPolicyDelete(dcgmHandle_t dcgmHandle, FieldPolicyOp
 dcgmReturn_t Policy::RunFieldPolicyEnableDisable(dcgmHandle_t dcgmHandle, FieldPolicyOptions const &options)
 {
     auto const ret = options.action == FieldPolicyAction::Enable
-                         ? m_dcgmOps->dcgmPolicyEnable(dcgmHandle, options.fieldId, options.policyId)
-                         : m_dcgmOps->dcgmPolicyDisable(dcgmHandle, options.fieldId, options.policyId);
+                         ? m_dcgmOps.dcgmPolicyEnable(dcgmHandle, options.fieldId, options.policyId)
+                         : m_dcgmOps.dcgmPolicyDisable(dcgmHandle, options.fieldId, options.policyId);
     if (ret != DCGM_ST_OK)
     {
         std::cout << "Error: Cannot " << (options.action == FieldPolicyAction::Enable ? "enable" : "disable")
@@ -1239,11 +1247,21 @@ dcgmReturn_t Policy::RunFieldPolicyEnableDisable(dcgmHandle_t dcgmHandle, FieldP
 
 dcgmReturn_t Policy::RunFieldPolicyImport(dcgmHandle_t dcgmHandle, FieldPolicyOptions const &options)
 {
-    auto const ret = m_dcgmOps->dcgmPolicyImport(dcgmHandle, options.importPath.c_str());
+    unsigned int parsedCount  = 0;
+    unsigned int skippedCount = 0;
+    auto const ret = m_dcgmOps.dcgmPolicyImport_v2(dcgmHandle, options.importPath.c_str(), &parsedCount, &skippedCount);
     if (ret != DCGM_ST_OK)
     {
-        std::cout << "Error: Cannot import field policies. Return: " << errorString(ret) << std::endl;
-        std::cout << "Check nv-hostengine logs for policy parse details." << std::endl;
+        if (skippedCount > 0)
+        {
+            std::cerr << "Error: Import rejected: " << parsedCount << " valid, " << skippedCount
+                      << " invalid. Import is all-or-nothing; registry unchanged." << std::endl;
+            std::cerr << "Check nv-hostengine logs for policy parse details." << std::endl;
+        }
+        else
+        {
+            std::cerr << "Error: Cannot import field policies. Return: " << errorString(ret) << std::endl;
+        }
         return ret;
     }
     std::cout << "Policies imported successfully" << std::endl;
@@ -1257,7 +1275,7 @@ dcgmReturn_t Policy::RunFieldPolicyWatch(dcgmHandle_t dcgmHandle, FieldPolicyOpt
     {
         std::vector<dcgm_policy_violation_t> violations(options.maxViolations);
         unsigned int count = static_cast<unsigned int>(violations.size());
-        auto const ret     = m_dcgmOps->dcgmPolicyGetViolations(dcgmHandle, sinceTimestamp, violations.data(), &count);
+        auto const ret     = m_dcgmOps.dcgmPolicyGetViolations(dcgmHandle, sinceTimestamp, violations.data(), &count);
         if (ret != DCGM_ST_OK)
         {
             std::cout << "Error: Cannot get field policy violations. Return: " << errorString(ret) << std::endl;
@@ -1371,7 +1389,7 @@ dcgmReturn_t Policy::RunFieldPolicyCommand(dcgmHandle_t dcgmHandle, FieldPolicyO
  *****************************************************************************/
 
 /*****************************************************************************/
-GetPolicy::GetPolicy(std::string hostname, unsigned int groupId, bool verbose, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+GetPolicy::GetPolicy(std::string hostname, unsigned int groupId, bool verbose, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , policyObj(dcgmOps)
 {
@@ -1398,7 +1416,7 @@ dcgmReturn_t GetPolicy::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-SetPolicy::SetPolicy(std::string hostname, dcgmPolicy_t &setPolicy, unsigned int groupId, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+SetPolicy::SetPolicy(std::string hostname, dcgmPolicy_t &setPolicy, unsigned int groupId, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , policyObj(dcgmOps)
 {
@@ -1424,7 +1442,7 @@ dcgmReturn_t SetPolicy::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-RegPolicy::RegPolicy(std::string hostname, unsigned int groupId, unsigned int condition, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+RegPolicy::RegPolicy(std::string hostname, unsigned int groupId, unsigned int condition, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , policyObj(dcgmOps)
 {
@@ -1455,7 +1473,7 @@ dcgmReturn_t RegPolicy::DoExecuteConnected()
  *****************************************************************************/
 
 /*****************************************************************************/
-FieldPolicy::FieldPolicy(std::string hostname, FieldPolicyOptions options, bool json, DcgmNs::DcgmOpsAnyPtr dcgmOps)
+FieldPolicy::FieldPolicy(std::string hostname, FieldPolicyOptions options, bool json, DcgmNs::DcgmOpsAnyRef dcgmOps)
     : Command(dcgmOps)
     , policyObj(dcgmOps)
     , m_options(std::move(options))

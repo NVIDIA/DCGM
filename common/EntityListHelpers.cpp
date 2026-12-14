@@ -21,7 +21,7 @@
 #include "DcgmLogging.h"
 #include "DcgmStringHelpers.h"
 
-#include <DcgmOpsAnyPtr.hpp>
+#include <DcgmOpsAnyRef.hpp>
 #include <dcgm_agent.h>
 #include <dcgm_structs.h>
 
@@ -377,7 +377,7 @@ EntityMap &operator<<(EntityMap &entityMap, dcgmMigHierarchyInfo_v2 const &info)
  * @return A map from ParseResult to entity pairs.
  * @note This function writes to stdout in case of errors.
  */
-[[nodiscard]] static EntityMap PopulateEntitiesMap(dcgmHandle_t dcgmHandle, DcgmOpsAnyPtr dcgmOps)
+[[nodiscard]] static EntityMap PopulateEntitiesMap(dcgmHandle_t dcgmHandle, DcgmOpsAnyRef dcgmOps)
 {
     using namespace DcgmNs;
 
@@ -388,7 +388,7 @@ EntityMap &operator<<(EntityMap &entityMap, dcgmMigHierarchyInfo_v2 const &info)
     dcgmMigHierarchy_v2 migHierarchy {};
     migHierarchy.version = dcgmMigHierarchy_version2;
 
-    auto ret = dcgmOps->dcgmGetGpuInstanceHierarchy(dcgmHandle, &migHierarchy);
+    auto ret = dcgmOps.dcgmGetGpuInstanceHierarchy(dcgmHandle, &migHierarchy);
     if (ret != DCGM_ST_OK)
     {
         DCGM_LOG_DEBUG << "Failed to collect MIG hierarchy information. "
@@ -411,7 +411,7 @@ EntityMap &operator<<(EntityMap &entityMap, dcgmMigHierarchyInfo_v2 const &info)
     // Get only supported (active) devices from the CM
     constexpr unsigned int flags = DCGM_GEGE_FLAG_ONLY_SUPPORTED;
 
-    ret = dcgmOps->dcgmGetEntityGroupEntities(dcgmHandle, DCGM_FE_GPU, entities.data(), &numItems, flags);
+    ret = dcgmOps.dcgmGetEntityGroupEntities(dcgmHandle, DCGM_FE_GPU, entities.data(), &numItems, flags);
     if (ret != DCGM_ST_OK)
     {
         log_error("Unable to collect GPU entities. "
@@ -428,9 +428,9 @@ EntityMap &operator<<(EntityMap &entityMap, dcgmMigHierarchyInfo_v2 const &info)
                                        dcgmGroupEntityPair_t { DCGM_FE_GPU, entities[idx] });
 
             dcgmDeviceAttributes_t deviceAttributes {};
-            deviceAttributes.version = dcgmDeviceAttributes_version3;
+            deviceAttributes.version = dcgmDeviceAttributes_version4;
 
-            ret = dcgmOps->dcgmGetDeviceAttributes(dcgmHandle, entities[idx], &deviceAttributes);
+            ret = dcgmOps.dcgmGetDeviceAttributes(dcgmHandle, entities[idx], &deviceAttributes);
             if (ret != DCGM_ST_OK)
             {
                 log_error("Unable to collect GPU attributes for GpuId {}"
@@ -548,7 +548,7 @@ namespace detail
 
 [[nodiscard]] std::tuple<std::vector<dcgmGroupEntityPair_t>, std::string> TryParseEntityList(dcgmHandle_t dcgmHandle,
                                                                                              std::string const &ids,
-                                                                                             DcgmOpsAnyPtr dcgmOps)
+                                                                                             DcgmOpsAnyRef dcgmOps)
 {
     auto entities = DcgmNs::PopulateEntitiesMap(dcgmHandle, dcgmOps);
     return TryParseEntityList(std::move(entities), ids);
@@ -641,9 +641,25 @@ namespace detail
     return std::make_tuple(std::move(result), std::move(rejectedIds));
 }
 
+DcgmResult<std::vector<dcgm_field_eid_t>> GetCpuEntityIds(dcgmHandle_t dcgmHandle, DcgmOpsAnyRef dcgmOps)
+{
+    std::array<dcgm_field_eid_t, DCGM_MAX_NUM_CPUS> entities {};
+    int numItems = DCGM_MAX_NUM_CPUS;
+
+    dcgmReturn_t ret = dcgmOps.dcgmGetEntityGroupEntities(dcgmHandle, DCGM_FE_CPU, entities.data(), &numItems, 0);
+    if (ret != DCGM_ST_OK)
+    {
+        log_debug("Unable to collect CPU entities. Result: {}, {}", ret, errorString(ret));
+        return std::unexpected(ret);
+    }
+
+    return std::vector<dcgm_field_eid_t>(entities.begin(), entities.begin() + numItems);
+}
+
 std::string EntityListParser(std::string const &entityList,
                              std::vector<dcgmGroupEntityPair_t> &entityGroups,
-                             EntityListParseLimits const &limits)
+                             EntityListParseLimits const &limits,
+                             CpuIdsProvider const &cpuIdsProvider)
 {
     std::stringstream ss(entityList);
     dcgmGroupEntityPair_t insertElem;
@@ -835,14 +851,23 @@ std::string EntityListParser(std::string const &entityList,
                 return err;
             }
 
-            CpuHelpers cpuHelpers;
-
-            if (cpuHelpers.GetVendor() != CpuHelpers::GetNvidiaVendorName() && !CpuHelpers::SupportNonNvidiaCpu())
+            std::vector<dcgm_field_eid_t> cpuIds;
+            if (cpuIdsProvider)
             {
-                continue;
+                cpuIds = cpuIdsProvider();
+            }
+            else
+            {
+                CpuHelpers cpuHelpers;
+
+                if (cpuHelpers.GetVendor() != CpuHelpers::GetNvidiaVendorName() && !CpuHelpers::SupportNonNvidiaCpu())
+                {
+                    continue;
+                }
+
+                cpuIds = cpuHelpers.GetCpuIds();
             }
 
-            auto const &cpuIds = cpuHelpers.GetCpuIds();
             if (cpuIds.size() > remainingCapacity())
             {
                 std::string err = rejectTooMany(entityIdStr);
@@ -932,7 +957,8 @@ namespace
     std::string ParseEntityListWithEntities(std::string const &entityList,
                                             std::vector<dcgmGroupEntityPair_t> &entityGroups,
                                             EntityMap entities,
-                                            EntityListParseLimits const &limits = {})
+                                            EntityListParseLimits const &limits  = {},
+                                            CpuIdsProvider const &cpuIdsProvider = {})
     {
         if (entityList.empty())
         {
@@ -956,7 +982,7 @@ namespace
         std::vector<dcgmGroupEntityPair_t> oldEntityList;
 
         /* Convert the string to a list of entities */
-        auto err = DcgmNs::EntityListParser(rejectedIds, oldEntityList, remainingLimits);
+        auto err = DcgmNs::EntityListParser(rejectedIds, oldEntityList, remainingLimits, cpuIdsProvider);
         if (!err.empty())
         {
             return err;
@@ -971,7 +997,7 @@ namespace
 std::string EntityListWithMigAndUuidParser(dcgmHandle_t dcgmHandle,
                                            std::string const &entityList,
                                            std::vector<dcgmGroupEntityPair_t> &entityGroups,
-                                           DcgmOpsAnyPtr dcgmOps)
+                                           DcgmOpsAnyRef dcgmOps)
 {
     if (entityList.empty())
     {
@@ -979,7 +1005,11 @@ std::string EntityListWithMigAndUuidParser(dcgmHandle_t dcgmHandle,
         return "";
     }
 
-    return ParseEntityListWithEntities(entityList, entityGroups, PopulateEntitiesMap(dcgmHandle, dcgmOps));
+    auto const cpuIdsProvider = [dcgmHandle, &dcgmOps]() {
+        return GetCpuEntityIds(dcgmHandle, dcgmOps).value_or(std::vector<dcgm_field_eid_t> {});
+    };
+    return ParseEntityListWithEntities(
+        entityList, entityGroups, PopulateEntitiesMap(dcgmHandle, dcgmOps), {}, cpuIdsProvider);
 }
 
 DcgmResult<std::vector<std::uint32_t>> ParseEntityIdsAndFilterGpu(

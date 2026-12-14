@@ -72,12 +72,12 @@ dcgmReturn_t InitializePlugin(dcgmHandle_t /* handle */,
     return DCGM_ST_OK;
 }
 
-void RunTest(char const * /* testName */,
-             unsigned int /* timeout */,
-             unsigned int /* numParameters */,
-             const dcgmDiagPluginTestParameter_t * /* testParameters */,
-             dcgmDiagPluginEntityList_v1 const *entityInfo,
-             void * /* userData */)
+dcgmReturn_t RunTest(char const * /* testName */,
+                     unsigned int /* timeout */,
+                     unsigned int /* numParameters */,
+                     const dcgmDiagPluginTestParameter_t * /* testParameters */,
+                     dcgmDiagPluginEntityList_v1 const *entityInfo,
+                     void * /* userData */)
 {
     g_incompleteNumGpus = 0;
     for (unsigned int i = 0;
@@ -90,9 +90,14 @@ void RunTest(char const * /* testName */,
             g_incompleteNumGpus += 1;
         }
     }
+    return DCGM_ST_OK;
 }
 
-void RetrieveCustomStats(char const * /* testName */, dcgmDiagCustomStats_t * /* customStats */, void * /* userData */)
-{}
+dcgmReturn_t RetrieveCustomStats(char const * /* testName */,
+                                 dcgmDiagCustomStats_t * /* customStats */,
+                                 void * /* userData */)
+{
+    return DCGM_ST_OK;
+}
 
 } // END extern "C"

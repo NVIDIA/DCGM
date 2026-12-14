@@ -18,6 +18,8 @@ endif()
 
 add_library(mock_nvvs STATIC)
 target_sources(mock_nvvs PRIVATE
+    MockDcgmRecorder.cpp
+    MockDcgmRecorder.h
     MockDcgmSystem.cpp
     MockDcgmSystem.h
     MockPluginLib.h

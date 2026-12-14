@@ -1,5 +1,8 @@
 /usr/lib64/libdcgm.so.<MAJORVERSION>
 /usr/lib64/libdcgm.so.<SOFTWAREVERSION>
+/usr/share/datacenter-gpu-manager-<MAJORVERSION>
+/usr/share/datacenter-gpu-manager-<MAJORVERSION>/error_thresholds.schema.yaml
+/usr/share/datacenter-gpu-manager-<MAJORVERSION>/error_thresholds.yaml
 /usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>
 /usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>/LICENSE
 /usr/share/doc/datacenter-gpu-manager-<MAJORVERSION>/third-party-notices.txt

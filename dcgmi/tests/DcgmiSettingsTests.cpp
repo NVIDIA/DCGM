@@ -64,7 +64,7 @@ TEST_CASE("DcgmiSettings")
     {
         GIVEN("a valid logger and severity")
         {
-            TestSetLoggingSeverity command("localhost", DCGM_LOGGING_LOGGER_STRING_BASE, "WARN", false, &mockDcgmOps);
+            TestSetLoggingSeverity command("localhost", DCGM_LOGGING_LOGGER_STRING_BASE, "WARN", false, mockDcgmOps);
 
             WHEN("the command runs")
             {
@@ -85,7 +85,7 @@ TEST_CASE("DcgmiSettings")
         GIVEN("an invalid severity")
         {
             TestSetLoggingSeverity command(
-                "localhost", DCGM_LOGGING_LOGGER_STRING_BASE, "very-loud", false, &mockDcgmOps);
+                "localhost", DCGM_LOGGING_LOGGER_STRING_BASE, "very-loud", false, mockDcgmOps);
 
             WHEN("the command runs")
             {
@@ -103,7 +103,7 @@ TEST_CASE("DcgmiSettings")
 
         GIVEN("an invalid logger")
         {
-            TestSetLoggingSeverity command("localhost", "CONSOLE", "WARN", false, &mockDcgmOps);
+            TestSetLoggingSeverity command("localhost", "CONSOLE", "WARN", false, mockDcgmOps);
 
             WHEN("the command runs")
             {
@@ -122,7 +122,7 @@ TEST_CASE("DcgmiSettings")
         GIVEN("the hostengine rejects a valid logging request")
         {
             mockDcgmOps.m_hostEngineState.setLoggingReturn = DCGM_ST_NOT_SUPPORTED;
-            TestSetLoggingSeverity command("localhost", DCGM_LOGGING_LOGGER_STRING_SYSLOG, "ERROR", true, &mockDcgmOps);
+            TestSetLoggingSeverity command("localhost", DCGM_LOGGING_LOGGER_STRING_SYSLOG, "ERROR", true, mockDcgmOps);
 
             WHEN("the command runs")
             {
@@ -143,7 +143,7 @@ TEST_CASE("DcgmiSettings")
     {
         GIVEN("an attach command")
         {
-            TestAttachDetachDriver command("localhost", true, &mockDcgmOps);
+            TestAttachDetachDriver command("localhost", true, mockDcgmOps);
 
             WHEN("the command runs")
             {
@@ -162,7 +162,7 @@ TEST_CASE("DcgmiSettings")
         GIVEN("a detach command")
         {
             mockDcgmOps.m_hostEngineState.detachReturn = DCGM_ST_GENERIC_ERROR;
-            TestAttachDetachDriver command("localhost", false, &mockDcgmOps);
+            TestAttachDetachDriver command("localhost", false, mockDcgmOps);
 
             WHEN("the command runs")
             {

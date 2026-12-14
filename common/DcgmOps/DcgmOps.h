@@ -27,7 +27,7 @@ namespace DcgmNs
  * Adapter for calling the public DCGM C API through a C++ type.
  *
  * This class provides the production implementation for components that accept
- * a DcgmOps-compatible object or a DcgmOpsAnyPtr-erased API handle.
+ * a DcgmOps-compatible object or a DcgmOpsAnyRef-erased API handle.
  */
 class DcgmOps final
 {
@@ -216,6 +216,10 @@ public:
                                          dcgmPolicyInfo_t *policy);
     static dcgmReturn_t dcgmPolicyGetAll(dcgmHandle_t pDcgmHandle, dcgmPolicyInfo_t *policies, unsigned int *count);
     static dcgmReturn_t dcgmPolicyImport(dcgmHandle_t pDcgmHandle, const char *path);
+    static dcgmReturn_t dcgmPolicyImport_v2(dcgmHandle_t pDcgmHandle,
+                                            char const *path,
+                                            unsigned int *parsedCount,
+                                            unsigned int *skippedCount);
     static dcgmReturn_t dcgmPolicyGetViolations(dcgmHandle_t pDcgmHandle,
                                                 int64_t sinceTimestamp,
                                                 dcgm_policy_violation_t *violations,

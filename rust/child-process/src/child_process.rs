@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+//! Child process spawning, supervision, and FD3/FD4 protocol handling.
+
 use std::collections::BTreeMap;
 use std::ffi::{CString, NulError, OsString};
 use std::fmt;
@@ -25,6 +27,7 @@ use std::process::Command;
 use std::ptr;
 use std::time::Duration;
 
+use dcgm_logging::{debug, error};
 use tokio::io::AsyncRead;
 use tokio::net::unix::pipe::Receiver as PipeReceiver;
 use tokio::sync::mpsc;
@@ -34,31 +37,52 @@ use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 use crate::child_waiter::ChildWaiter;
 use crate::framed_stream;
 
+/// File descriptor number on which the child writes framed data messages (FD3).
 const CHILD_DATA_FD: i32 = 3;
+/// File descriptor number on which the child writes framed heartbeats (FD4).
 const CHILD_HEARTBEAT_FD: i32 = 4;
+/// `PATH` value used when the child environment is cleared.
 const DEFAULT_PATH_ENV: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// Default capacity of the bounded queue carrying FD3 messages to the receiver.
 const DEFAULT_FD3_MESSAGE_QUEUE_CAPACITY: usize = 64;
+/// Default interval between checks of the stop-requested callback.
 const DEFAULT_STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 // Matches C++ ChildProcess::Kill(sigTermTimeoutSec=10) and the post-SIGKILL Wait(1s)
 // in common/ChildProcess/ChildProcess.cpp.
+/// Default time to wait for the child to exit after `SIGTERM` before sending `SIGKILL`.
 const DEFAULT_SIGTERM_GRACE: Duration = Duration::from_secs(10);
+/// Default time to wait for the child to exit after `SIGKILL`.
 const DEFAULT_SIGKILL_GRACE: Duration = Duration::from_secs(1);
 
+/// Errors produced while launching or supervising a child process.
 #[derive(Debug)]
 pub enum ChildProcessError {
+    /// Tokio runtime creation failed.
     RuntimeCreationFailed(std::io::Error),
+    /// The child binary could not be spawned.
     SpawnFailed(std::io::Error),
+    /// The dedicated child-wait thread could not be started.
     WaiterSpawnFailed(std::io::Error),
+    /// A Unix pipe for FD3 or FD4 could not be created.
     PipeCreationFailed(std::io::Error),
+    /// A pipe file descriptor could not be registered with Tokio.
     PipeRegistrationFailed(std::io::Error),
+    /// The checked binary file descriptor could not be duplicated for `fexecve`.
     BinaryFdDuplicationFailed(std::io::Error),
+    /// A configuration string contained an interior NUL byte.
     InvalidCString {
+        /// Name of the string field that was invalid.
         which: &'static str,
+        /// Underlying [`NulError`].
         source: NulError,
     },
+    /// A stdout or stderr log file could not be opened.
     LogFileOpenFailed {
+        /// Which log stream failed (`"stdout"` or `"stderr"`).
         which: &'static str,
+        /// Path that could not be opened.
         path: PathBuf,
+        /// Underlying I/O error.
         source: std::io::Error,
     },
 }
@@ -87,12 +111,16 @@ impl fmt::Display for ChildProcessError {
 /// Destination files for the child's stdout and stderr.
 #[derive(Debug, Clone)]
 pub struct LogPaths {
+    /// Path written to the child's stdout.
     pub stdout: PathBuf,
+    /// Path written to the child's stderr.
     pub stderr: PathBuf,
+    /// When `true`, append to existing files instead of truncating them.
     pub append: bool,
 }
 
 impl LogPaths {
+    /// Creates log paths that truncate existing files.
     #[must_use]
     pub const fn create(stdout: PathBuf, stderr: PathBuf) -> Self {
         Self {
@@ -102,6 +130,7 @@ impl LogPaths {
         }
     }
 
+    /// Creates log paths that append to existing files.
     #[must_use]
     pub const fn append(stdout: PathBuf, stderr: PathBuf) -> Self {
         Self {
@@ -114,15 +143,25 @@ impl LogPaths {
 
 /// Configuration for spawning and supervising a child process.
 pub struct ChildProcessConfig {
+    /// Binary to execute, either by path or pre-opened file descriptor.
     pub binary: ChildProcessBinary,
+    /// Command-line arguments passed to the child.
     pub args: Vec<String>,
+    /// stdout/stderr redirection targets.
     pub log_paths: LogPaths,
+    /// When `true`, clear the environment before applying [`Self::environment`].
     pub clear_environment: bool,
+    /// Extra environment variables applied after optional clearing.
     pub environment: Vec<(OsString, OsString)>,
+    /// Maximum interval between FD4 heartbeats before the child is killed.
     pub heartbeat_timeout: Duration,
+    /// When `true`, ignore missing heartbeats.
     pub heartbeat_disabled: bool,
+    /// Capacity of the bounded FD3 message queue.
     pub fd3_message_queue_capacity: usize,
+    /// Optional callback polled to request early termination.
     pub stop_requested: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// Interval between [`Self::stop_requested`] polls.
     pub stop_check_interval: Duration,
     /// Grace period between SIGTERM and SIGKILL when terminating the child.
     /// `None` skips SIGTERM entirely and goes straight to SIGKILL.
@@ -134,11 +173,19 @@ pub struct ChildProcessConfig {
 /// Binary source for spawning a child process.
 #[derive(Debug)]
 pub enum ChildProcessBinary {
+    /// Execute the binary at this filesystem path.
     Path(PathBuf),
-    Fd { fd: OwnedFd, binary_path: PathBuf },
+    /// Execute using a pre-validated `O_PATH` descriptor and its canonical path.
+    Fd {
+        /// Open file descriptor passed to `fexecve`.
+        fd: OwnedFd,
+        /// Canonical path used only for error reporting and argv[0].
+        binary_path: PathBuf,
+    },
 }
 
 impl ChildProcessConfig {
+    /// Builds a configuration that executes `binary_path` on disk.
     #[must_use]
     pub fn new(binary_path: impl Into<PathBuf>, args: impl Into<Vec<String>>, log_paths: LogPaths) -> Self {
         Self {
@@ -157,6 +204,7 @@ impl ChildProcessConfig {
         }
     }
 
+    /// Builds a configuration that executes a pre-opened binary descriptor.
     #[must_use]
     pub fn new_from_fd(
         binary_path: impl Into<PathBuf>,
@@ -186,6 +234,7 @@ impl ChildProcessConfig {
 
 /// Receives FD3 messages while a child process is running.
 pub trait Fd3MessageHandler {
+    /// Handles one length-delimited FD3 payload.
     fn handle_fd3_message(&mut self, message: Vec<u8>);
 }
 
@@ -239,7 +288,9 @@ impl ChildProcessRunner for RealChildProcessRunner {
 /// Running child process output.
 #[derive(Debug)]
 pub struct ChildOutput {
+    /// Bounded queue of framed messages read from the child's FD3.
     fd3_messages: mpsc::Receiver<Vec<u8>>,
+    /// Supervisor task that resolves to the child's final status.
     completion: JoinHandle<ChildExitStatus>,
 }
 
@@ -267,6 +318,8 @@ impl ChildOutput {
         Self::join_completion(completion).await
     }
 
+    /// Discards FD3 messages until the supervisor task completes, returning its status.
+    /// Returns `None` if the message channel closes first.
     async fn drain_fd3_messages(
         fd3_messages: &mut mpsc::Receiver<Vec<u8>>,
         completion: &mut JoinHandle<ChildExitStatus>,
@@ -284,10 +337,13 @@ impl ChildOutput {
         }
     }
 
+    /// Awaits the supervisor task and converts its result into a status.
     async fn join_completion(completion: JoinHandle<ChildExitStatus>) -> ChildExitStatus {
         Self::status_from_completion(completion.await)
     }
 
+    /// Maps the supervisor task's join result to a status, recording a protocol
+    /// error if the task panicked or was cancelled.
     fn status_from_completion(result: Result<ChildExitStatus, tokio::task::JoinError>) -> ChildExitStatus {
         match result {
             Ok(status) => status,
@@ -302,10 +358,15 @@ impl ChildOutput {
 /// Final status from a completed supervised process.
 #[derive(Debug, Default)]
 pub struct ChildExitStatus {
+    /// Process exit code, if the child exited normally.
     pub exit_code: Option<i32>,
+    /// Number of FD4 heartbeats observed before completion.
     pub heartbeat_count: u32,
+    /// `true` when the child was killed for missing heartbeats.
     pub timed_out: bool,
+    /// `true` when [`ChildProcessConfig::stop_requested`] triggered termination.
     pub stop_requested: bool,
+    /// Non-fatal protocol or supervisor error, if any.
     pub protocol_error: Option<String>,
 }
 
@@ -433,17 +494,52 @@ pub fn run_child_blocking(
     })
 }
 
+/// Permissions for log files: the owner (service account) may read and write,
+/// its group may read, others get nothing. Applied to new files and the most
+/// permissive mode accepted for existing ones.
+const LOG_FILE_MODE: u32 = 0o640;
+
+/// Opens (creating if needed) a log file for use as the child's stdout/stderr.
+///
+/// Refuses symlinks and non-regular files, validates permissions against
+/// [`LOG_FILE_MODE`], and truncates the file unless `append` is set.
 fn open_log_file(path: &Path, append: bool) -> Result<std::fs::File, std::io::Error> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).write(true);
+    // O_NOFOLLOW refuses a symlink in the final path component, so a less
+    // privileged owner of the log directory cannot redirect a privileged
+    // create/truncate to an arbitrary file. O_NONBLOCK keeps a planted FIFO
+    // from blocking the open. Truncation is deferred until the opened file is
+    // known to be a regular file, so O_TRUNC never acts on an unvalidated
+    // target.
+    let mut flags = nix::fcntl::OFlag::O_WRONLY
+        | nix::fcntl::OFlag::O_CREAT
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_NONBLOCK
+        | nix::fcntl::OFlag::O_CLOEXEC;
     if append {
-        options.append(true);
-    } else {
-        options.truncate(true);
+        flags |= nix::fcntl::OFlag::O_APPEND;
     }
-    options.open(path)
+    let fd = nix::fcntl::open(
+        path,
+        flags,
+        nix::sys::stat::Mode::from_bits_truncate(LOG_FILE_MODE),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = std::fs::File::from(fd);
+
+    dcgm_utils::file_permission::validate_file_permission(&file, LOG_FILE_MODE)?;
+
+    // The file is inherited as the child's stdout/stderr, which must be blocking.
+    let flags = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFL).map_err(std::io::Error::from)?;
+    let flags = nix::fcntl::OFlag::from_bits_retain(flags) & !nix::fcntl::OFlag::O_NONBLOCK;
+    nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_SETFL(flags)).map_err(std::io::Error::from)?;
+
+    if !append {
+        file.set_len(0)?;
+    }
+    Ok(file)
 }
 
+/// Creates a close-on-exec pipe, returning the `(read, write)` ends.
 fn create_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
     // Create pipes with O_CLOEXEC so unrelated children spawned concurrently
     // by the same parent do not inherit these FDs. The intended child of this
@@ -452,6 +548,8 @@ fn create_pipe() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
     nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(std::io::Error::from)
 }
 
+/// Spawns `cmd`, installing a `pre_exec` hook that maps the pipe write ends to
+/// FD3/FD4 and, for fd-backed binaries, runs the binary with `fexecve`.
 fn spawn_command(
     cmd: Command,
     config: &ChildProcessConfig,
@@ -470,6 +568,7 @@ fn spawn_command(
     }
 }
 
+/// Spawns `cmd` with `pre_exec` registered to run in the child between fork and exec.
 fn spawn_with_pre_exec<F>(mut cmd: Command, pre_exec: F) -> Result<std::process::Child, ChildProcessError>
 where
     F: FnMut() -> std::io::Result<()> + Send + Sync + 'static,
@@ -481,11 +580,18 @@ where
     cmd.spawn().map_err(ChildProcessError::SpawnFailed)
 }
 
+/// Arguments for `fexecve`, fully prepared before fork so the post-fork path
+/// performs no allocation.
 struct FexecveCommand {
+    /// Duplicate of the executable's file descriptor.
     fd: OwnedFd,
+    /// Owns the argument strings referenced by `argv_ptrs`.
     _argv: Vec<CString>,
+    /// Null-terminated `argv` pointer array.
     argv_ptrs: Vec<*const libc::c_char>,
+    /// Owns the `NAME=value` strings referenced by `env_ptrs`.
     _env: Vec<CString>,
+    /// Null-terminated `envp` pointer array.
     env_ptrs: Vec<*const libc::c_char>,
 }
 
@@ -498,6 +604,8 @@ unsafe impl Send for FexecveCommand {}
 unsafe impl Sync for FexecveCommand {}
 
 impl FexecveCommand {
+    /// Prepares an `fexecve` invocation of `binary_fd` using the arguments and
+    /// environment from `config`.
     fn new(
         binary_fd: BorrowedFd<'_>,
         binary_path: &Path,
@@ -518,7 +626,17 @@ impl FexecveCommand {
         })
     }
 
+    /// Replaces the current process image via `fexecve`; only returns on failure.
     fn exec(&self) -> std::io::Result<()> {
+        // Runs in the child after fork (via `pre_exec`); this fd is a post-fork duplicate,
+        // so clearing FD_CLOEXEC here does not affect the parent's copy. Required so
+        // `fexecve` can keep the executable fd open through exec, which in turn is needed
+        // to execute shebang scripts from an fd-backed binary.
+        // SAFETY: `fcntl(F_SETFD)` only modifies flags on a valid fd in the child.
+        if unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+
         // SAFETY: `fd` is a valid executable fd, and argv/env pointer arrays
         // are null-terminated and point to live `CString` buffers owned by self.
         let result = unsafe { libc::fexecve(self.fd.as_raw_fd(), self.argv_ptrs.as_ptr(), self.env_ptrs.as_ptr()) };
@@ -529,6 +647,7 @@ impl FexecveCommand {
     }
 }
 
+/// Builds `argv` as C strings: `binary_path` followed by `args`.
 fn build_fexecve_argv(binary_path: &Path, args: &[String]) -> Result<Vec<CString>, ChildProcessError> {
     let mut arguments = Vec::with_capacity(args.len() + 1);
     arguments.push(cstring_from_bytes(binary_path.as_os_str().as_bytes(), "argv[0]")?);
@@ -538,6 +657,8 @@ fn build_fexecve_argv(binary_path: &Path, args: &[String]) -> Result<Vec<CString
     Ok(arguments)
 }
 
+/// Builds `envp` as `NAME=value` C strings, applying `config.environment` on top
+/// of either the inherited environment or a minimal one if it is cleared.
 fn build_fexecve_env(config: &ChildProcessConfig) -> Result<Vec<CString>, ChildProcessError> {
     let mut env = BTreeMap::new();
     if config.clear_environment {
@@ -560,16 +681,19 @@ fn build_fexecve_env(config: &ChildProcessConfig) -> Result<Vec<CString>, ChildP
         .collect()
 }
 
+/// Converts `bytes` to a [`CString`], reporting `which` on an interior NUL.
 fn cstring_from_bytes(bytes: &[u8], which: &'static str) -> Result<CString, ChildProcessError> {
     CString::new(bytes).map_err(|source| ChildProcessError::InvalidCString { which, source })
 }
 
+/// Returns a null-terminated pointer array into `values`.
 fn cstring_ptrs(values: &[CString]) -> Vec<*const libc::c_char> {
     let mut ptrs: Vec<_> = values.iter().map(|value| value.as_ptr()).collect();
     ptrs.push(ptr::null());
     ptrs
 }
 
+/// Duplicates `fd` to a close-on-exec descriptor above the reserved FD3/FD4 slots.
 fn duplicate_binary_fd_for_exec(fd: BorrowedFd<'_>) -> Result<OwnedFd, ChildProcessError> {
     // Keep the executable fd away from FD3/FD4, which are reserved for child
     // protocol streams and are reassigned in `pre_exec`.
@@ -583,9 +707,12 @@ fn duplicate_binary_fd_for_exec(fd: BorrowedFd<'_>) -> Result<OwnedFd, ChildProc
     }
 
     // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a new fd owned by this process.
+    // FD_CLOEXEC is cleared in the child immediately before `fexecve`.
     Ok(unsafe { OwnedFd::from_raw_fd(duplicated_fd) })
 }
 
+/// Runs in the child before exec: places the pipe write ends on FD3 and FD4 and
+/// closes the original descriptors.
 fn setup_child_fds(fd3_write_raw: i32, fd4_write_raw: i32) -> std::io::Result<()> {
     // Move source fds out of the way if they collide with target slots.
     let fd3_write_raw = move_if_reserved_child_fd(fd3_write_raw)?;
@@ -606,6 +733,8 @@ fn setup_child_fds(fd3_write_raw: i32, fd4_write_raw: i32) -> std::io::Result<()
     Ok(())
 }
 
+/// Moves `fd` above the reserved FD3/FD4 slots if it occupies one of them,
+/// returning the (possibly new) descriptor.
 fn move_if_reserved_child_fd(fd: i32) -> std::io::Result<i32> {
     if fd != CHILD_DATA_FD && fd != CHILD_HEARTBEAT_FD {
         return Ok(fd);
@@ -624,6 +753,7 @@ fn move_if_reserved_child_fd(fd: i32) -> std::io::Result<i32> {
     Ok(moved_fd)
 }
 
+/// Closes `original_fd` unless it is itself FD3 or FD4.
 fn close_original_fd(original_fd: i32) {
     if original_fd != CHILD_DATA_FD && original_fd != CHILD_HEARTBEAT_FD {
         // SAFETY: `close` is async-signal-safe and the duplicated fd owns the
@@ -632,6 +762,7 @@ fn close_original_fd(original_fd: i32) {
     }
 }
 
+/// Reads the next frame from `framed` as an owned buffer.
 async fn next_frame<R: AsyncRead + Unpin>(
     framed: &mut FramedRead<R, LengthDelimitedCodec>,
 ) -> Option<Result<Vec<u8>, std::io::Error>> {
@@ -681,6 +812,7 @@ async fn graceful_kill(waiter: &mut ChildWaiter, config: &ChildProcessConfig, ou
     );
 }
 
+/// Sends `sig` to `pid`, ignoring errors.
 fn send_signal(pid: libc::pid_t, sig: libc::c_int) {
     // SAFETY: `kill(2)` reads the two scalar arguments; no memory access.
     // ESRCH (child already exited) is benign and ignored; the wait thread
@@ -688,6 +820,11 @@ fn send_signal(pid: libc::pid_t, sig: libc::c_int) {
     unsafe { libc::kill(pid, sig) };
 }
 
+/// Supervises the child until it exits or is killed.
+///
+/// Forwards FD3 messages to `fd3_messages`, counts FD4 heartbeats, and kills the
+/// child on a heartbeat timeout, framing error, closed receiver, or stop
+/// request, recording the outcome in `output`.
 async fn supervise_loop<R1, R2>(
     waiter: &mut ChildWaiter,
     fd3_framed: &mut FramedRead<R1, LengthDelimitedCodec>,
@@ -721,6 +858,7 @@ async fn supervise_loop<R1, R2>(
 
             () = sleep_until(stop_check_deadline), if config.stop_requested.is_some() => {
                 if config.stop_requested.as_ref().is_some_and(|check| check()) {
+                    debug!("child_process: stop requested; killing supervised child (pid={})", waiter.pid());
                     output.stop_requested = true;
                     graceful_kill(waiter, config, output).await;
                     break;
@@ -734,6 +872,13 @@ async fn supervise_loop<R1, R2>(
                         permit.send(message);
                     }
                 } else {
+                    const MESSAGE: &str =
+                        "FD3 message receiver closed while supervisor had a pending message";
+                    error!(
+                        "child_process: {MESSAGE}; killing supervised child (pid={})",
+                        waiter.pid()
+                    );
+                    output.protocol_error = Some(MESSAGE.into());
                     graceful_kill(waiter, config, output).await;
                     break;
                 }
@@ -782,6 +927,9 @@ async fn supervise_loop<R1, R2>(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::cast_possible_wrap)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn child_exit_status_default_has_sensible_values() {
@@ -819,11 +967,9 @@ mod tests {
 
     #[test]
     fn log_file_open_failure_is_reported() {
-        let stdout_directory = std::env::temp_dir();
-        let bad = LogPaths::create(
-            stdout_directory.clone(),
-            stdout_directory.join("child_process_unused_stderr.txt"),
-        );
+        let log_root = tempfile::tempdir().unwrap();
+        let log_root_path = log_root.path();
+        let bad = LogPaths::create(log_root_path.to_path_buf(), log_root_path.join("stderr.txt"));
         let config = ChildProcessConfig::new(Path::new("/bin/true"), Vec::<String>::new(), bad);
         let mut ignore_fd3_message = |_| {};
         let err = run_child_blocking(config, &mut ignore_fd3_message).unwrap_err();
@@ -869,13 +1015,11 @@ mod tests {
 
     #[test]
     fn run_child_can_execute_binary_from_fd() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let log_root = std::env::temp_dir();
-        let stdout = log_root.join(format!("child_process_fd_test_{unique}.stdout"));
-        let stderr = log_root.join(format!("child_process_fd_test_{unique}.stderr"));
-        let log_paths = LogPaths::create(stdout.clone(), stderr.clone());
+        let log_root = tempfile::tempdir().unwrap();
+        let log_root_path = log_root.path();
+        let stdout = log_root_path.join("stdout");
+        let stderr = log_root_path.join("stderr");
+        let log_paths = LogPaths::create(stdout, stderr);
 
         let binary = std::fs::File::open("/bin/sh").unwrap();
         let args = vec![
@@ -893,21 +1037,48 @@ mod tests {
         let mut ignore_fd3_message = |_| {};
         let output = run_child_blocking(config, &mut ignore_fd3_message).unwrap();
 
-        let _ = std::fs::remove_file(stdout);
-        let _ = std::fs::remove_file(stderr);
-
         assert_eq!(output.exit_code, Some(7));
+    }
+
+    #[test]
+    fn run_child_can_execute_shebang_script_from_fd() {
+        use std::io::Write;
+
+        let log_root = tempfile::tempdir().unwrap();
+        let log_root_path = log_root.path();
+        let stdout = log_root_path.join("stdout");
+        let stderr = log_root_path.join("stderr");
+        let script = log_root_path.join("script.sh");
+        let log_paths = LogPaths::create(stdout, stderr);
+
+        {
+            let mut file = std::fs::File::create(&script).unwrap();
+            writeln!(file, "#!/bin/sh").unwrap();
+            writeln!(file, "exit 8").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let binary = std::fs::File::open(&script).unwrap();
+        std::fs::remove_file(&script).unwrap();
+        let mut config = ChildProcessConfig::new_from_fd(script, binary.into(), Vec::<String>::new(), log_paths);
+        config.heartbeat_disabled = true;
+
+        let mut ignore_fd3_message = |_| {};
+        let output = run_child_blocking(config, &mut ignore_fd3_message).unwrap();
+
+        assert_eq!(output.exit_code, Some(8));
     }
 
     #[tokio::test]
     async fn run_child_streams_fd3_messages_before_exit() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let log_root = std::env::temp_dir();
-        let stdout = log_root.join(format!("child_process_stream_test_{unique}.stdout"));
-        let stderr = log_root.join(format!("child_process_stream_test_{unique}.stderr"));
-        let log_paths = LogPaths::create(stdout.clone(), stderr.clone());
+        let log_root = tempfile::tempdir().unwrap();
+        let log_root_path = log_root.path();
+        let stdout = log_root_path.join("stdout");
+        let stderr = log_root_path.join("stderr");
+        let log_paths = LogPaths::create(stdout, stderr);
 
         let args = vec![
             String::from("-c"),
@@ -924,9 +1095,6 @@ mod tests {
         assert_eq!(message, b"hello");
 
         let status = output.wait().await;
-
-        let _ = std::fs::remove_file(stdout);
-        let _ = std::fs::remove_file(stderr);
 
         assert_eq!(status.exit_code, Some(7));
     }
@@ -984,19 +1152,106 @@ mod tests {
         assert_eq!(status.exit_code, Some(23));
     }
 
-    fn unique_log_paths(tag: &str) -> (LogPaths, PathBuf, PathBuf) {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir();
-        let stdout = root.join(format!("child_process_{tag}_{unique}.stdout"));
-        let stderr = root.join(format!("child_process_{tag}_{unique}.stderr"));
-        let paths = LogPaths::create(stdout.clone(), stderr.clone());
-        (paths, stdout, stderr)
+    #[test]
+    fn open_log_file_rejects_symlink_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(open_log_file(&link, false).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     }
 
-    fn cleanup_log_files(stdout: &Path, stderr: &Path) {
-        let _ = std::fs::remove_file(stdout);
-        let _ = std::fs::remove_file(stderr);
+    #[test]
+    fn open_log_file_does_not_block_on_fifo_without_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+        // Without O_NONBLOCK this open would hang forever.
+        let err = open_log_file(&fifo, false).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENXIO));
+    }
+
+    #[test]
+    fn open_log_file_rejects_fifo_with_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+
+        let err = open_log_file(&fifo, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn open_log_file_creates_private_blocking_file_and_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+
+        let file = open_log_file(&path, false).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o007, 0, "log must not be world accessible");
+        let flags = nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETFL).unwrap();
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        drop(file);
+
+        std::fs::write(&path, "old").unwrap();
+        open_log_file(&path, false).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+        std::fs::write(&path, "old").unwrap();
+        open_log_file(&path, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[test]
+    fn open_log_file_rejects_hardlinked_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("link");
+        std::fs::hard_link(&target, &link).unwrap();
+
+        assert!(open_log_file(&link, false).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn open_log_file_works_in_unreadable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+
+        let result = open_log_file(&path, false);
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn open_log_file_rejects_overly_permissive_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        let err = open_log_file(&path, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o666);
+    }
+
+    fn log_paths_in_tempdir() -> (LogPaths, tempfile::TempDir) {
+        let log_root = tempfile::tempdir().unwrap();
+        let log_root_path = log_root.path();
+        let paths = LogPaths::create(log_root_path.join("stdout"), log_root_path.join("stderr"));
+        (paths, log_root)
     }
 
     // The graceful-kill tests below use python3 instead of /bin/sh so the
@@ -1006,29 +1261,83 @@ mod tests {
     // reads on those pipes then hold the runtime open until the grandchild
     // exits naturally — wallclock-confusing for tests, even though
     // `graceful_kill` itself behaves correctly.
-    const PY_SIGTERM_TRAP: &str = "import signal,sys,time\n\
+    //
+    // Each script installs its SIGTERM disposition, then creates
+    // `$CHILD_PROCESS_READY_PATH` before waiting on `signal.pause()`. The test
+    // thread waits for that file before requesting stop, so a slow python3
+    // startup under parallel load cannot race ahead of handler installation.
+    const PY_SIGTERM_TRAP: &str = "import os,signal,sys\n\
          def h(*a): sys.exit(42)\n\
          signal.signal(signal.SIGTERM, h)\n\
-         time.sleep(30)";
-    const PY_SIGTERM_IGN: &str = "import signal,time\n\
+         open(os.environ['CHILD_PROCESS_READY_PATH'], 'w').close()\n\
+         signal.pause()";
+    const PY_SIGTERM_IGN: &str = "import os,signal\n\
          signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
-         time.sleep(30)";
+         open(os.environ['CHILD_PROCESS_READY_PATH'], 'w').close()\n\
+         signal.pause()";
+
+    const CHILD_READY_TIMEOUT: Duration = Duration::from_secs(2);
+    const TEST_SIGKILL_GRACE: Duration = Duration::from_millis(1_500);
+
+    fn configure_python_stop(config: &mut ChildProcessConfig, ready_root: &Path) -> (PathBuf, Arc<AtomicBool>) {
+        let ready_path = ready_root.join("ready");
+        config.environment.push((
+            OsString::from("CHILD_PROCESS_READY_PATH"),
+            ready_path.clone().into_os_string(),
+        ));
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let stop_requested_for_cb = Arc::clone(&stop_requested);
+        config.stop_requested = Some(Box::new(move || stop_requested_for_cb.load(Ordering::SeqCst)));
+        config.stop_check_interval = Duration::from_millis(50);
+        (ready_path, stop_requested)
+    }
+
+    /// Starts the child, waits for its signal disposition to be installed, and
+    /// then requests termination. A readiness failure still requests stop and
+    /// joins the worker before failing so the test cannot leak a child process.
+    fn run_python_and_stop_after_ready(
+        mut config: ChildProcessConfig,
+        ready_root: &Path,
+    ) -> (ChildExitStatus, Duration) {
+        let (ready_path, stop_requested) = configure_python_stop(&mut config, ready_root);
+        let worker = std::thread::spawn(move || {
+            let mut ignore_fd3_message = |_| {};
+            run_child_blocking(config, &mut ignore_fd3_message)
+        });
+
+        let ready_deadline = std::time::Instant::now() + CHILD_READY_TIMEOUT;
+        let child_ready = loop {
+            if ready_path.exists() {
+                break true;
+            }
+            if std::time::Instant::now() >= ready_deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let stop_started = std::time::Instant::now();
+        stop_requested.store(true, Ordering::SeqCst);
+        let output = worker.join().unwrap().unwrap();
+        let stop_elapsed = stop_started.elapsed();
+
+        assert!(
+            child_ready,
+            "child never became ready before stop; signal disposition may not have been installed: {output:?}"
+        );
+        (output, stop_elapsed)
+    }
 
     #[test]
     fn graceful_kill_lets_sigterm_handler_exit_cleanly() {
-        let (log_paths, stdout, stderr) = unique_log_paths("sigterm_trap");
+        let (log_paths, log_root) = log_paths_in_tempdir();
         let args = vec![String::from("-c"), String::from(PY_SIGTERM_TRAP)];
         let mut config = ChildProcessConfig::new(Path::new("/usr/bin/python3"), &*args, log_paths);
         config.heartbeat_disabled = true;
-        let stop: Box<dyn Fn() -> bool + Send + Sync> = Box::new(|| true);
-        config.stop_requested = Some(stop);
-        config.stop_check_interval = Duration::from_millis(50);
+        config.sigterm_grace = Some(Duration::from_secs(1));
+        config.sigkill_grace = TEST_SIGKILL_GRACE;
 
-        let start = std::time::Instant::now();
-        let mut ignore_fd3_message = |_| {};
-        let output = run_child_blocking(config, &mut ignore_fd3_message).unwrap();
-        let elapsed = start.elapsed();
-        cleanup_log_files(&stdout, &stderr);
+        let (output, _) = run_python_and_stop_after_ready(config, log_root.path());
 
         assert!(output.stop_requested);
         assert_eq!(
@@ -1041,29 +1350,18 @@ mod tests {
             "unexpected: {:?}",
             output.protocol_error
         );
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "SIGTERM-handler exit took too long: {elapsed:?}"
-        );
     }
 
     #[test]
     fn graceful_kill_falls_back_to_sigkill_when_sigterm_ignored() {
-        let (log_paths, stdout, stderr) = unique_log_paths("sigkill_fallback");
+        let (log_paths, log_root) = log_paths_in_tempdir();
         let args = vec![String::from("-c"), String::from(PY_SIGTERM_IGN)];
         let mut config = ChildProcessConfig::new(Path::new("/usr/bin/python3"), &*args, log_paths);
         config.heartbeat_disabled = true;
-        let stop: Box<dyn Fn() -> bool + Send + Sync> = Box::new(|| true);
-        config.stop_requested = Some(stop);
-        config.stop_check_interval = Duration::from_millis(50);
         config.sigterm_grace = Some(Duration::from_millis(200));
-        config.sigkill_grace = Duration::from_secs(2);
+        config.sigkill_grace = TEST_SIGKILL_GRACE;
 
-        let start = std::time::Instant::now();
-        let mut ignore_fd3_message = |_| {};
-        let output = run_child_blocking(config, &mut ignore_fd3_message).unwrap();
-        let elapsed = start.elapsed();
-        cleanup_log_files(&stdout, &stderr);
+        let (output, stop_elapsed) = run_python_and_stop_after_ready(config, log_root.path());
 
         assert!(output.stop_requested);
         assert!(
@@ -1072,13 +1370,13 @@ mod tests {
             output.exit_code
         );
         assert!(
-            elapsed < Duration::from_secs(3),
-            "graceful kill took too long: {elapsed:?}; protocol_error={:?}",
+            output.protocol_error.is_none(),
+            "unexpected: {:?}",
             output.protocol_error
         );
         assert!(
-            elapsed >= Duration::from_millis(200),
-            "expected SIGTERM grace to elapse before SIGKILL, got {elapsed:?}"
+            stop_elapsed >= Duration::from_millis(200),
+            "expected SIGTERM grace to elapse before SIGKILL after ready, got {stop_elapsed:?}"
         );
     }
 
@@ -1112,14 +1410,13 @@ mod tests {
 
     #[cfg(feature = "subreaper")]
     fn run_fork_and_report_gpid() -> (libc::pid_t, ChildExitStatus) {
-        let (log_paths, stdout, stderr) = unique_log_paths("subreaper");
+        let (log_paths, _log_root) = log_paths_in_tempdir();
         let args = vec![String::from("-c"), String::from(PY_FORK_AND_REPORT_GPID)];
         let mut config = ChildProcessConfig::new(Path::new("/usr/bin/python3"), &*args, log_paths);
         config.heartbeat_disabled = true;
         let mut fd3_messages: Vec<Vec<u8>> = Vec::new();
         let mut collect_fd3_message = |message| fd3_messages.push(message);
         let output = run_child_blocking(config, &mut collect_fd3_message).unwrap();
-        cleanup_log_files(&stdout, &stderr);
         assert_eq!(fd3_messages.len(), 1, "expected one FD3 frame: {output:?}");
         let gpid_str = std::str::from_utf8(&fd3_messages[0]).unwrap();
         let gpid: libc::pid_t = gpid_str.parse().unwrap_or_else(|_| panic!("bad pid: {gpid_str:?}"));
@@ -1184,24 +1481,17 @@ mod tests {
 
     #[test]
     fn graceful_kill_with_no_sigterm_grace_skips_straight_to_sigkill() {
-        let (log_paths, stdout, stderr) = unique_log_paths("sigkill_only");
+        let (log_paths, log_root) = log_paths_in_tempdir();
         // Use the SIGTERM-trap script: if SIGTERM were sent (it shouldn't be),
         // the process would exit 42. With sigterm_grace = None we expect
         // SIGKILL only and a signal-terminated exit_code (None).
         let args = vec![String::from("-c"), String::from(PY_SIGTERM_TRAP)];
         let mut config = ChildProcessConfig::new(Path::new("/usr/bin/python3"), &*args, log_paths);
         config.heartbeat_disabled = true;
-        let stop: Box<dyn Fn() -> bool + Send + Sync> = Box::new(|| true);
-        config.stop_requested = Some(stop);
-        config.stop_check_interval = Duration::from_millis(50);
         config.sigterm_grace = None;
-        config.sigkill_grace = Duration::from_secs(2);
+        config.sigkill_grace = TEST_SIGKILL_GRACE;
 
-        let start = std::time::Instant::now();
-        let mut ignore_fd3_message = |_| {};
-        let output = run_child_blocking(config, &mut ignore_fd3_message).unwrap();
-        let elapsed = start.elapsed();
-        cleanup_log_files(&stdout, &stderr);
+        let (output, _) = run_python_and_stop_after_ready(config, log_root.path());
 
         assert!(output.stop_requested);
         assert!(
@@ -1210,8 +1500,9 @@ mod tests {
             output.exit_code
         );
         assert!(
-            elapsed < Duration::from_secs(3),
-            "skip-SIGTERM kill took too long: {elapsed:?}"
+            output.protocol_error.is_none(),
+            "unexpected: {:?}",
+            output.protocol_error
         );
     }
 }

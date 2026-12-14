@@ -18,7 +18,7 @@
 #include <DcgmLogging.h>
 #include <dcgm_fields.h>
 
-FieldWorkerFactory::FieldWorkerFactory(CudaOpsAnyPtr cudaOps, CublasOpsAnyPtr cublasOps)
+FieldWorkerFactory::FieldWorkerFactory(CudaOpsAnyRef cudaOps, CublasOpsAnyRef cublasOps)
     : m_cudaOps(cudaOps)
     , m_cublasOps(cublasOps)
 {}
@@ -42,15 +42,15 @@ std::unique_ptr<FieldWorkerBase> FieldWorkerFactory::Create(CudaWorkerDevice_t c
         case DCGM_FI_PROF_SM_OCCUPANCY_RATIO:
             return std::make_unique<FieldWorkerSmOccupancy>(cudaDevice, m_cudaOps);
 
-        case DCGM_FI_PROF_PCIE_RX_BYTES:
-        case DCGM_FI_PROF_PCIE_TX_BYTES:
+        case DCGM_FI_PROF_PCIE_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_PCIE_TX_BYTES_PER_SECOND:
             return std::make_unique<FieldWorkerPciRxTxBytes>(cudaDevice, m_cudaOps, fieldId);
 
         case DCGM_FI_PROF_DRAM_UTIL_RATIO:
             return std::make_unique<FieldWorkerDramUtil>(cudaDevice, m_cudaOps);
 
-        case DCGM_FI_PROF_NVLINK_RX_BYTES:
-        case DCGM_FI_PROF_NVLINK_TX_BYTES:
+        case DCGM_FI_PROF_NVLINK_RX_BYTES_PER_SECOND:
+        case DCGM_FI_PROF_NVLINK_TX_BYTES_PER_SECOND:
             return std::make_unique<FieldWorkerNvLinkRwBytes>(cudaDevice, m_cudaOps, fieldId, cudaPeerBusId);
 
         case DCGM_FI_PROF_FP16_UTIL_RATIO:

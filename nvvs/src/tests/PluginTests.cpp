@@ -20,12 +20,16 @@
 #include <DcgmError.h>
 #include <DcgmOpsAnyUniquePtr.hpp>
 #include <MockDcgmOps.h>
+#include <MockDcgmRecorder.h>
+#include <NvvsCommon.h>
 #include <Plugin.h>
+#include <ScopedAtomic.hpp>
 #include <UniquePtrUtil.h>
 #include <dcgm_structs.h>
 
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <optional>
 #include <vector>
@@ -64,7 +68,7 @@ class UnitTestPlugin : public Plugin
 {
 public:
     explicit UnitTestPlugin(DcgmNs::DcgmOpsAnyUniquePtr dcgmOps)
-        : Plugin(dcgmOps.AsAnyPtr())
+        : Plugin(dcgmOps.AsAnyRef())
         , m_dcgmOpsUnique(std::move(dcgmOps))
     {}
 
@@ -151,8 +155,133 @@ SCENARIO_METHOD(PluginTestFixture, "Plugin: preserves per-test state independent
                 CHECK(secondStats[0].isInt);
                 CHECK(secondStats[0].val.i64 == 4);
                 CHECK(plugin.GetCustomGpuStat("first", gpu1.entityId, "samples").empty());
+                auto stats = MakeUniqueZero<dcgmDiagCustomStats_t>();
+                CHECK(plugin.PopulateCustomStats("second", *stats) == DCGM_ST_OK);
+                CHECK(stats->numStats == 1);
+                CHECK(plugin.PopulateCustomStats("first", *stats) == DCGM_ST_OK);
+                CHECK(stats->numStats == 0);
             }
         }
+    }
+}
+
+SCENARIO_METHOD(PluginTestFixture, "Plugin: stopping a test preserves the temperature failure")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    auto entityList                              = std::make_unique<dcgmDiagPluginEntityList_v1>();
+    entityList->numEntities                      = 2;
+    entityList->entities[0].entity.entityGroupId = DCGM_FE_GPU;
+    entityList->entities[0].entity.entityId      = 0;
+    entityList->entities[1].entity.entityGroupId = DCGM_FE_GPU;
+    entityList->entities[1].entity.entityId      = 1;
+    plugin.InitializeForEntityList("temperature", *entityList);
+
+    GIVEN("GPU 1 has a temperature violation")
+    {
+        DcgmError temperatureError { 1 };
+        DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_TEMP_VIOLATION, temperatureError, 86, "GPU", 1, 85);
+        plugin.AddError("temperature", temperatureError);
+
+        AND_GIVEN("an external cancellation was also requested")
+        {
+            DcgmNs::Nvvs::RequestStop(DcgmNs::Nvvs::StopReason::GpuTemperature);
+            DcgmNs::Nvvs::RequestStop(DcgmNs::Nvvs::StopReason::ExternalCancellation);
+            plugin.SetResultForStop("temperature");
+
+            auto const errors = plugin.GetErrors("temperature");
+            CHECK(std::ranges::any_of(errors, [](auto const &error) { return error.GetCode() == DCGM_FR_ABORTED; }));
+            CHECK(plugin.GetGpuResults("temperature").at(1) == NVVS_RESULT_FAIL);
+        }
+
+        AND_GIVEN("GPU 0 already failed for another reason")
+        {
+            plugin.SetResultForGpu("temperature", 0, NVVS_RESULT_FAIL);
+            plugin.SetResultForStop("temperature");
+
+            CHECK(plugin.GetGpuResults("temperature").at(0) == NVVS_RESULT_FAIL);
+            CHECK(plugin.GetGpuResults("temperature").at(1) == NVVS_RESULT_FAIL);
+            CHECK(plugin.GetEntityResults("temperature").at({ DCGM_FE_GPU, 0 }) == NVVS_RESULT_FAIL);
+        }
+
+        AND_GIVEN("a non-GPU entity already failed")
+        {
+            dcgmGroupEntityPair_t const cpu { DCGM_FE_CPU, 7 };
+            plugin.SetResultForEntity("temperature", cpu, NVVS_RESULT_FAIL);
+            plugin.SetResultForStop("temperature");
+
+            CHECK(plugin.GetEntityResults("temperature").at(cpu) == NVVS_RESULT_FAIL);
+            CHECK(plugin.GetGpuResults("temperature").at(0) == NVVS_RESULT_SKIP);
+            CHECK(plugin.GetGpuResults("temperature").at(1) == NVVS_RESULT_FAIL);
+        }
+
+        WHEN("the test stops")
+        {
+            plugin.SetResultForStop("temperature");
+
+            THEN("only the hot GPU fails and no ordinary abort is reported")
+            {
+                CHECK(plugin.GetResult("temperature") == NVVS_RESULT_FAIL);
+                CHECK(plugin.GetGpuResults("temperature").at(0) == NVVS_RESULT_SKIP);
+                CHECK(plugin.GetGpuResults("temperature").at(1) == NVVS_RESULT_FAIL);
+                REQUIRE(plugin.GetErrors("temperature").size() == 1);
+                CHECK(plugin.GetErrors("temperature")[0].GetCode() == DCGM_FR_TEMP_VIOLATION);
+            }
+        }
+    }
+}
+
+SCENARIO_METHOD(PluginTestFixture, "Plugin: temperature checks record errors and request a stop only above the limit")
+{
+    ScopedAtomic stopGuard(main_should_stop, 0);
+    dcgmDiagPluginEntityList_v1 entities {};
+    entities.numEntities        = 1;
+    entities.entities[0].entity = { DCGM_FE_GPU, 3 };
+    plugin.InitializeForEntityList("temperature", entities);
+    MockDcgmRecorder recorder;
+    dcgmFieldValue_v2 value {};
+    value.status    = DCGM_ST_OK;
+    value.value.i64 = 85;
+    recorder.SetCurrentFieldValue(3, DCGM_FI_DEV_GPU_MAX_OP_TEMP_CELSIUS, DCGM_ST_OK, value);
+    auto const temperature = GENERATE(80LL, 84LL, 85LL, 86LL, 90LL);
+    value.value.i64        = temperature;
+    recorder.SetCurrentFieldValue(3, DCGM_FI_DEV_GPU_TEMP_CELSIUS, DCGM_ST_OK, value);
+
+    CHECK(plugin.CheckGpuTemperature("temperature", recorder, 3) == (temperature > 85));
+    CHECK(DcgmNs::Nvvs::HasStopReason(DcgmNs::Nvvs::StopReason::GpuTemperature) == (temperature > 85));
+    auto const errors = plugin.GetErrors("temperature");
+    CHECK(errors.size() == static_cast<size_t>(temperature > 85));
+    if (temperature > 85)
+    {
+        REQUIRE_FALSE(errors.empty());
+        CHECK(errors[0].GetCode() == DCGM_FR_TEMP_VIOLATION);
+        CHECK(errors[0].GetEntity().entityId == 3);
+    }
+}
+
+SCENARIO_METHOD(PluginTestFixture, "Plugin: ordinary stop remains skipped")
+{
+    auto entityList                              = std::make_unique<dcgmDiagPluginEntityList_v1>();
+    entityList->numEntities                      = 1;
+    entityList->entities[0].entity.entityGroupId = DCGM_FE_GPU;
+    entityList->entities[0].entity.entityId      = 0;
+    plugin.InitializeForEntityList("abort", *entityList);
+
+    SECTION("an existing GPU failure remains failed")
+    {
+        plugin.SetResultForGpu("abort", 0, NVVS_RESULT_FAIL);
+        plugin.SetResultForStop("abort");
+        CHECK(plugin.GetResult("abort") == NVVS_RESULT_FAIL);
+        CHECK(plugin.GetEntityResults("abort").at({ DCGM_FE_GPU, 0 }) == NVVS_RESULT_FAIL);
+        return;
+    }
+
+    SECTION("a test without failures is skipped")
+    {
+        plugin.SetResultForStop("abort");
+
+        CHECK(plugin.GetResult("abort") == NVVS_RESULT_SKIP);
+        REQUIRE(plugin.GetErrors("abort").size() == 1);
+        CHECK(plugin.GetErrors("abort")[0].GetCode() == DCGM_FR_ABORTED);
     }
 }
 

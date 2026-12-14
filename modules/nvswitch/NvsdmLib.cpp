@@ -746,6 +746,11 @@ nvsdmTelem_v1_t NvsdmMockDevice::GetFieldValue(nvsdmConnectXTelemCounter_t const
     return val;
 }
 
+void NvsdmMockDevice::ClearPorts()
+{
+    m_ports.clear();
+}
+
 nvsdmRet_t NvsdmMock::nvsdmInitialize()
 {
     m_init = true;
@@ -832,6 +837,40 @@ nvsdmRet_t NvsdmMock::nvsdmDeviceToString(nvsdmDevice_t const device, char str[]
 
     std::string temp = fmt::format("{}-{}", type, mockDev->GetDevID());
     strncpy(str, temp.c_str(), strSize);
+    return NVSDM_SUCCESS;
+}
+
+nvsdmRet_t NvsdmMock::nvsdmDeviceGetName(nvsdmDevice_t const device, char str[], unsigned int strSize)
+{
+    if (!m_init)
+    {
+        return NVSDM_ERROR_UNINITIALIZED;
+    }
+    if (device == nullptr || str == nullptr)
+    {
+        return NVSDM_ERROR_INVALID_ARG;
+    }
+    if (strSize < NVSDM_DESC_ARRAY_SIZE)
+    {
+        return NVSDM_ERROR_INSUFFICIENT_SIZE;
+    }
+
+    auto const *mockDev = reinterpret_cast<NvsdmMockDevice const *>(device);
+    std::string name;
+    switch (mockDev->GetType())
+    {
+        case NVSDM_DEV_TYPE_SWITCH:
+            name = fmt::format("SW-{}", mockDev->GetDevID());
+            break;
+        case NVSDM_DEV_TYPE_CA:
+            name = fmt::format("IB-CX-{}", mockDev->GetDevID());
+            break;
+        default:
+            return NVSDM_ERROR_FUNCTION_NOT_FOUND;
+    }
+
+    auto const result = fmt::format_to_n(str, strSize - 1, "{}", name);
+    *result.out       = '\0';
     return NVSDM_SUCCESS;
 }
 
@@ -1269,6 +1308,15 @@ bool NvsdmMock::LoadYaml(std::string const &path)
         return false;
     }
     return true;
+}
+
+NvsdmMockDevice *NvsdmMock::GetDevice(unsigned int devIdx)
+{
+    if (devIdx >= m_devices.size())
+    {
+        return nullptr;
+    }
+    return &m_devices[devIdx];
 }
 
 } //namespace DcgmNs

@@ -18,12 +18,14 @@
 
 #include "DcgmCoreProxy.h"
 #include "DcgmError.h"
-#include "DcgmGPUHardwareLimits.h"
 #include "DcgmHealthResponse.h"
 #include "dcgm_core_communication.h"
 #include "dcgm_test_apis.h"
 #include <DcgmLogging.h>
+#include <array>
+#include <map>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -60,7 +62,7 @@ struct HealthWatchState
 class DcgmHealthWatch
 {
 public:
-    DcgmHealthWatch(dcgmCoreCallbacks_t &pDcc);
+    DcgmHealthWatch(dcgmCoreCallbacks_t &pDcc, std::vector<DcgmNs::ErrorThresholds::Threshold> thresholds);
     ~DcgmHealthWatch();
 
     /** Returns the health systems implemented by this module.
@@ -130,6 +132,20 @@ public:
      */
     void OnGroupRemove(unsigned int groupId);
 
+    /** Clears recorded XID history for a GPU so it no longer triggers devastating or
+     *  subsystem XID health incidents caused by past field-value injections.
+     *
+     * @param[in] gpuId GPU whose XID history should be cleared.
+     */
+    void ClearXidHistory(dcgm_field_eid_t gpuId);
+
+    /** Clears recorded XID history for all of the GPUs atomically: a concurrent health check sees the history
+     *  of all of them, or of none.
+     *
+     * @param[in] gpuIds GPUs whose XID history should be cleared.
+     */
+    void ClearXidHistory(std::span<dcgm_field_eid_t const> gpuIds);
+
     /*
     Notify this module that a watched field value updated
     */
@@ -159,6 +175,30 @@ public:
      * @return - the string name of the specified health watch result
      */
     static std::string GetHealthResultAsString(dcgmHealthWatchResults_t result);
+
+    /**
+     * Names of the thresholds the health watches read from the DCGM error-threshold YAML file.
+     *
+     * Construction fails when any of them is absent.
+     */
+    static constexpr std::array c_requiredThresholds { DcgmNs::ErrorThresholds::c_volatileDbe,
+                                                       DcgmNs::ErrorThresholds::c_pendingPageRetirements,
+                                                       DcgmNs::ErrorThresholds::c_maxRetiredPages,
+                                                       DcgmNs::ErrorThresholds::c_maxDbeRetiredPagesSoftLimit,
+                                                       DcgmNs::ErrorThresholds::c_maxDbeRetiredPagesPerWeek,
+                                                       DcgmNs::ErrorThresholds::c_rowRemapFailure,
+                                                       DcgmNs::ErrorThresholds::c_maxRowRemapUncorrectable,
+                                                       DcgmNs::ErrorThresholds::c_faultyMemory,
+                                                       DcgmNs::ErrorThresholds::c_inforomValid,
+                                                       DcgmNs::ErrorThresholds::c_thermalViolation,
+                                                       DcgmNs::ErrorThresholds::c_powerViolation,
+                                                       DcgmNs::ErrorThresholds::c_maxNvLink4Error,
+                                                       DcgmNs::ErrorThresholds::c_maxNvLinkCrcErrorRate,
+                                                       DcgmNs::ErrorThresholds::c_maxNvLink5Error,
+                                                       DcgmNs::ErrorThresholds::c_nvSwitchFatalError,
+                                                       DcgmNs::ErrorThresholds::c_nvSwitchNonFatalError,
+                                                       DcgmNs::ErrorThresholds::c_nvLinkBlackwellError,
+                                                       DcgmNs::ErrorThresholds::c_nvLinkPreBlackwellError };
 
 private:
     DcgmCoreProxy mpCoreProxy;
@@ -448,14 +488,38 @@ private:
                                 dcgm_field_eid_t entityId,
                                 DcgmHealthResponse &response);
 
-    // Monitored XIDs regardless of enabled subsystems
+    /**
+     * Keeps the thresholds the health watches require and verifies every one is present.
+     *
+     * @param[in] thresholds   Thresholds loaded from the DCGM error-threshold YAML file.
+     *
+     * @throws std::runtime_error when a required threshold is missing.
+     */
+    void BuildThresholds(std::vector<DcgmNs::ErrorThresholds::Threshold> thresholds);
+
+    /**
+     * Value of a loaded threshold.
+     *
+     * @param[in] name   Name of the threshold.
+     *
+     * @return The threshold's value.
+     */
+    [[nodiscard]] double ThresholdValue(std::string_view name) const;
+
+    // Monitored XIDs regardless of enabled subsystems.
+    // Set once at construction and const afterwards: ClearXidHistory() sizes its storage from this and
+    // m_subsystemXids without the lock, as the keys of m_gpuXidHistory are always among their XIDs.
     std::unordered_map<uint64_t, XidHealthInfo> m_devastatingXids;
 
-    // XIDs monitored based on enabled subsystems
+    // XIDs monitored based on enabled subsystems. Set once at construction and const afterwards; see above.
     std::unordered_map<dcgmHealthSystems_t, std::unordered_map<uint64_t, XidHealthInfo>> m_subsystemXids;
 
-    // Track all GPUs that have had specific XIDs
+    // Track all GPUs that have had specific XIDs. Only XIDs in m_devastatingXids or m_subsystemXids are keys.
     std::unordered_map<uint64_t, std::unordered_set<dcgm_field_eid_t>> m_gpuXidHistory;
+
+    /* Error thresholds fetched from the hostengine at construction. Thresholds are static
+       for the lifetime of a hostengine process, so they are fetched once. */
+    std::map<std::string, DcgmNs::ErrorThresholds::Threshold, std::less<>> m_thresholds;
 
     // Friend class for testing
     friend class DcgmHealthWatchTestHelper;

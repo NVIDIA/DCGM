@@ -412,20 +412,26 @@ struct NvLinkBerSampleIntent
     unsigned short fieldId);
 
 /**
- * True when `fieldId` is a combined NVLink throughput field published in bytes per second.
+ * Identify NVLink bandwidth fields published in bytes per second.
+ *
+ * @param[in] fieldId Public DCGM field ID.
+ * @return True for combined, TX, or RX NVLink bytes-per-second fields, otherwise false.
  */
-[[nodiscard]] bool IsNvLinkCombinedThroughputBytesPerSecondField(unsigned short fieldId) noexcept;
+[[nodiscard]] bool IsNvLinkBytesPerSecondField(unsigned short fieldId) noexcept;
 
 /**
- * Convert a combined NVLink throughput rate from KiB/s to the published unit for `fieldId`.
+ * Convert an NVLink throughput rate from KiB/s to the published unit for `fieldId`.
  *
- * Bytes-per-second fields use ×1024. Legacy MB/s fields use ÷1000.
+ * Bytes-per-second fields use ×1024. Legacy MB/s fields use ×1024/1e6.
  *
  * @param[in] kibPerSec Rate in kibibytes per second.
- * @param[in] fieldId Public combined-throughput field ID selecting the published unit.
- * @return Rate in the published unit for `fieldId`.
+ * @param[in] fieldId Public NVLink throughput field ID selecting the published unit.
+ * @pre `fieldId` is a supported NVLink throughput field ID.
+ * @return Rate truncated to an integer in the published unit for `fieldId`.
+ * The per-link bytes-per-second fields return DCGM_INT64_BLANK for nonfinite, negative,
+ * or out-of-range results. Other fields require a finite result representable as long long.
  */
-[[nodiscard]] double ScaleNvLinkCombinedThroughputKiBPerSec(double kibPerSec, unsigned short fieldId) noexcept;
+[[nodiscard]] long long ScaleNvLinkThroughputKiBPerSec(double kibPerSec, unsigned short fieldId) noexcept;
 
 /**
  * Translate a cached-watch NVLink BER read result to a public double sample or status-only update.

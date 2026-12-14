@@ -14,7 +14,7 @@
 
 cmake_minimum_required(VERSION 4.0.0)
 
-project(datacenter-gpu-manager-4 VERSION 4.7.1)
+project(datacenter-gpu-manager-4 VERSION 4.8.0)
 
 set(CMAKE_BUILD_WITH_INSTALL_RPATH OFF CACHE BOOL
     "Specify whether to link the target in the build tree with the INSTALL_RPATH")
@@ -29,14 +29,14 @@ information. Otherwise, CTest must "scrape" the build output log for
 diagnostics.
 ]])
 
-find_package(Boost REQUIRED COMPONENTS filesystem regex stacktrace_basic system)
+find_package(Boost REQUIRED COMPONENTS filesystem iostreams regex stacktrace_basic system)
 find_package(Catch2 REQUIRED)
 find_package(fmt REQUIRED)
 find_package(Git REQUIRED)
 find_package(jsoncpp REQUIRED)
 find_package(Libevent REQUIRED)
 find_package(plog REQUIRED)
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(Python3 3.6 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 find_package(TCLAP REQUIRED)
 find_package(yaml-cpp REQUIRED CONFIG)
@@ -316,6 +316,7 @@ add_library(dcgm_common STATIC)
 add_library(dcgm_cuda_worker11 STATIC)
 add_library(dcgm_cuda_worker12 STATIC)
 add_library(dcgm_cuda_worker13 STATIC)
+add_library(error_thresholds STATIC)
 add_library(dcgm_entity_types STATIC)
 add_library(dcgm_logging STATIC)
 add_library(dcgm_mutex STATIC)
@@ -605,8 +606,8 @@ add_subdirectory(dcgm_stub)
 add_subdirectory(dcgmi)
 add_subdirectory(dcgmlib)
 add_subdirectory(dcgmproftester)
-add_subdirectory(docs)
 add_subdirectory(hostengine)
+add_subdirectory(licenses/third-party-notices)
 add_subdirectory(modules)
 add_subdirectory(nvml-injection)
 add_subdirectory(nvvs)

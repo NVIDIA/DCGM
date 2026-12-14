@@ -79,11 +79,13 @@ def helper_dcgm_connect_validate(handle, gpuIds):
 
     with test_utils.assert_raises(dcgmExceptionClass(dcgm_structs.DCGM_ST_VER_MISMATCH)):
         versionTest = 0  # invalid version
-        ret = vtDcgmConnect_v2('localhost', connectParams, versionTest)
+        ret = vtDcgmConnect_v2(test_utils.hostengine_address('localhost'),
+                               connectParams, versionTest)
 
     with test_utils.assert_raises(dcgmExceptionClass(dcgm_structs.DCGM_ST_VER_MISMATCH)):
         versionTest = 50  # random number version
-        ret = vtDcgmConnect_v2('localhost', connectParams, versionTest)
+        ret = vtDcgmConnect_v2(test_utils.hostengine_address('localhost'),
+                               connectParams, versionTest)
 
 
 @test_utils.run_with_standalone_host_engine(20)
@@ -938,3 +940,159 @@ def helper_dcgm_vgpu_config_get_validate(handle):
 @test_utils.run_only_with_nvml()
 def test_dcgm_vgpu_config_get_validate(handle):
     helper_dcgm_vgpu_config_get_validate(handle)
+
+
+def test_dcgm_config_wrapper_version_layouts():
+    """Config arrays use the selected stride and Set preserves the selected ABI."""
+    from unittest.mock import patch
+
+    for version, layout, frequency in (
+            (dcgm_structs.dcgmDeviceConfig_version2,
+             dcgm_structs.c_dcgmDeviceConfig_v2, 9000),
+            (dcgm_structs.dcgmDeviceConfig_version3,
+             dcgm_structs.c_dcgmDeviceConfig_v3, 9000000000)):
+        def fill(handle, group_id, request_type, count, output, status):
+            assert output._type_ is layout
+            assert count == 2
+            entries = cast(output, POINTER(layout))
+            assert addressof(entries[1]) - \
+                addressof(entries[0]) == sizeof(layout)
+            for index in range(count):
+                assert entries[index].version == version
+                entries[index].gpuId = index + 5
+                entries[index].mPerfState.targetClocks.memClock = frequency + index
+                entries[index].mWorkloadPowerProfiles[0] = 31 + index
+            return dcgm_structs.DCGM_ST_OK
+
+        with patch.object(dcgm_agent, 'dcgmFP', return_value=fill):
+            results = dcgm_agent.dcgmConfigGet(0, 1, 0, 2, 0, version)
+        for index, result in enumerate(results):
+            assert isinstance(result, layout)
+            assert result.gpuId == index + 5
+            assert result.mPerfState.targetClocks.memClock == frequency + index
+            assert result.mWorkloadPowerProfiles[0] == 31 + index
+
+        def check_set(handle, group_id, output, status):
+            assert isinstance(output._obj, layout)
+            config = cast(output, POINTER(layout)).contents
+            assert config.version == version
+            assert config.mPerfState.targetClocks.memClock == frequency
+            return dcgm_structs.DCGM_ST_OK
+
+        results[0].version = 0
+        with patch.object(dcgm_agent, 'dcgmFP', return_value=check_set):
+            assert dcgm_agent.dcgmConfigSet(
+                0, 1, results[0], 0) == dcgm_structs.DCGM_ST_OK
+        assert results[0].version == version
+
+
+def test_dcgm_device_attributes_wrapper_version_layouts():
+    """The default preserves MiB; explicit v4 preserves 64-bit byte values."""
+    from unittest.mock import patch
+    import dcgmvalue
+
+    for version, layout, memory_version, values in (
+            (dcgm_structs.dcgmDeviceAttributes_version3,
+             dcgm_structs.c_dcgmDeviceAttributes_v3,
+             dcgm_structs.dcgmDeviceMemoryUsage_version1,
+             (8192, 16384, 4096, dcgmvalue.DCGM_INT32_NOT_SUPPORTED)),
+            (dcgm_structs.dcgmDeviceAttributes_version4,
+             dcgm_structs.c_dcgmDeviceAttributes_v4,
+             dcgm_structs.dcgmDeviceMemoryUsage_version2,
+             (8192 << 20, 16384 << 20, 4096 << 20, dcgmvalue.DCGM_INT64_NOT_SUPPORTED))):
+        fields = ('bar1Total', 'fbTotal', 'fbUsed', 'fbFree')
+
+        def fill_attributes(handle, gpu_id, output):
+            assert isinstance(output._obj, layout)
+            attributes = cast(output, POINTER(layout)).contents
+            assert attributes.version == version
+            attributes.memoryUsage.version = memory_version
+            for field, value in zip(fields, values):
+                setattr(attributes.memoryUsage, field, value)
+            attributes.settings.persistenceModeEnabled = 1
+            return dcgm_structs.DCGM_ST_OK
+
+        with patch.object(dcgm_agent, 'dcgmFP', return_value=fill_attributes):
+            result = dcgm_agent.dcgmGetDeviceAttributes(0, 0, version)
+            if version == dcgm_structs.dcgmDeviceAttributes_version3:
+                assert isinstance(
+                    dcgm_agent.dcgmGetDeviceAttributes(0, 0), layout)
+        assert result.memoryUsage.version == memory_version
+        assert tuple(getattr(result.memoryUsage, field)
+                     for field in fields) == values
+        assert result.settings.persistenceModeEnabled == 1
+
+    with patch.object(dcgm_agent, 'dcgmFP') as get_function:
+        with test_utils.assert_raises(dcgmExceptionClass(dcgm_structs.DCGM_ST_VER_MISMATCH)):
+            dcgm_agent.dcgmGetDeviceAttributes(0, 0, 0)
+        get_function.return_value.assert_not_called()
+
+
+def test_dcgm_pid_info_wrapper_version_layouts():
+    """The default preserves legacy units; explicit v3 exposes base units."""
+    from unittest.mock import patch
+    import dcgmvalue
+
+    assert dcgm_structs.dcgmPidInfo_version2 == 0x02004528
+    assert dcgm_structs.dcgmPidInfo_version3 == 0x03004b58
+    blanks = (
+        (dcgmvalue.DCGM_INT64_BLANK, dcgmvalue.DCGM_FP64_BLANK),
+        (dcgmvalue.DCGM_INT64_NOT_FOUND, dcgmvalue.DCGM_FP64_NOT_FOUND),
+        (dcgmvalue.DCGM_INT64_NOT_SUPPORTED, dcgmvalue.DCGM_FP64_NOT_SUPPORTED),
+        (dcgmvalue.DCGM_INT64_NOT_PERMISSIONED, dcgmvalue.DCGM_FP64_NOT_PERMISSIONED))
+    for version, layout, energy, clock, timestamp in (
+            (dcgm_structs.dcgmPidInfo_version2, dcgm_structs.c_dcgmPidInfo_v2,
+             1250, 5100, 1250000),
+            (dcgm_structs.dcgmPidInfo_version3, dcgm_structs.c_dcgmPidInfo_v3,
+             1.25, 5100000000, 1.25)):
+        is_legacy = version == dcgm_structs.dcgmPidInfo_version2
+        for ratio in (0.0, 0.01, 0.29, 0.99, 1.0):
+            utilization = ratio * 100 if is_legacy else ratio
+            for integer_blank, floating_blank in blanks:
+                blank = integer_blank if is_legacy else floating_blank
+
+                def fill_pid_info(handle, group_id, output):
+                    assert isinstance(output._obj, layout)
+                    info = cast(output, POINTER(layout)).contents
+                    assert info.version == version
+                    assert info.pid == 123
+                    info.numGpus = 1
+                    for record in (info.summary, info.gpus[0]):
+                        record.energyConsumed = energy
+                        record.smClock.average = clock
+                        record.smUtilization.average = round(
+                            utilization) if is_legacy else utilization
+                        record.processUtilization.smUtil = utilization
+                        record.startTime = timestamp
+                        record.numXidCriticalErrors = 1
+                        record.xidCriticalErrorsTs[0] = timestamp
+                        record.thermalViolationTime = blank
+                        record.maxGpuMemoryUsed = 1 << 40
+                    return dcgm_structs.DCGM_ST_OK
+
+                with patch.object(dcgm_agent, 'dcgmFP', return_value=fill_pid_info):
+                    result = dcgm_agent.dcgmGetPidInfo(0, 0, 123, version)
+                    if is_legacy:
+                        assert isinstance(
+                            dcgm_agent.dcgmGetPidInfo(0, 0, 123), layout)
+                assert result.numGpus == 1
+                for record in (result.summary, result.gpus[0]):
+                    assert record.energyConsumed == energy
+                    assert record.smClock.average == clock
+                    assert record.smUtilization.average == (
+                        round(utilization) if is_legacy else utilization)
+                    assert record.processUtilization.smUtil == utilization
+                    assert record.startTime == timestamp
+                    assert record.xidCriticalErrorsTs[0] == timestamp
+                    assert record.thermalViolationTime == blank
+                    assert record.maxGpuMemoryUsed == 1 << 40
+
+        with patch.object(dcgm_agent, 'dcgmFP') as get_function:
+            get_function.return_value.return_value = dcgm_structs.DCGM_ST_CONNECTION_NOT_VALID
+            with test_utils.assert_raises(dcgmExceptionClass(dcgm_structs.DCGM_ST_CONNECTION_NOT_VALID)):
+                dcgm_agent.dcgmGetPidInfo(0, 0, 123, version)
+
+    with patch.object(dcgm_agent, 'dcgmFP') as get_function:
+        with test_utils.assert_raises(dcgmExceptionClass(dcgm_structs.DCGM_ST_VER_MISMATCH)):
+            dcgm_agent.dcgmGetPidInfo(0, 0, 123, 0)
+        get_function.return_value.assert_not_called()

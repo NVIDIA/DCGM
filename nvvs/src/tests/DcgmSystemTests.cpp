@@ -33,7 +33,7 @@ protected:
 
     DcgmSystem MakeSystem(dcgmHandle_t handle)
     {
-        return DcgmSystem(DcgmNs::DcgmOpsAnyPtr(&mockDcgmOps), handle);
+        return DcgmSystem(mockDcgmOps, handle);
     }
 
     void InstallLatestValuesHandler()
@@ -138,7 +138,7 @@ SCENARIO_METHOD(DcgmSystemTestFixture, "DcgmSystem: validates handle-dependent r
 {
     GIVEN("a system without a DCGM handle")
     {
-        DcgmSystem system(DcgmNs::DcgmOpsAnyPtr(&mockDcgmOps), 0);
+        DcgmSystem system(mockDcgmOps, 0);
 
         WHEN("handle-dependent queries are made")
         {
@@ -193,7 +193,7 @@ SCENARIO_METHOD(DcgmSystemTestFixture, "DcgmSystem: validates handle-dependent r
 
     GIVEN("a system with a non-null handle")
     {
-        DcgmSystem system(DcgmNs::DcgmOpsAnyPtr(&mockDcgmOps), static_cast<dcgmHandle_t>(1));
+        DcgmSystem system(mockDcgmOps, static_cast<dcgmHandle_t>(1));
 
         WHEN("a GPU id is outside the valid device range")
         {
