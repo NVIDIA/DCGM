@@ -1589,6 +1589,23 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag result display helpers")
         REQUIRE_FALSE(output.contains("Test runtime: 1.234 seconds"));
     }
 
+    SECTION("Skipped tests show their global reason without verbose output")
+    {
+        auto responseUptr             = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        dcgmDiagTestRun_v2 &test        = AddTest(response, 0, "memory", 0, DCGM_DIAG_RESULT_SKIP);
+        AddInfo(response, test, 0, { DCGM_FE_NONE, 0 }, "Memory unavailable");
+        AddInfo(response, test, 1, { DCGM_FE_NONE, 0 }, "Test runtime: 1.234 seconds");
+
+        CommandOutputController view;
+        CoutCapture redirect;
+        diag.HelperDisplayGlobalResult(view, response, test, false);
+
+        auto const output = redirect.GetOutput();
+        REQUIRE(output.contains("Memory unavailable"));
+        REQUIRE_FALSE(output.contains("Test runtime:"));
+    }
+
     SECTION("HelperDisplayGlobalResult emits global info when verbose")
     {
         auto responseUptr              = MakeDiagResponse();
@@ -1631,6 +1648,27 @@ TEST_CASE_METHOD(DiagTestFixture, "Diag result display helpers")
         REQUIRE(output.contains("gpu0 warning"));
         REQUIRE(output.contains("gpu1 warning"));
         REQUIRE_FALSE(output.contains("gpu0 info should be hidden"));
+    }
+
+    SECTION("Only a skipped GPU shows its reason without verbose output")
+    {
+        auto responseUptr             = MakeDiagResponse();
+        dcgmDiagResponse_v12 &response = *responseUptr;
+        dcgmDiagTestRun_v2 &test        = AddTest(response, 0, "memory", 0, DCGM_DIAG_RESULT_PASS);
+        AddEntityResult(response, test, 0, { DCGM_FE_GPU, 0 }, DCGM_DIAG_RESULT_SKIP);
+        AddEntityResult(response, test, 1, { DCGM_FE_GPU, 1 }, DCGM_DIAG_RESULT_PASS);
+        AddInfo(response, test, 0, { DCGM_FE_GPU, 0 }, "Insufficient free memory");
+        AddInfo(response, test, 1, { DCGM_FE_GPU, 1 }, "Hidden info");
+
+        CommandOutputController view;
+        CoutCapture redirect;
+        diag.HelperDisplayEntityResults(view, response, test, false);
+
+        auto const output = redirect.GetOutput();
+        REQUIRE(output.contains("GPU0: Skip"));
+        REQUIRE(output.contains("Insufficient free memory"));
+        REQUIRE(output.contains("GPU1: Pass"));
+        REQUIRE_FALSE(output.contains("Hidden info"));
     }
 
     SECTION("HelperDisplayEntityResults emits entity-specific info when verbose")

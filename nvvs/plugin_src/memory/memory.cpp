@@ -181,7 +181,9 @@ nvvsPluginResult_t runTestDeviceMemory(mem_globals_p memGlobals)
                           freeMem / 1024 / 1024,
                           targetAllocation / 1024 / 1024);
         log_warning(msg);
-        memGlobals->memory->AddInfo(memGlobals->memory->GetMemoryTestName(), msg);
+        auto const &testName = memGlobals->memory->GetMemoryTestName();
+        memGlobals->memory->AddInfo(testName, msg);
+        memGlobals->memory->AddInfoVerboseForGpu(testName, memGlobals->dcgmGpuIndex, msg);
         return NVVS_RESULT_SKIP;
     }
 
