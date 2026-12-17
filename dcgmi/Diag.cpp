@@ -27,6 +27,7 @@
 
 #include <DcgmBuildInfo.hpp>
 #include <DcgmDiagCommon.h>
+#include <DcgmDiagRuntimeInfo.hpp>
 #include <DcgmError.h>
 #include <DcgmGroupEntityPairHelpers.h>
 #include <DcgmOps.h>
@@ -1305,7 +1306,7 @@ void Diag::HelperDisplayGlobalResult(CommandOutputController &view,
         Diag::DisplayVerboseInfo(view, "Warning", error.msg);
     }
 
-    if (verbose)
+    if (verbose || test.result == DCGM_DIAG_RESULT_SKIP)
     {
         /* Display info not associated with any specific entity. */
         auto infos = std::span(test.infoIndices,
@@ -1314,7 +1315,8 @@ void Diag::HelperDisplayGlobalResult(CommandOutputController &view,
                      | std::views::filter([&](unsigned int const idx) {
                            return (idx < std::min(static_cast<unsigned int>(response.numInfo),
                                                   static_cast<unsigned int>(std::size(response.info))))
-                                  && isGlobalEntity(response.info[idx].entity);
+                                  && isGlobalEntity(response.info[idx].entity)
+                                  && (verbose || !DcgmNs::IsDiagTestRuntimeInfo(response.info[idx]));
                        })
                      | std::views::transform(
                          [&](unsigned int const idx) -> dcgmDiagInfo_v1 const & { return response.info[idx]; });
@@ -1384,7 +1386,7 @@ void Diag::HelperDisplayEntityResults(CommandOutputController &view,
                                      error.msg);
         }
 
-        if (verbose)
+        if (verbose || result.result == DCGM_DIAG_RESULT_SKIP)
         {
             auto infos = std::span(test.infoIndices,
                                    std::min(static_cast<unsigned int>(test.numInfo),

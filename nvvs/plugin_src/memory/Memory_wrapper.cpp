@@ -99,6 +99,7 @@ void Memory::Go(std::string const &testName,
             DcgmError d { DcgmError::GpuIdTag::Unknown };
             DCGM_ERROR_FORMAT_MESSAGE(DCGM_FR_TEST_DISABLED, d, "Memory");
             AddInfo(testName, d.GetMessage());
+            AddInfoVerbose(testName, d.GetMessage());
             SetResult(testName, NVVS_RESULT_SKIP);
             return;
         }
